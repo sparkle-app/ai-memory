@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import json
 import math
+import os
+import shutil
 import tomllib
+import uuid
 from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Any, Literal
@@ -115,11 +118,71 @@ def _validate_base_url(base_url: str) -> None:
         raise ConfigError(f"base_url must contain a valid hostname: {base_url!r}")
     if parsed.username is not None or parsed.password is not None:
         raise ConfigError("base_url must not embed credentials (user:pass@)")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ConfigError(f"base_url contains an invalid port: {base_url!r}") from exc
+    if port is not None and (port < 1 or port > 65535):
+        raise ConfigError(f"base_url port must be in 1..65535, got {port}")
+    if parsed.query or parsed.fragment:
+        raise ConfigError(
+            "base_url must not contain query parameters or URL fragments"
+        )
     if parsed.scheme == "http" and parsed.hostname.lower() not in LOOPBACK_HOSTS:
         raise ConfigError(
             "Plain http:// base_url is allowed only for local loopback "
             f"(127.0.0.1 / localhost / ::1); use https:// for {parsed.hostname!r}"
         )
+
+
+def validate_base_url(base_url: str) -> str:
+    """Validate an LLM base_url (loopback http:// or https:// without credentials/query)."""
+    _validate_base_url(base_url)
+    return base_url.strip()
+
+
+def is_loopback_base_url(base_url: str) -> bool:
+    """Return True iff `base_url` points to a local loopback host."""
+    parsed = urlsplit(base_url.strip())
+    host = (parsed.hostname or "").lower()
+    return host in LOOPBACK_HOSTS
+
+
+def base_url_origin(base_url: str) -> tuple[str, str, int | None]:
+    """Return canonical `(scheme, hostname, normalized_port)` origin tuple."""
+    _validate_base_url(base_url)
+    parsed = urlsplit(base_url.strip())
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower()
+    port = parsed.port
+    if port is None:
+        port = 80 if scheme == "http" else (443 if scheme == "https" else None)
+    return (scheme, host, port)
+
+
+def normalize_base_url_key(base_url: str) -> tuple[str, str, int | None, str, str, str]:
+    """Canonical identity tuple for comparing whether two base_url values target the same endpoint."""
+    _validate_base_url(base_url)
+    parsed = urlsplit(base_url.strip())
+    scheme, host, port = base_url_origin(base_url)
+    path = parsed.path.rstrip("/")
+    return (scheme, host, port, path, parsed.query, parsed.fragment)
+
+
+def mask_api_key(api_key: str) -> dict[str, Any]:
+    """Return safe, non-secret metadata for UI display (never leaks full key)."""
+    if not api_key:
+        return {
+            "api_key_set": False,
+            "api_key_is_default": False,
+            "api_key_masked": "",
+        }
+    masked = f"••••{api_key[-4:]}" if len(api_key) >= 8 else "••••"
+    return {
+        "api_key_set": True,
+        "api_key_is_default": api_key == "lm-studio",
+        "api_key_masked": masked,
+    }
 
 
 def validate_runtime_setting(key: str, value: Any) -> int | str:
@@ -669,3 +732,135 @@ def load_config(
         compression=compression,
         sleep=sleep,
     )
+
+
+def _format_toml_value(value: Any) -> str:
+    """Serialize a typed primitive (str/bool/int/float) into a valid TOML 1.0 literal."""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ConfigError(f"Cannot serialize non-finite float to TOML: {value!r}")
+        return repr(value)
+    if isinstance(value, str):
+        return json.dumps(value, ensure_ascii=False).replace("\x7f", "\\u007f")
+    raise ConfigError(f"Unsupported TOML value type: {type(value).__name__}")
+
+
+def _serialize_toml_section(section_name: str, obj: Any) -> list[str]:
+    lines = [f"[{section_name}]"]
+    for f in fields(obj):
+        val = getattr(obj, f.name)
+        if val is None:
+            continue
+        lines.append(f"{f.name} = {_format_toml_value(val)}")
+    return lines
+
+
+def _format_data_dir_for_toml(data_dir: Path, relative_to: Path | None) -> str:
+    if relative_to is not None:
+        resolved_dir = data_dir.resolve()
+        resolved_base = relative_to.resolve()
+        if resolved_dir == resolved_base:
+            return "."
+        try:
+            rel = resolved_dir.relative_to(resolved_base)
+            return rel.as_posix()
+        except ValueError:
+            return str(resolved_dir)
+    return str(data_dir)
+
+
+def dump_config_toml(
+    cfg: MemoryConfig,
+    *,
+    relative_to: Path | None = None,
+) -> str:
+    """Render a deterministic canonical TOML string for `MemoryConfig` (pure stdlib)."""
+    data_dir_str = _format_data_dir_for_toml(cfg.data_dir, relative_to)
+    blocks: list[str] = [
+        "# ai-memory configuration (managed via canonical TOML serializer)",
+        f"data_dir = {_format_toml_value(data_dir_str)}",
+    ]
+    sections: tuple[tuple[str, Any], ...] = (
+        ("solver_llm", cfg.solver_llm),
+        ("archivist_llm", cfg.archivist_llm),
+        ("retrieval", cfg.retrieval),
+        ("projection", cfg.projection),
+        ("forgetting", cfg.forgetting),
+        ("compression", cfg.compression),
+        ("sleep", cfg.sleep),
+    )
+    for sec_name, sec_obj in sections:
+        blocks.append("")
+        blocks.extend(_serialize_toml_section(sec_name, sec_obj))
+    return "\n".join(blocks) + "\n"
+
+
+def save_config_toml(
+    config_path: Path | str,
+    cfg: MemoryConfig,
+    *,
+    create_backup: bool = True,
+) -> Path | None:
+    """Validate, round-trip verify, and atomically write `MemoryConfig` to `.toml`.
+
+    Creates a one-time `<config_path>.bak` if an existing file differs and no `.bak`
+    exists yet. Returns the backup path when created, otherwise `None`.
+    """
+    target = Path(config_path)
+    if target.suffix.lower() != ".toml":
+        raise ConfigError(
+            f"Saving configuration requires a .toml path, got {target.suffix!r}: {target}"
+        )
+    if target.exists() and target.is_dir():
+        raise ConfigError(f"Config target path is a directory, not a file: {target}")
+
+    target_parent = target.resolve().parent
+    toml_text = dump_config_toml(cfg, relative_to=target_parent)
+
+    # First-pass syntax validation in memory before touching disk
+    try:
+        tomllib.loads(toml_text)
+    except tomllib.TOMLDecodeError as exc:  # pragma: no cover
+        raise ConfigError(f"Generated invalid TOML: {exc}") from exc
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = (
+        target.parent
+        / f".{target.name}.tmp.{os.getpid()}.{uuid.uuid4().hex[:8]}.toml"
+    )
+    backup_created: Path | None = None
+    try:
+        tmp_path.write_text(toml_text, encoding="utf-8", newline="\n")
+        # Full round-trip verification via load_config() before os.replace!
+        reloaded = load_config(tmp_path)
+        if reloaded.data_dir.resolve() != cfg.data_dir.resolve() or (
+            reloaded.solver_llm != cfg.solver_llm
+            or reloaded.archivist_llm != cfg.archivist_llm
+            or reloaded.retrieval != cfg.retrieval
+            or reloaded.projection != cfg.projection
+            or reloaded.forgetting != cfg.forgetting
+            or reloaded.compression != cfg.compression
+            or reloaded.sleep != cfg.sleep
+        ):
+            raise ConfigError("TOML round-trip verification mismatch; aborting save")
+
+        if create_backup and target.is_file():
+            bak_path = target.with_name(target.name + ".bak")
+            if not bak_path.exists():
+                try:
+                    existing_text = target.read_bytes().decode("utf-8-sig")
+                except (OSError, UnicodeDecodeError):
+                    existing_text = ""
+                if existing_text != toml_text:
+                    shutil.copy2(target, bak_path)
+                    backup_created = bak_path
+
+        os.replace(tmp_path, target)
+        return backup_created
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise

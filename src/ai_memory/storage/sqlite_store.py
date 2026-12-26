@@ -109,6 +109,228 @@ def open_readonly_connection(db_path: Path) -> sqlite3.Connection:
         raise StorageError(f"Failed to open read-only SQLite DB {db_path}: {exc}") from exc
 
 
+def _read_runtime_settings_from_conn(
+    conn: sqlite3.Connection, defaults: MemoryConfig
+) -> tuple[RuntimeSettings, set[str]]:
+    values: dict[str, int | str] = {
+        "max_history_tokens": defaults.projection.max_history_tokens,
+        "max_l0_tokens": defaults.projection.max_l0_tokens,
+        "total_dynamic_token_budget": defaults.projection.total_dynamic_token_budget,
+        "max_pending_fallback_tokens": defaults.projection.max_pending_fallback_tokens,
+        "projection_mode": defaults.projection.projection_mode,
+        "compression_profile": defaults.compression.preset,
+    }
+    overrides: set[str] = set()
+    rows = conn.execute(
+        "SELECT key, value FROM kv_state WHERE key LIKE 'setting.%'"
+    ).fetchall()
+    for row in rows:
+        raw_key = str(row["key"])
+        setting_key = raw_key.removeprefix("setting.")
+        if setting_key not in values:
+            continue
+        raw_val = str(row["value"])
+        if setting_key in RUNTIME_INT_SETTING_MINS:
+            try:
+                parsed: int | str = int(raw_val, 10)
+            except ValueError as exc:
+                raise ValidationError(
+                    f"Corrupted int runtime setting {setting_key!r} in kv_state: {raw_val!r}"
+                ) from exc
+        else:
+            parsed = raw_val
+        values[setting_key] = validate_runtime_setting(setting_key, parsed)
+        overrides.add(setting_key)
+
+    return (
+        RuntimeSettings(
+            max_history_tokens=int(values["max_history_tokens"]),
+            max_l0_tokens=int(values["max_l0_tokens"]),
+            total_dynamic_token_budget=int(values["total_dynamic_token_budget"]),
+            max_pending_fallback_tokens=int(values["max_pending_fallback_tokens"]),
+            projection_mode=str(values["projection_mode"]),
+            compression_profile=str(values["compression_profile"]),
+        ),
+        overrides,
+    )
+
+
+def _read_profile_summary_from_conn(conn: sqlite3.Connection) -> dict[str, Any]:
+    schema_version = get_schema_version(conn)
+    kv_rows = conn.execute(
+        "SELECT key, value FROM kv_state WHERE key IN ('profile_id', 'event_seq', 'sleep_cycle_count')"
+    ).fetchall()
+    kv = {str(r["key"]): str(r["value"]) for r in kv_rows}
+    profile_id = kv.get("profile_id")
+    event_seq = int(kv.get("event_seq", "0"))
+    sleep_cycle_count = int(kv.get("sleep_cycle_count", "0"))
+
+    node_counts = {"active": 0, "archived": 0, "merged": 0, "reconsidered": 0}
+    for r in conn.execute(
+        "SELECT status, COUNT(*) AS cnt FROM nodes GROUP BY status"
+    ).fetchall():
+        st = str(r["status"])
+        if st in node_counts:
+            node_counts[st] = int(r["cnt"])
+
+    l0_pinned = int(
+        conn.execute(
+            "SELECT COUNT(*) FROM nodes WHERE status = 'active' AND l0_status = 'pinned'"
+        ).fetchone()[0]
+    )
+    l0_candidates = int(
+        conn.execute(
+            "SELECT COUNT(*) FROM nodes WHERE status = 'active' AND l0_status = 'candidate'"
+        ).fetchone()[0]
+    )
+    open_conflicts = int(
+        conn.execute(
+            "SELECT COUNT(*) FROM conflicts WHERE status = 'open'"
+        ).fetchone()[0]
+    )
+    pending_events = int(
+        conn.execute(
+            "SELECT COUNT(*) FROM events WHERE sleep_status = 'pending'"
+        ).fetchone()[0]
+    )
+    sessions_count = int(
+        conn.execute("SELECT COUNT(*) FROM sessions").fetchone()[0]
+    )
+    running_sleep_runs = int(
+        conn.execute(
+            "SELECT COUNT(*) FROM sleep_runs WHERE status = 'running'"
+        ).fetchone()[0]
+    )
+    return {
+        "profile_id": profile_id,
+        "schema_version": schema_version,
+        "event_seq": event_seq,
+        "sleep_cycle_count": sleep_cycle_count,
+        "nodes_active": node_counts["active"],
+        "nodes_archived": node_counts["archived"],
+        "nodes_merged": node_counts["merged"],
+        "l0_pinned": l0_pinned,
+        "l0_candidates": l0_candidates,
+        "open_conflicts": open_conflicts,
+        "pending_events": pending_events,
+        "sessions_count": sessions_count,
+        "running_sleep_runs": running_sleep_runs,
+    }
+
+
+def _export_l1_snapshot_from_conn(conn: sqlite3.Connection) -> L1SnapshotState:
+    nodes = tuple(
+        _row_to_node(r)
+        for r in conn.execute("SELECT * FROM nodes ORDER BY node_id").fetchall()
+    )
+    sources = tuple(
+        _row_to_node_source(r)
+        for r in conn.execute(
+            "SELECT * FROM node_sources ORDER BY node_id, event_id"
+        ).fetchall()
+    )
+    triggers = tuple(
+        _row_to_trigger(r)
+        for r in conn.execute(
+            "SELECT * FROM triggers ORDER BY node_id, normalized_phrase"
+        ).fetchall()
+    )
+    edges = tuple(
+        _row_to_edge(r)
+        for r in conn.execute(
+            "SELECT * FROM edges ORDER BY src_id, dst_id, relation_type"
+        ).fetchall()
+    )
+    distinct_pairs = tuple(
+        _row_to_distinct_pair(r)
+        for r in conn.execute(
+            "SELECT * FROM distinct_pairs ORDER BY node_a, node_b"
+        ).fetchall()
+    )
+    activations = tuple(
+        _row_to_node_activation(r)
+        for r in conn.execute(
+            """
+            SELECT * FROM node_activations
+            ORDER BY node_id, event_seq, activation_kind,
+                     CASE WHEN event_id IS NULL THEN 0 ELSE 1 END, event_id
+            """
+        ).fetchall()
+    )
+    conflicts = tuple(
+        _row_to_conflict(r)
+        for r in conn.execute(
+            "SELECT * FROM conflicts ORDER BY fingerprint"
+        ).fetchall()
+    )
+    return L1SnapshotState(
+        nodes=nodes,
+        node_sources=sources,
+        triggers=triggers,
+        edges=edges,
+        distinct_pairs=distinct_pairs,
+        node_activations=activations,
+        conflicts=conflicts,
+    )
+
+
+def read_ui_status_readonly(
+    db_path: Path, defaults: MemoryConfig
+) -> tuple[dict[str, Any], RuntimeSettings, list[Node]]:
+    """Strictly read-only SQLite read (`PRAGMA query_only=ON`) for UI status endpoint."""
+    conn = open_readonly_connection(db_path)
+    try:
+        ver = get_schema_version(conn)
+        if ver > CURRENT_SCHEMA_VERSION:
+            raise UnsupportedSchemaVersionError(ver, CURRENT_SCHEMA_VERSION)
+        summary = _read_profile_summary_from_conn(conn)
+        settings, _ = _read_runtime_settings_from_conn(conn, defaults)
+        l0_rows = conn.execute(
+            """
+            SELECT * FROM nodes
+            WHERE status = 'active' AND l0_status = 'pinned'
+            ORDER BY created_at ASC, node_id ASC
+            """
+        ).fetchall()
+        l0_nodes = [_row_to_node(r) for r in l0_rows]
+        return summary, settings, l0_nodes
+    except (StorageError, ValidationError, UnsupportedSchemaVersionError):
+        raise
+    except sqlite3.Error as exc:
+        raise StorageError(f"Failed reading profile status from {db_path}: {exc}") from exc
+    finally:
+        conn.close()
+
+
+def read_ui_runtime_settings_readonly(
+    db_path: Path, defaults: MemoryConfig
+) -> tuple[RuntimeSettings, set[str]]:
+    """Strictly read-only SQLite read (`PRAGMA query_only=ON`) for UI config endpoint."""
+    conn = open_readonly_connection(db_path)
+    try:
+        ver = get_schema_version(conn)
+        if ver > CURRENT_SCHEMA_VERSION:
+            raise UnsupportedSchemaVersionError(ver, CURRENT_SCHEMA_VERSION)
+        return _read_runtime_settings_from_conn(conn, defaults)
+    except (StorageError, ValidationError, UnsupportedSchemaVersionError):
+        raise
+    except sqlite3.Error as exc:
+        raise StorageError(f"Failed reading runtime settings from {db_path}: {exc}") from exc
+    finally:
+        conn.close()
+
+
+def export_l1_snapshot_readonly(db_path: Path) -> L1SnapshotState:
+    """Strictly read-only L1 snapshot export (`PRAGMA query_only=ON`)."""
+    conn = open_readonly_connection(db_path)
+    try:
+        return _export_l1_snapshot_from_conn(conn)
+    except sqlite3.Error as exc:
+        raise StorageError(f"Failed reading L1 snapshot from {db_path}: {exc}") from exc
+    finally:
+        conn.close()
+
+
 def _row_to_session(row: sqlite3.Row) -> SessionRecord:
     return SessionRecord(
         session_id=row["session_id"],
@@ -527,11 +749,86 @@ class SQLiteStore:
             compression_profile=str(values["compression_profile"]),
         )
 
+    def list_runtime_setting_overrides(self) -> set[str]:
+        """Return runtime setting keys explicitly overridden in `kv_state`."""
+        rows = self.conn.execute(
+            "SELECT key FROM kv_state WHERE key LIKE 'setting.%'"
+        ).fetchall()
+        out: set[str] = set()
+        for row in rows:
+            setting_key = str(row["key"]).removeprefix("setting.")
+            if setting_key in RUNTIME_INT_SETTING_MINS or setting_key in {
+                "projection_mode",
+                "compression_profile",
+            }:
+                out.add(setting_key)
+        return out
+
     def set_runtime_setting(self, key: str, value: int | str) -> int | str:
         """Validate and persist a runtime setting under kv_state('setting.<key>')."""
         validated = validate_runtime_setting(key, value)
         self.set_kv(f"setting.{key}", str(validated))
         return validated
+
+    def get_profile_summary(self) -> dict[str, Any]:
+        """Return lightweight read-only counters for UI header/status views (no DDL changes)."""
+        conn = self.conn
+        schema_version = get_schema_version(conn)
+        profile_id = self.get_kv("profile_id")
+        event_seq = self.get_event_seq()
+        sleep_cycle_count = self.get_sleep_cycle_count()
+
+        node_counts = {"active": 0, "archived": 0, "merged": 0, "reconsidered": 0}
+        for r in conn.execute(
+            "SELECT status, COUNT(*) AS cnt FROM nodes GROUP BY status"
+        ).fetchall():
+            st = str(r["status"])
+            if st in node_counts:
+                node_counts[st] = int(r["cnt"])
+
+        l0_pinned = int(
+            conn.execute(
+                "SELECT COUNT(*) FROM nodes WHERE status = 'active' AND l0_status = 'pinned'"
+            ).fetchone()[0]
+        )
+        l0_candidates = int(
+            conn.execute(
+                "SELECT COUNT(*) FROM nodes WHERE status = 'active' AND l0_status = 'candidate'"
+            ).fetchone()[0]
+        )
+        open_conflicts = int(
+            conn.execute(
+                "SELECT COUNT(*) FROM conflicts WHERE status = 'open'"
+            ).fetchone()[0]
+        )
+        pending_events = int(
+            conn.execute(
+                "SELECT COUNT(*) FROM events WHERE sleep_status = 'pending'"
+            ).fetchone()[0]
+        )
+        sessions_count = int(
+            conn.execute("SELECT COUNT(*) FROM sessions").fetchone()[0]
+        )
+        running_sleep_runs = int(
+            conn.execute(
+                "SELECT COUNT(*) FROM sleep_runs WHERE status = 'running'"
+            ).fetchone()[0]
+        )
+        return {
+            "profile_id": profile_id,
+            "schema_version": schema_version,
+            "event_seq": event_seq,
+            "sleep_cycle_count": sleep_cycle_count,
+            "nodes_active": node_counts["active"],
+            "nodes_archived": node_counts["archived"],
+            "nodes_merged": node_counts["merged"],
+            "l0_pinned": l0_pinned,
+            "l0_candidates": l0_candidates,
+            "open_conflicts": open_conflicts,
+            "pending_events": pending_events,
+            "sessions_count": sessions_count,
+            "running_sleep_runs": running_sleep_runs,
+        }
 
     # ------------------------------------------------------------------
     # L2 — sessions, append-only events, events_fts

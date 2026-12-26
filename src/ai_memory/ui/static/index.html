@@ -1,0 +1,493 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <meta name="csrf-token" content="__AI_MEMORY_CSRF_TOKEN__">
+  <title>ai-memory — Настройки</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg">
+  <script src="/static/js/theme-init.js"></script>
+  <link rel="stylesheet" href="/static/styles.css">
+  <link rel="stylesheet" href="/static/forced-colors.css" media="(forced-colors: active)">
+</head>
+<body>
+  <header class="app-header">
+    <div class="header-inner">
+      <div class="header-brand">
+        <a class="brand-link" href="/" aria-label="ai-memory">
+          <svg class="brand-mark" viewBox="0 0 32 32" width="26" height="26" fill="none" aria-hidden="true">
+            <rect x="2" y="2" width="28" height="28" rx="7" fill="currentColor" class="brand-mark-bg"/>
+            <path d="M10 11.5L16 8.5L22 11.5M10 11.5V19.5L16 23L22 19.5V11.5M16 15.5V23M16 15.5L10 11.5M16 15.5L22 11.5" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+            <circle cx="16" cy="8.5" r="1.9" fill="#ffffff"/>
+            <circle cx="10" cy="19.5" r="1.9" fill="#ffffff"/>
+            <circle cx="22" cy="19.5" r="1.9" fill="#ffffff"/>
+          </svg>
+          <span class="brand-name">ai-memory</span>
+        </a>
+        <nav class="main-nav" aria-label="Разделы">
+          <button type="button" class="nav-tab is-active" data-view="settings" aria-current="page">Настройки</button>
+        </nav>
+      </div>
+
+      <div class="header-meta">
+        <div id="header-profile-status" class="status-pill" aria-live="polite">
+          <span class="status-dot" aria-hidden="true"></span>
+          <span id="header-profile-text">Загрузка…</span>
+        </div>
+
+        <button
+          id="theme-menu-btn"
+          type="button"
+          class="icon-btn"
+          popovertarget="theme-popover"
+          aria-label="Тема оформления"
+          title="Тема оформления"
+        >
+          <svg class="icon theme-icon-light" viewBox="0 0 20 20" width="16" height="16" fill="none" aria-hidden="true">
+            <circle cx="10" cy="10" r="3.5" stroke="currentColor" stroke-width="1.6"/>
+            <path d="M10 2.5V4.2M10 15.8V17.5M2.5 10H4.2M15.8 10H17.5M4.7 4.7L5.9 5.9M14.1 14.1L15.3 15.3M15.3 4.7L14.1 5.9M5.9 14.1L4.7 15.3" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+          </svg>
+          <svg class="icon theme-icon-dark" viewBox="0 0 20 20" width="16" height="16" fill="none" aria-hidden="true">
+            <path d="M15.8 12.6A6.5 6.5 0 0 1 7.4 4.2a6.5 6.5 0 1 0 8.4 8.4Z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/>
+          </svg>
+          <span id="theme-current-label" class="theme-btn-label">Системная</span>
+        </button>
+
+        <div id="theme-popover" popover="auto" class="popover-panel theme-popover">
+          <div class="popover-head">
+            <span class="popover-title">Оформление</span>
+            <button type="button" class="popover-close" popovertarget="theme-popover" popovertargetaction="hide" aria-label="Закрыть">×</button>
+          </div>
+          <div class="popover-actions" id="theme-options">
+            <button type="button" class="popover-item" data-theme-choice="system" aria-pressed="true">Системная</button>
+            <button type="button" class="popover-item" data-theme-choice="light" aria-pressed="false">Светлая</button>
+            <button type="button" class="popover-item" data-theme-choice="dark" aria-pressed="false">Тёмная</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <main id="app-main" class="app-main">
+    <section id="init-banner" class="init-banner" hidden aria-labelledby="init-banner-title">
+      <div class="init-banner-copy">
+        <svg class="icon icon-warn" viewBox="0 0 20 20" width="18" height="18" fill="none" aria-hidden="true">
+          <path d="M10 3.2L17.2 16H2.8L10 3.2Z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/>
+          <path d="M10 8V11.3M10 13.8V14" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+        </svg>
+        <div>
+          <h2 id="init-banner-title" class="init-banner-title">Профиль ещё не инициализирован</h2>
+          <p id="init-banner-desc" class="init-banner-desc">Создайте базу памяти и локальный Git-репозиторий снимков перед началом работы.</p>
+        </div>
+      </div>
+      <button id="init-profile-btn" type="button" class="btn btn-primary">Инициализировать профиль</button>
+    </section>
+
+    <section id="view-settings" class="view-section" aria-labelledby="settings-page-title">
+      <div class="page-head">
+        <h1 id="settings-page-title" class="page-title">Настройки профиля</h1>
+        <div id="settings-paths-meta" class="paths-meta" aria-label="Пути профиля"></div>
+      </div>
+
+      <div class="settings-grid">
+        <!-- Primary Card 1: LLM & ai-memory.toml -->
+        <article class="card card-primary" aria-labelledby="llm-card-title">
+          <div class="card-head">
+            <h2 id="llm-card-title" class="card-title">Подключение LLM</h2>
+            <div class="segmented" role="tablist" aria-label="Профиль модели">
+              <button type="button" id="tab-solver" class="segmented-btn is-active" role="tab" aria-selected="true" data-llm-target="solver">Solver</button>
+              <button type="button" id="tab-archivist" class="segmented-btn" role="tab" aria-selected="false" data-llm-target="archivist">Archivist</button>
+            </div>
+          </div>
+
+          <form id="llm-file-form" class="card-form" novalidate aria-labelledby="llm-card-title">
+            <div id="external-url-warning" class="inline-notice notice-warn" hidden role="status">
+              <svg class="icon" viewBox="0 0 20 20" width="16" height="16" fill="none" aria-hidden="true">
+                <path d="M10 3.2L17.2 16H2.8L10 3.2Z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/>
+                <path d="M10 8V11.3M10 13.8V14" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+              </svg>
+              <span>Внешний HTTPS-сервер: тексты диалогов и фрагменты памяти будут покидать устройство</span>
+            </div>
+
+            <div class="field-row field-row-single">
+              <div class="field">
+                <label for="llm-base-url">Base URL <span class="req" aria-hidden="true">*</span></label>
+                <input
+                  id="llm-base-url"
+                  name="base_url"
+                  type="url"
+                  required
+                  spellcheck="false"
+                  autocorrect="off"
+                  autocapitalize="none"
+                  autocomplete="off"
+                  placeholder="http://127.0.0.1:1235/v1"
+                  aria-describedby="llm-base-url-err"
+                >
+                <span id="llm-base-url-err" class="field-error" aria-live="polite"></span>
+              </div>
+            </div>
+
+            <div class="field-row field-row-2">
+              <div class="field">
+                <label for="llm-model">Модель <span class="req" aria-hidden="true">*</span></label>
+                <input
+                  id="llm-model"
+                  name="model"
+                  type="text"
+                  list="probe-models-datalist"
+                  required
+                  spellcheck="false"
+                  autocorrect="off"
+                  autocapitalize="none"
+                  autocomplete="off"
+                  placeholder="qwen/qwen4-35b-a3b"
+                  aria-describedby="llm-model-err"
+                >
+                <datalist id="probe-models-datalist"></datalist>
+                <span id="llm-model-err" class="field-error" aria-live="polite"></span>
+              </div>
+
+              <div class="field">
+                <label for="llm-structured-mode">Режим JSON-схемы</label>
+                <select id="llm-structured-mode" name="structured_mode">
+                  <option value="json_schema">json_schema (strict)</option>
+                  <option value="json_object_fallback">json_object_fallback</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="field-row field-row-3">
+              <div class="field">
+                <label for="llm-temperature">Температура</label>
+                <input
+                  id="llm-temperature"
+                  name="temperature"
+                  type="number"
+                  min="0"
+                  max="2"
+                  step="0.05"
+                  required
+                  inputmode="decimal"
+                  aria-describedby="llm-temperature-err"
+                >
+                <span id="llm-temperature-err" class="field-error" aria-live="polite"></span>
+              </div>
+
+              <div class="field">
+                <label for="llm-max-tokens">Макс. токенов</label>
+                <input
+                  id="llm-max-tokens"
+                  name="max_tokens"
+                  type="number"
+                  min="1"
+                  step="1"
+                  inputmode="numeric"
+                  placeholder="Без лимита"
+                  aria-describedby="llm-max-tokens-err"
+                >
+                <span id="llm-max-tokens-err" class="field-error" aria-live="polite"></span>
+              </div>
+
+              <div class="field">
+                <label for="llm-read-timeout">Таймаут чтения, с</label>
+                <input
+                  id="llm-read-timeout"
+                  name="read_timeout_sec"
+                  type="number"
+                  min="0"
+                  step="any"
+                  required
+                  inputmode="decimal"
+                  aria-describedby="llm-read-timeout-err"
+                >
+                <span id="llm-read-timeout-err" class="field-error" aria-live="polite"></span>
+              </div>
+            </div>
+
+            <div class="field-row field-row-2">
+              <div class="field">
+                <label for="llm-api-key">API-ключ</label>
+                <div class="input-with-action">
+                  <input
+                    id="llm-api-key"
+                    name="api_key"
+                    type="password"
+                    autocomplete="off"
+                    spellcheck="false"
+                    autocorrect="off"
+                    autocapitalize="none"
+                    placeholder="Локальный ключ по умолчанию"
+                  >
+                  <button
+                    id="toggle-api-key-btn"
+                    type="button"
+                    class="field-action-btn"
+                    aria-pressed="false"
+                    aria-label="Показать API-ключ"
+                    title="Показать API-ключ"
+                  >
+                    <svg class="icon" viewBox="0 0 20 20" width="16" height="16" fill="none" aria-hidden="true">
+                      <path d="M2.5 10S5.5 5 10 5s7.5 5 7.5 5-3 5-7.5 5-7.5-5-7.5-5Z" stroke="currentColor" stroke-width="1.5"/>
+                      <circle cx="10" cy="10" r="2.2" stroke="currentColor" stroke-width="1.5"/>
+                    </svg>
+                  </button>
+                </div>
+              </div>
+
+              <div class="field">
+                <label for="llm-reasoning-effort">Reasoning effort</label>
+                <select id="llm-reasoning-effort" name="reasoning_effort">
+                  <option value="">Серверный дефолт (не задавать)</option>
+                  <option value="low">low</option>
+                  <option value="medium">medium</option>
+                  <option value="high">high</option>
+                </select>
+              </div>
+            </div>
+
+            <div id="probe-result-box" class="probe-result" hidden aria-live="polite">
+              <div class="probe-result-head">
+                <span id="probe-result-text"></span>
+              </div>
+              <div id="probe-models-chips" class="chip-list" hidden></div>
+            </div>
+
+            <div class="card-footer">
+              <button id="probe-llm-btn" type="button" class="btn btn-secondary">Проверить подключение</button>
+              <button id="save-file-config-btn" type="submit" class="btn btn-primary">Сохранить ai-memory.toml</button>
+            </div>
+          </form>
+        </article>
+
+        <!-- Primary Card 2: Runtime kv_state settings -->
+        <article class="card card-secondary" aria-labelledby="runtime-card-title">
+          <div class="card-head">
+            <div class="card-head-title-group">
+              <h2 id="runtime-card-title" class="card-title">Живые лимиты памяти</h2>
+              <button
+                type="button"
+                class="help-btn"
+                popovertarget="runtime-help-popover"
+                aria-label="Справка о живых лимитах"
+                title="О живых лимитах памяти"
+              >?</button>
+              <div id="runtime-help-popover" popover="auto" class="popover-panel help-popover">
+                <div class="popover-head">
+                  <span class="popover-title">Хранение в memory.db (kv_state)</span>
+                  <button type="button" class="popover-close" popovertarget="runtime-help-popover" popovertargetaction="hide" aria-label="Закрыть">×</button>
+                </div>
+                <p class="popover-copy">Применяются сразу на следующем ходе и имеют приоритет над значениями из <code>ai-memory.toml</code>. Сохраняются при откате L1.</p>
+              </div>
+            </div>
+            <span class="card-unit-hint">лимиты в токенах</span>
+          </div>
+
+          <div id="runtime-uninitialized" class="empty-state" hidden>
+            <p class="empty-state-title">База профиля ещё не создана</p>
+            <p class="empty-state-desc">Живые лимиты памяти в <code>memory.db</code> станут доступны сразу после инициализации профиля выше.</p>
+          </div>
+
+          <form id="runtime-settings-form" class="card-form" novalidate aria-labelledby="runtime-card-title">
+            <div class="field-row field-row-2">
+              <div class="field">
+                <div class="label-row">
+                  <label for="rt-max-history">Окно истории</label>
+                  <span class="override-dot" data-override-for="max_history_tokens" hidden>БД</span>
+                </div>
+                <input id="rt-max-history" name="max_history_tokens" type="number" min="1024" step="1" required inputmode="numeric" aria-describedby="rt-max-history-err">
+                <span id="rt-max-history-err" class="field-error" aria-live="polite"></span>
+              </div>
+
+              <div class="field">
+                <div class="label-row">
+                  <label for="rt-max-l0">Мягкий порог L0</label>
+                  <span class="override-dot" data-override-for="max_l0_tokens" hidden>БД</span>
+                </div>
+                <input id="rt-max-l0" name="max_l0_tokens" type="number" min="100" step="1" required inputmode="numeric" aria-describedby="rt-max-l0-err">
+                <span id="rt-max-l0-err" class="field-error" aria-live="polite"></span>
+              </div>
+            </div>
+
+            <div class="field-row field-row-2">
+              <div class="field">
+                <div class="label-row">
+                  <label for="rt-dynamic-budget">Бюджет L1</label>
+                  <span class="override-dot" data-override-for="total_dynamic_token_budget" hidden>БД</span>
+                </div>
+                <input id="rt-dynamic-budget" name="total_dynamic_token_budget" type="number" min="0" step="1" required inputmode="numeric" aria-describedby="rt-dynamic-budget-err">
+                <span id="rt-dynamic-budget-err" class="field-error" aria-live="polite"></span>
+              </div>
+
+              <div class="field">
+                <div class="label-row">
+                  <label for="rt-pending-budget">Буфер до сна</label>
+                  <span class="override-dot" data-override-for="max_pending_fallback_tokens" hidden>БД</span>
+                </div>
+                <input id="rt-pending-budget" name="max_pending_fallback_tokens" type="number" min="0" step="1" required inputmode="numeric" aria-describedby="rt-pending-budget-err">
+                <span id="rt-pending-budget-err" class="field-error" aria-live="polite"></span>
+              </div>
+            </div>
+
+            <div class="field-row field-row-2">
+              <div class="field">
+                <div class="label-row">
+                  <label for="rt-projection-mode">Режим проекции L1</label>
+                  <span class="override-dot" data-override-for="projection_mode" hidden>БД</span>
+                </div>
+                <select id="rt-projection-mode" name="projection_mode">
+                  <option value="gradient">gradient</option>
+                  <option value="n1_only">n1_only</option>
+                  <option value="n2_only">n2_only</option>
+                  <option value="beacons_only">beacons_only</option>
+                </select>
+              </div>
+
+              <div class="field">
+                <div class="label-row">
+                  <label for="rt-compression-profile">Профиль сжатия</label>
+                  <span class="override-dot" data-override-for="compression_profile" hidden>БД</span>
+                </div>
+                <select id="rt-compression-profile" name="compression_profile">
+                  <option value="compact_k3">compact_k3</option>
+                  <option value="default_k3">default_k3</option>
+                  <option value="detailed_k3">detailed_k3</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="card-footer">
+              <span class="footer-note">L0 всегда подаётся целиком в N1</span>
+              <button id="save-runtime-btn" type="submit" class="btn btn-tonal">Применить лимиты</button>
+            </div>
+          </form>
+        </article>
+      </div>
+
+      <!-- Collapsed advanced TOML parameters -->
+      <details id="advanced-config-details" class="advanced-details">
+        <summary class="advanced-summary">
+          <span class="advanced-summary-title">Расширенные параметры ai-memory.toml</span>
+          <span class="advanced-summary-hint">сон · сжатие · забывание · подключение</span>
+        </summary>
+        <div class="advanced-body">
+          <fieldset class="adv-group">
+            <legend>Конвейер сна</legend>
+            <div class="field-row field-row-2">
+              <div class="field">
+                <label for="adv-batch-events">Макс. событий в батче</label>
+                <input id="adv-batch-events" type="number" min="1" step="1" inputmode="numeric" aria-describedby="adv-batch-events-err">
+                <span id="adv-batch-events-err" class="field-error" aria-live="polite"></span>
+              </div>
+              <div class="field">
+                <label for="adv-batch-tokens">Макс. токенов в батче</label>
+                <input id="adv-batch-tokens" type="number" min="128" step="1" inputmode="numeric" aria-describedby="adv-batch-tokens-err">
+                <span id="adv-batch-tokens-err" class="field-error" aria-live="polite"></span>
+              </div>
+              <div class="field">
+                <label for="adv-max-batches">Батчей за один запуск</label>
+                <input id="adv-max-batches" type="number" min="1" step="1" inputmode="numeric" aria-describedby="adv-max-batches-err">
+                <span id="adv-max-batches-err" class="field-error" aria-live="polite"></span>
+              </div>
+              <div class="field">
+                <label for="adv-phase-retries">Повторов фазы (retry)</label>
+                <input id="adv-phase-retries" type="number" min="1" step="1" inputmode="numeric" aria-describedby="adv-phase-retries-err">
+                <span id="adv-phase-retries-err" class="field-error" aria-live="polite"></span>
+              </div>
+            </div>
+            <div class="checkbox-row">
+              <input id="adv-strict-atomicity" type="checkbox">
+              <label for="adv-strict-atomicity">Строгая атомарность батча (bisect при сбое фазы)</label>
+            </div>
+            <div class="checkbox-row">
+              <input id="adv-drop-invalid" type="checkbox">
+              <label for="adv-drop-invalid">Отбрасывать битые операции после исчерпания retry (opt-in)</label>
+            </div>
+          </fieldset>
+
+          <fieldset class="adv-group">
+            <legend>Сжатие и сеть</legend>
+            <div class="field-row field-row-2">
+              <div class="field">
+                <label for="adv-comp-preset">Базовый пресет сжатия</label>
+                <select id="adv-comp-preset">
+                  <option value="compact_k3">compact_k3</option>
+                  <option value="default_k3">default_k3</option>
+                  <option value="detailed_k3">detailed_k3</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="adv-n1-tokens">Лимит N1, токены</label>
+                <input id="adv-n1-tokens" type="number" min="32" step="1" inputmode="numeric" aria-describedby="adv-n1-tokens-err">
+                <span id="adv-n1-tokens-err" class="field-error" aria-live="polite"></span>
+              </div>
+              <div class="field">
+                <label for="adv-n2-tokens">Лимит N2, токены</label>
+                <input id="adv-n2-tokens" type="number" min="10" step="1" inputmode="numeric" aria-describedby="adv-n2-tokens-err">
+                <span id="adv-n2-tokens-err" class="field-error" aria-live="polite"></span>
+              </div>
+              <div class="field">
+                <label for="adv-connect-timeout-solver">Подключение Solver, с</label>
+                <input id="adv-connect-timeout-solver" type="number" min="0" step="any" inputmode="decimal" aria-describedby="adv-connect-timeout-solver-err">
+                <span id="adv-connect-timeout-solver-err" class="field-error" aria-live="polite"></span>
+              </div>
+              <div class="field">
+                <label for="adv-connect-timeout-archivist">Подключение Archivist, с</label>
+                <input id="adv-connect-timeout-archivist" type="number" min="0" step="any" inputmode="decimal" aria-describedby="adv-connect-timeout-archivist-err">
+                <span id="adv-connect-timeout-archivist-err" class="field-error" aria-live="polite"></span>
+              </div>
+            </div>
+          </fieldset>
+
+          <fieldset class="adv-group">
+            <legend>Забывание (Модель 3)</legend>
+            <div class="field-row field-row-2">
+              <div class="field">
+                <label for="adv-b-evict">Порог вытеснения B_evict</label>
+                <input id="adv-b-evict" type="number" step="0.1" inputmode="decimal" aria-describedby="adv-b-evict-err">
+                <span id="adv-b-evict-err" class="field-error" aria-live="polite"></span>
+              </div>
+              <div class="field">
+                <label for="adv-cluster-floor">Щит кластера (мин. U/T)</label>
+                <input id="adv-cluster-floor" type="number" min="1" step="1" inputmode="numeric" aria-describedby="adv-cluster-floor-err">
+                <span id="adv-cluster-floor-err" class="field-error" aria-live="polite"></span>
+              </div>
+              <div class="field">
+                <label for="adv-du">Распад d_U</label>
+                <input id="adv-du" type="number" min="0" max="0.99" step="any" inputmode="decimal" aria-describedby="adv-du-err">
+                <span id="adv-du-err" class="field-error" aria-live="polite"></span>
+              </div>
+              <div class="field">
+                <label for="adv-da">Распад d_A</label>
+                <input id="adv-da" type="number" min="0" max="0.99" step="any" inputmode="decimal" aria-describedby="adv-da-err">
+                <span id="adv-da-err" class="field-error" aria-live="polite"></span>
+              </div>
+            </div>
+          </fieldset>
+        </div>
+        <div class="advanced-footer">
+          <span class="footer-note">Сохраняется вместе с основной формой в ai-memory.toml</span>
+          <button id="save-advanced-btn" type="button" class="btn btn-secondary">Сохранить ai-memory.toml</button>
+        </div>
+      </details>
+    </section>
+  </main>
+
+  <dialog id="confirm-dialog" class="modal-dialog" aria-labelledby="confirm-dialog-title">
+    <h1 id="confirm-dialog-title" class="dialog-title">Подтверждение</h1>
+    <p id="confirm-dialog-message" class="dialog-message"></p>
+    <form method="dialog" class="dialog-actions">
+      <button type="submit" value="cancel" class="btn btn-secondary" autofocus>Отмена</button>
+      <button id="confirm-dialog-ok" type="submit" value="confirm" class="btn btn-primary">Подтвердить</button>
+    </form>
+  </dialog>
+
+  <div id="status-toast" class="status-toast" role="status" aria-live="polite" hidden>
+    <span id="status-toast-icon" class="toast-dot" aria-hidden="true"></span>
+    <span id="status-toast-text"></span>
+  </div>
+
+  <script type="module" src="/static/js/app.js"></script>
+</body>
+</html>

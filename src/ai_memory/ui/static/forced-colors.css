@@ -1,0 +1,23 @@
+/* High-contrast / Windows Forced Colors Mode overrides */
+@media (forced-colors: active) {
+  .card,
+  .init-banner,
+  .status-pill,
+  .popover-panel,
+  .modal-dialog,
+  .advanced-details,
+  .status-toast,
+  .probe-result,
+  .inline-notice {
+    border: 1px solid CanvasText;
+  }
+
+  .btn-primary,
+  .btn-secondary,
+  .icon-btn,
+  .help-btn,
+  .nav-tab.is-active,
+  .segmented-btn.is-active {
+    border: 1px solid ButtonText;
+  }
+}

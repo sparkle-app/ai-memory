@@ -25,6 +25,7 @@ import os
 import sys
 import tempfile
 import uuid
+import webbrowser
 from collections.abc import Callable, Sequence
 from dataclasses import asdict, replace
 from pathlib import Path
@@ -81,6 +82,7 @@ from ai_memory.storage.profile_io import (
     verify_profile,
 )
 from ai_memory.storage.sqlite_store import SQLiteStore
+from ai_memory.ui.server import AIMemoryUIServer, validate_ui_host, validate_ui_port
 
 LLMFactory = Callable[[LLMProfileConfig], LLMClient]
 
@@ -1509,6 +1511,71 @@ def _cmd_bench(args: argparse.Namespace, *, stdout: TextIO) -> int:
     return 0 if report.all_passed else 1
 
 
+def _resolve_ui_config_and_path(
+    args: argparse.Namespace,
+) -> tuple[MemoryConfig, Path]:
+    """Resolve active MemoryConfig and target ai-memory.toml path for `ai-memory ui`."""
+    raw_data_dir: str | None = getattr(args, "data_dir", None)
+    if not raw_data_dir:
+        env_dir = os.environ.get("AI_MEMORY_DATA_DIR", "").strip()
+        if env_dir:
+            raw_data_dir = env_dir
+    raw_cfg_path: str | None = getattr(args, "config", None)
+
+    if raw_cfg_path:
+        cfg_path = Path(raw_cfg_path).resolve()
+        cfg = load_config(cfg_path, data_dir=raw_data_dir)
+        return cfg, cfg_path
+
+    if not raw_data_dir:
+        raise ConfigError(
+            "Specify --data-dir (or AI_MEMORY_DATA_DIR) or --config to start `ai-memory ui`"
+        )
+
+    data_path = Path(raw_data_dir)
+    default_toml = (data_path / "ai-memory.toml").resolve()
+    if default_toml.is_file():
+        cfg = load_config(default_toml, data_dir=data_path)
+    else:
+        cfg = MemoryConfig(data_dir=data_path)
+    return cfg, default_toml
+
+
+def _cmd_ui(
+    args: argparse.Namespace,
+    *,
+    llm_factory: LLMFactory,
+    stdout: TextIO,
+) -> int:
+    cfg, config_path = _resolve_ui_config_and_path(args)
+    host = validate_ui_host(args.host)
+    port = validate_ui_port(args.port)
+
+    server = AIMemoryUIServer(
+        cfg,
+        config_path=config_path,
+        host=host,
+        port=port,
+        llm_client_factory=llm_factory,
+    )
+    try:
+        _write_line(
+            stdout,
+            f"ai-memory UI listening on {server.url} "
+            f"(data_dir={cfg.data_dir}, config={config_path}) — press Ctrl+C to stop",
+        )
+        if not args.no_browser:
+            webbrowser.open(server.url)
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
+        return 0
+    finally:
+        server.shutdown()
+        server.close()
+
+
 # ---------------------------------------------------------------------------
 # Parser construction & entry points
 # ---------------------------------------------------------------------------
@@ -1808,6 +1875,30 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional explicit max_tokens override for --mode live",
     )
 
+    # 14. ui
+    p_ui = sub.add_parser(
+        "ui",
+        parents=[common],
+        help="Start local loopback Web UI server (zero external runtime deps)",
+    )
+    p_ui.add_argument(
+        "--host",
+        default="127.0.0.1",
+        help="Loopback bind host (127.0.0.1, localhost, or ::1)",
+    )
+    p_ui.add_argument(
+        "--port",
+        type=int,
+        default=8765,
+        help="TCP port to listen on (0..65535, default 8765)",
+    )
+    p_ui.add_argument(
+        "--no-browser",
+        action="store_true",
+        default=False,
+        help="Do not automatically open the default browser",
+    )
+
     return parser
 
 
@@ -1863,6 +1954,8 @@ def run_cli(
             return _cmd_profile(args, stdout=out_stream)
         if cmd == "bench":
             return _cmd_bench(args, stdout=out_stream)
+        if cmd == "ui":
+            return _cmd_ui(args, llm_factory=factory, stdout=out_stream)
         raise ValidationError(f"Unknown command: {cmd!r}")  # pragma: no cover
     except (AIMemoryError, ValueError, NotImplementedError, OSError) as exc:
         if as_json:
