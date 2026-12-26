@@ -1,0 +1,100 @@
+@echo off
+setlocal EnableExtensions
+chcp 65001 >nul 2>nul
+
+rem --- Настройки запуска (можно переопределить под свой профиль и порт) ---
+set "REPO_DIR=%~dp0"
+if "%REPO_DIR:~-1%"=="\" set "REPO_DIR=%REPO_DIR:~0,-1%"
+set "DEFAULT_DATA_DIR=%REPO_DIR%\my_profile"
+set "UI_HOST=127.0.0.1"
+set "UI_PORT=8765"
+set "STARTUP_TIMEOUT_SEC=20"
+
+set "DATA_DIR=%DEFAULT_DATA_DIR%"
+if not "%~1"=="" set "DATA_DIR=%~f1"
+
+cd /d "%REPO_DIR%"
+if errorlevel 1 (
+  echo [ai-memory] Не удалось перейти в каталог репозитория: "%REPO_DIR%"
+  pause
+  exit /b 1
+)
+
+set "UI_URL=http://%UI_HOST%:%UI_PORT%/"
+set "STATUS_URL=http://%UI_HOST%:%UI_PORT%/api/v1/status"
+set "AI_MEM_EXE=%REPO_DIR%\.venv\Scripts\ai-memory.exe"
+set "PY_EXE=%REPO_DIR%\.venv\Scripts\python.exe"
+
+rem --- 1. Проверяем, не запущен ли уже сервер ai-memory UI ---
+call :check_status
+if not errorlevel 1 goto :open_ui
+
+rem --- 2. Проверяем наличие виртуального окружения ---
+if not exist "%AI_MEM_EXE%" (
+  echo [ai-memory] Не найден исполняемый файл: "%AI_MEM_EXE%"
+  echo Создайте окружение .venv и установите пакет: pip install -e ".[dev]"
+  pause
+  exit /b 1
+)
+
+rem --- 3. Мягкий запуск локального сервера LM Studio (если lms есть в PATH) ---
+where lms >nul 2>nul
+if not errorlevel 1 (
+  echo [ai-memory] Проверка локального сервера LM Studio ^(lms^)...
+  call lms server start >nul 2>nul
+)
+
+rem --- 4. Запускаем сервер в свёрнутом окне без автооткрытия второй вкладки ---
+echo [ai-memory] Запуск локального сервера UI ^(%UI_URL%^) для профиля "%DATA_DIR%"...
+start "ai-memory UI" /min "%AI_MEM_EXE%" ui --data-dir "%DATA_DIR%" --host %UI_HOST% --port %UI_PORT% --no-browser
+
+rem --- 5. Ждём готовности /api/v1/status ---
+set /a "ELAPSED=0"
+:wait_loop
+call :check_status
+if not errorlevel 1 goto :open_ui
+set /a "ELAPSED+=1"
+if %ELAPSED% GEQ %STARTUP_TIMEOUT_SEC% (
+  echo.
+  echo [ai-memory] Ошибка: сервер не ответил по адресу %STATUS_URL% за %STARTUP_TIMEOUT_SEC% с.
+  echo Проверьте свёрнутое окно "ai-memory UI" на панели задач ^(возможно, порт %UI_PORT% занят^).
+  echo.
+  pause
+  exit /b 1
+)
+ping -n 2 127.0.0.1 >nul
+goto :wait_loop
+
+:open_ui
+set "BROWSER_EXE="
+if exist "%ProgramFiles(x86)%\Microsoft\Edge\Application\msedge.exe" set "BROWSER_EXE=%ProgramFiles(x86)%\Microsoft\Edge\Application\msedge.exe"
+if not defined BROWSER_EXE if exist "%ProgramFiles%\Microsoft\Edge\Application\msedge.exe" set "BROWSER_EXE=%ProgramFiles%\Microsoft\Edge\Application\msedge.exe"
+if not defined BROWSER_EXE if exist "%ProgramFiles%\Google\Chrome\Application\chrome.exe" set "BROWSER_EXE=%ProgramFiles%\Google\Chrome\Application\chrome.exe"
+if not defined BROWSER_EXE if exist "%ProgramFiles(x86)%\Google\Chrome\Application\chrome.exe" set "BROWSER_EXE=%ProgramFiles(x86)%\Google\Chrome\Application\chrome.exe"
+if not defined BROWSER_EXE if exist "%LocalAppData%\Google\Chrome\Application\chrome.exe" set "BROWSER_EXE=%LocalAppData%\Google\Chrome\Application\chrome.exe"
+
+if not defined BROWSER_EXE (
+  for /f "delims=" %%B in ('where msedge 2^>nul') do if not defined BROWSER_EXE set "BROWSER_EXE=%%B"
+)
+if not defined BROWSER_EXE (
+  for /f "delims=" %%B in ('where chrome 2^>nul') do if not defined BROWSER_EXE set "BROWSER_EXE=%%B"
+)
+
+if defined BROWSER_EXE (
+  start "" "%BROWSER_EXE%" "--app=%UI_URL%"
+) else (
+  start "" "%UI_URL%"
+)
+exit /b 0
+
+:check_status
+where curl.exe >nul 2>nul
+if not errorlevel 1 (
+  curl.exe -fsS -o nul -I --connect-timeout 1 --max-time 2 "%STATUS_URL%" >nul 2>nul
+  exit /b %errorlevel%
+)
+if exist "%PY_EXE%" (
+  "%PY_EXE%" -c "import sys, urllib.request; req = urllib.request.Request(sys.argv[1], method='HEAD'); resp = urllib.request.urlopen(req, timeout=2); sys.exit(0 if 200 <= resp.status < 300 else 1)" "%STATUS_URL%" >nul 2>nul
+  exit /b %errorlevel%
+)
+exit /b 1
