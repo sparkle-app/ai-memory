@@ -296,6 +296,7 @@ def handle_profile_init(ctx: UIContext) -> dict[str, Any]:
                 meta = store.init_profile_metadata()
                 snaps = GitSnapshotStore(cfg.snapshots_dir)
                 snap_info = snaps.ensure_initialized()
+        ctx.clear_profile_caches()
 
     return {
         "ok": True,

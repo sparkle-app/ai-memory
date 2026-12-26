@@ -7,6 +7,7 @@ export function confirmAction({
   message = "",
   confirmLabel = "Подтвердить",
   cancelLabel = "Отмена",
+  destructive = false,
 }) {
   const dialog = document.getElementById("confirm-dialog");
   const titleEl = document.getElementById("confirm-dialog-title");
@@ -17,6 +18,8 @@ export function confirmAction({
   titleEl.textContent = title;
   msgEl.textContent = message;
   okBtn.textContent = confirmLabel;
+  okBtn.classList.toggle("btn-danger", Boolean(destructive));
+  okBtn.classList.toggle("btn-primary", !destructive);
   if (cancelBtn) {
     cancelBtn.textContent = cancelLabel;
   }

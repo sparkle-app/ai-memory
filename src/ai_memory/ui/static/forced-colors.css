@@ -6,13 +6,21 @@
   .popover-panel,
   .modal-dialog,
   .advanced-details,
+  .inline-details,
   .status-toast,
   .probe-result,
-  .inline-notice {
+  .inline-notice,
+  .file-dropzone,
+  .preview-panel,
+  .verify-box,
+  progress.ui-progress {
     border: 1px solid CanvasText;
   }
 
   .btn-primary,
+  .btn-danger,
+  .btn-danger-tonal,
+  .btn-tonal,
   .btn-secondary,
   .icon-btn,
   .help-btn,

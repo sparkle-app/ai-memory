@@ -6,12 +6,15 @@ import hmac
 import html
 import importlib.resources
 import json
+import select
 import socket
+import tempfile
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 from ai_memory.config import LOOPBACK_HOSTS, MemoryConfig
 from ai_memory.errors import (
@@ -28,6 +31,20 @@ from ai_memory.errors import (
     UnsupportedSchemaVersionError,
     ValidationError,
 )
+from ai_memory.ui.handlers.profile_import import (
+    MAX_ATTACH_UPLOAD_BYTES,
+    MAX_IMPORT_UPLOAD_BYTES,
+    handle_import_apply,
+    handle_import_preview,
+    handle_profile_attach,
+    handle_profile_verify,
+    parse_attach_params,
+    parse_export_params,
+    parse_import_params,
+    precheck_import_apply,
+    precheck_profile_attach,
+    prepare_profile_export,
+)
 from ai_memory.ui.handlers.system import (
     handle_get_config,
     handle_llm_probe,
@@ -39,6 +56,9 @@ from ai_memory.ui.handlers.system import (
 from ai_memory.ui.state import ActiveJobConflictError, UIContext, UILlmFactory
 
 _MAX_JSON_BODY_BYTES = 2 * 1024 * 1024  # 2 MiB
+_STREAM_CHUNK_BYTES = 64 * 1024  # 64 KiB
+_ERROR_DRAIN_MAX_BYTES = 1024 * 1024  # 1 MiB bounded drain for RFC 9112 §9.6 close
+_ERROR_DRAIN_MAX_SEC = 0.25
 _CSRF_HEADER = "X-AI-Memory-Token"
 _CSRF_PLACEHOLDER = "__AI_MEMORY_CSRF_TOKEN__"
 
@@ -127,7 +147,11 @@ def _map_exception_to_http(exc: BaseException) -> tuple[int, str, dict[str, Any]
             },
         )
     if isinstance(exc, ConflictStateError):
-        return 409, "conflict_state_error", {}
+        return (
+            409,
+            str(getattr(exc, "ui_code", "conflict_state_error")),
+            dict(getattr(exc, "ui_details", {})),
+        )
     if isinstance(exc, (EntityNotFoundError, InvalidSnapshotRefError)):
         return 404, "not_found", {}
     if isinstance(exc, (ValidationError, ConfigError, ImportFormatError)):
@@ -220,15 +244,86 @@ class _UIRequestHandler(BaseHTTPRequestHandler):
         content_length: int,
         cache_control: str,
         close_connection: bool = False,
+        extra_headers: tuple[tuple[str, str], ...] = (),
     ) -> None:
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(content_length))
         self.send_header("Cache-Control", cache_control)
         if close_connection:
             self.send_header("Connection", "close")
+        for name, value in extra_headers:
+            self.send_header(name, value)
         for name, value in _SECURITY_HEADERS:
             self.send_header(name, value)
         self.end_headers()
+
+    def _send_file_download(
+        self,
+        file_path: Path,
+        *,
+        content_type: str,
+        download_filename: str,
+    ) -> None:
+        size = file_path.stat().st_size
+        self.send_response(200)
+        self._send_common_headers(
+            content_type=content_type,
+            content_length=size,
+            cache_control="no-store",
+            extra_headers=(
+                ("Content-Disposition", f'attachment; filename="{download_filename}"'),
+            ),
+        )
+        try:
+            with file_path.open("rb") as fh:
+                while True:
+                    chunk = fh.read(_STREAM_CHUNK_BYTES)
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+        except (ConnectionError, OSError):
+            self.close_connection = True
+
+    def _graceful_close_after_error(self) -> None:
+        """RFC 9112 §9.6 half-close + bounded drain so Windows TCP never sends RST over 4xx JSON."""
+        try:
+            self.wfile.flush()
+        except OSError:
+            return
+        if self.command not in ("POST", "PUT", "PATCH", "DELETE"):
+            return
+        raw_len = (self.headers.get("Content-Length") or "").strip()
+        has_te = bool(self.headers.get("Transfer-Encoding"))
+        if not has_te and (not raw_len or raw_len == "0"):
+            return
+        try:
+            self.connection.shutdown(socket.SHUT_WR)
+        except OSError:
+            return
+
+        drained = 0
+        deadline = time.monotonic() + _ERROR_DRAIN_MAX_SEC
+        while drained < _ERROR_DRAIN_MAX_BYTES:
+            remaining_sec = deadline - time.monotonic()
+            if remaining_sec <= 0:
+                break
+            try:
+                readable, _, _ = select.select(
+                    [self.connection], [], [], min(0.05, remaining_sec)
+                )
+            except (OSError, ValueError):
+                break
+            if not readable:
+                break
+            try:
+                chunk = self.connection.recv(
+                    min(_STREAM_CHUNK_BYTES, _ERROR_DRAIN_MAX_BYTES - drained)
+                )
+            except OSError:
+                break
+            if not chunk:
+                break
+            drained += len(chunk)
 
     def _send_bytes(
         self,
@@ -251,6 +346,8 @@ class _UIRequestHandler(BaseHTTPRequestHandler):
         )
         if not head_only and payload:
             self.wfile.write(payload)
+        if close_connection:
+            self._graceful_close_after_error()
 
     def _send_json(
         self,
@@ -370,10 +467,70 @@ class _UIRequestHandler(BaseHTTPRequestHandler):
             )
 
         raw_bytes = self.rfile.read(length)
+        if len(raw_bytes) != length:
+            raise _BadJSONBodyError("Unexpected EOF while reading JSON request body")
         try:
             return json.loads(raw_bytes.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise _BadJSONBodyError(f"Malformed JSON request body: {exc}") from exc
+
+    def _stream_raw_body_to_temp_file(
+        self,
+        *,
+        safe_filename: str,
+        max_bytes: int,
+    ) -> tuple[tempfile.TemporaryDirectory[str], Path]:
+        """Stream raw binary upload (`application/octet-stream`) in 64 KiB chunks to disk."""
+        if self.headers.get("Transfer-Encoding"):
+            raise _LengthRequiredError(
+                "Chunked Transfer-Encoding is not supported for binary uploads; "
+                "send an explicit Content-Length header"
+            )
+        raw_len = self.headers.get("Content-Length")
+        if raw_len is None or not raw_len.strip():
+            raise _LengthRequiredError(
+                "Explicit Content-Length header is required for binary uploads"
+            )
+        try:
+            length = int(raw_len.strip(), 10)
+        except ValueError as exc:
+            raise ValidationError("Invalid Content-Length header") from exc
+        if length < 0:
+            raise ValidationError("Negative Content-Length header")
+        if length == 0:
+            raise ValidationError("Uploaded file is empty (0 bytes)")
+        if length > max_bytes:
+            max_mib = max_bytes // (1024 * 1024)
+            raise _PayloadTooLargeError(
+                f"Uploaded file exceeds maximum allowed size ({max_mib} MiB)"
+            )
+
+        ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+        if ctype and ctype != "application/octet-stream":
+            raise ValidationError(
+                f"Expected Content-Type: application/octet-stream, got {ctype!r}"
+            )
+
+        tmp_dir = tempfile.TemporaryDirectory(prefix="ai_memory_ui_upload_")
+        try:
+            dest_path = (Path(tmp_dir.name) / safe_filename).resolve()
+            if not dest_path.is_relative_to(Path(tmp_dir.name).resolve()):
+                raise ValidationError("Invalid upload target filename")
+
+            remaining = length
+            with dest_path.open("wb") as out_f:
+                while remaining > 0:
+                    chunk = self.rfile.read(min(_STREAM_CHUNK_BYTES, remaining))
+                    if not chunk:
+                        raise ValidationError(
+                            "Unexpected EOF while reading binary upload stream"
+                        )
+                    out_f.write(chunk)
+                    remaining -= len(chunk)
+            return tmp_dir, dest_path
+        except BaseException:
+            tmp_dir.cleanup()
+            raise
 
     def _serve_index_html(self, *, head_only: bool = False) -> None:
         res = _read_static_resource(("index.html",))
@@ -475,6 +632,94 @@ class _UIRequestHandler(BaseHTTPRequestHandler):
             if method == "POST" and path == "/api/v1/llm/probe":
                 body = self._read_json_body()
                 self._send_json(200, handle_llm_probe(ctx, body))
+                return
+
+            # --- Stage U2: Profile verify / export / attach & Dialogue import ---
+            if method in ("GET", "HEAD") and path == "/api/v1/profile/verify":
+                self._send_json(200, handle_profile_verify(ctx), head_only=head_only)
+                return
+            if method == "GET" and path == "/api/v1/profile/export":
+                query = parse_qs(parsed.query, keep_blank_values=True)
+                params = parse_export_params(query)
+                tmp_dir, out_path, download_name, content_type = prepare_profile_export(
+                    ctx, bundle=params["bundle"]
+                )
+                try:
+                    self._send_file_download(
+                        out_path,
+                        content_type=content_type,
+                        download_filename=download_name,
+                    )
+                finally:
+                    tmp_dir.cleanup()
+                return
+            if method == "POST" and path == "/api/v1/profile/attach":
+                query = parse_qs(parsed.query, keep_blank_values=True)
+                params = parse_attach_params(query)
+                precheck_profile_attach(ctx, force=params["force"])
+                tmp_dir, uploaded_path = self._stream_raw_body_to_temp_file(
+                    safe_filename=params["filename"],
+                    max_bytes=MAX_ATTACH_UPLOAD_BYTES,
+                )
+                try:
+                    res = handle_profile_attach(
+                        ctx,
+                        uploaded_path=uploaded_path,
+                        safe_filename=params["filename"],
+                        force=params["force"],
+                    )
+                finally:
+                    tmp_dir.cleanup()
+                self._send_json(200, res)
+                return
+            if method == "POST" and path == "/api/v1/import/preview":
+                query = parse_qs(parsed.query, keep_blank_values=True)
+                params = parse_import_params(
+                    query,
+                    raw_speaker_map_header=self.headers.get("X-Speaker-Map"),
+                )
+                tmp_dir, uploaded_path = self._stream_raw_body_to_temp_file(
+                    safe_filename=params["filename"],
+                    max_bytes=MAX_IMPORT_UPLOAD_BYTES,
+                )
+                try:
+                    res = handle_import_preview(
+                        ctx,
+                        uploaded_path=uploaded_path,
+                        safe_filename=params["filename"],
+                        fmt=params["format"],
+                        seq_mode=params["seq_mode"],
+                        session_id=params["session_id"],
+                        speaker_map=params["speaker_map"],
+                    )
+                finally:
+                    tmp_dir.cleanup()
+                self._send_json(200, res)
+                return
+            if method == "POST" and path == "/api/v1/import/apply":
+                query = parse_qs(parsed.query, keep_blank_values=True)
+                params = parse_import_params(
+                    query,
+                    raw_speaker_map_header=self.headers.get("X-Speaker-Map"),
+                )
+                precheck_import_apply(ctx)
+                tmp_dir, uploaded_path = self._stream_raw_body_to_temp_file(
+                    safe_filename=params["filename"],
+                    max_bytes=MAX_IMPORT_UPLOAD_BYTES,
+                )
+                try:
+                    res = handle_import_apply(
+                        ctx,
+                        uploaded_path=uploaded_path,
+                        safe_filename=params["filename"],
+                        fmt=params["format"],
+                        seq_mode=params["seq_mode"],
+                        session_id=params["session_id"],
+                        speaker_map=params["speaker_map"],
+                    )
+                finally:
+                    tmp_dir.cleanup()
+                self._send_json(200, res)
                 return
 
             if path.startswith("/api/"):

@@ -177,6 +177,13 @@ class UIContext:
         with self._lock:
             self._diff_cache = (cache_key, value)
 
+    def clear_profile_caches(self) -> None:
+        """Invalidate per-profile in-memory caches (e.g. after profile attach/init)."""
+        with self._lock:
+            self._diff_cache = None
+            self._trace_order.clear()
+            self._traces.clear()
+
     @property
     def config_writable(self) -> bool:
         return self.config_path.suffix.lower() == ".toml"

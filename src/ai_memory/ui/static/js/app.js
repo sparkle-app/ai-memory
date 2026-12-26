@@ -1,8 +1,9 @@
 /**
- * Application shell for ai-memory local Web UI (Stage U1: header, theme, status, settings).
+ * Application shell for ai-memory local Web UI (Stages U1-U2: navigation, theme, status, views).
  */
 
 import { getConfig, getStatus, initProfile } from "./api.js";
+import { BackupImportView } from "./views/backup_import.js";
 import { SettingsView } from "./views/settings.js";
 
 const THEME_STORAGE_KEY = "ai-memory-color-scheme";
@@ -10,6 +11,11 @@ const THEME_LABELS = {
   system: "Системная",
   light: "Светлая",
   dark: "Тёмная",
+};
+
+const VIEW_TITLES = {
+  settings: "ai-memory — Настройки",
+  "backup-import": "ai-memory — Импорт и бэкапы",
 };
 
 let toastTimer = null;
@@ -54,6 +60,11 @@ function applyThemeChoice(choice, { persist = true } = {}) {
   const meta = document.querySelector('meta[name="color-scheme"]');
   if (meta) {
     meta.setAttribute("content", normalized === "system" ? "light dark" : normalized);
+  }
+  if (normalized === "system") {
+    document.documentElement.removeAttribute("data-theme");
+  } else {
+    document.documentElement.setAttribute("data-theme", normalized);
   }
   if (persist) {
     try {
@@ -117,6 +128,11 @@ function initPopoverFallback() {
   }
 }
 
+function resolveViewFromHash() {
+  const hash = String(window.location.hash || "").replace(/^#/, "").trim();
+  return Object.hasOwn(VIEW_TITLES, hash) ? hash : "settings";
+}
+
 function renderHeaderStatus(statusPayload) {
   const pill = document.getElementById("header-profile-status");
   const textEl = document.getElementById("header-profile-text");
@@ -150,10 +166,41 @@ async function bootstrap() {
   initPopoverFallback();
 
   let settingsView = null;
+  let backupImportView = null;
+  let activeView = resolveViewFromHash();
+
+  const applyView = (viewName, { updateHash = false } = {}) => {
+    const next = Object.hasOwn(VIEW_TITLES, viewName) ? viewName : "settings";
+    activeView = next;
+    document.title = VIEW_TITLES[next];
+
+    for (const tab of document.querySelectorAll(".nav-tab[data-view]")) {
+      const isMatch = tab.getAttribute("data-view") === next;
+      tab.classList.toggle("is-active", isMatch);
+      if (isMatch) {
+        tab.setAttribute("aria-current", "page");
+      } else {
+        tab.removeAttribute("aria-current");
+      }
+    }
+
+    for (const sec of document.querySelectorAll(".view-section")) {
+      sec.hidden = sec.id !== `view-${next}`;
+    }
+
+    if (updateHash && window.location.hash !== `#${next}`) {
+      window.history.replaceState(null, "", `#${next}`);
+    }
+
+    if (next === "backup-import" && backupImportView) {
+      backupImportView.ensureVerifyLoaded();
+    }
+  };
 
   const refreshStatus = async () => {
     const statusPayload = await getStatus();
     renderHeaderStatus(statusPayload);
+    backupImportView.syncStatus(statusPayload);
   };
 
   const reloadFileConfig = async () => {
@@ -162,7 +209,21 @@ async function bootstrap() {
       getConfig(),
     ]);
     renderHeaderStatus(statusPayload);
+    backupImportView.syncStatus(statusPayload);
     settingsView.renderFileConfig(configPayload);
+  };
+
+  const handleProfileReplaced = async () => {
+    const [statusPayload, configPayload] = await Promise.all([
+      getStatus(),
+      getConfig(),
+    ]);
+    renderHeaderStatus(statusPayload);
+    backupImportView.syncStatus(statusPayload);
+    settingsView.renderRuntimeConfig(
+      configPayload.initialized,
+      configPayload.runtime_settings
+    );
   };
 
   const refreshInitial = async () => {
@@ -171,7 +232,11 @@ async function bootstrap() {
       getConfig(),
     ]);
     renderHeaderStatus(statusPayload);
+    backupImportView.syncStatus(statusPayload);
     settingsView.renderAll(configPayload);
+    if (activeView === "backup-import") {
+      await backupImportView.ensureVerifyLoaded();
+    }
   };
 
   const handleInitProfile = async () => {
@@ -180,16 +245,12 @@ async function bootstrap() {
     try {
       await initProfile();
       showToast("Профиль инициализирован", "ok");
-      // Only refresh status + runtime section so unsaved edits in LLM/TOML drafts are preserved!
-      const [statusPayload, configPayload] = await Promise.all([
-        getStatus(),
-        getConfig(),
-      ]);
-      renderHeaderStatus(statusPayload);
-      settingsView.renderRuntimeConfig(
-        configPayload.initialized,
-        configPayload.runtime_settings
-      );
+      // Preserve unsaved edits in LLM/TOML drafts while updating status, runtime & verify state
+      backupImportView.invalidatePreview();
+      await handleProfileReplaced();
+      if (activeView === "backup-import" || backupImportView.verifyLoaded) {
+        await backupImportView.refreshVerify({ notify: false });
+      }
     } catch (err) {
       showToast(err.message, "error");
     } finally {
@@ -203,7 +264,26 @@ async function bootstrap() {
     onReloadFileConfig: reloadFileConfig,
   });
 
+  backupImportView = new BackupImportView({
+    onToast: showToast,
+    onRefreshStatus: refreshStatus,
+    onProfileReplaced: handleProfileReplaced,
+  });
+
+  for (const tab of document.querySelectorAll(".nav-tab[data-view]")) {
+    tab.addEventListener("click", () => {
+      const target = tab.getAttribute("data-view") || "settings";
+      applyView(target, { updateHash: true });
+    });
+  }
+
+  window.addEventListener("hashchange", () => {
+    applyView(resolveViewFromHash(), { updateHash: false });
+  });
+
   document.getElementById("init-profile-btn").addEventListener("click", handleInitProfile);
+
+  applyView(activeView, { updateHash: false });
 
   try {
     await refreshInitial();

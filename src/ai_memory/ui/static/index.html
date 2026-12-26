@@ -26,6 +26,7 @@
           <span class="brand-name">ai-memory</span>
         </a>
         <nav class="main-nav" aria-label="Разделы">
+          <button type="button" class="nav-tab" data-view="backup-import">Импорт и бэкапы</button>
           <button type="button" class="nav-tab is-active" data-view="settings" aria-current="page">Настройки</button>
         </nav>
       </div>
@@ -82,6 +83,292 @@
         </div>
       </div>
       <button id="init-profile-btn" type="button" class="btn btn-primary">Инициализировать профиль</button>
+    </section>
+
+    <section id="view-backup-import" class="view-section" hidden aria-labelledby="backup-page-title">
+      <div class="page-head">
+        <h1 id="backup-page-title" class="page-title">Импорт и бэкапы</h1>
+        <div id="backup-paths-meta" class="paths-meta" aria-label="Путь профиля"></div>
+      </div>
+
+      <div class="settings-grid">
+        <!-- Primary Card 1: Dialogue Import (.md / Google Docs / .json) -->
+        <article class="card card-primary" aria-labelledby="import-card-title">
+          <div class="card-head">
+            <h2 id="import-card-title" class="card-title">Импорт диалогов</h2>
+            <span class="card-unit-hint">до 16 МБ · .md, .json</span>
+          </div>
+
+          <form id="import-form" class="card-form" novalidate aria-labelledby="import-card-title">
+            <div class="field">
+              <div id="import-dropzone" class="file-dropzone">
+                <input
+                  id="import-file-input"
+                  class="sr-file-input"
+                  type="file"
+                  accept=".md,.markdown,.txt,.json"
+                  aria-describedby="import-file-err"
+                >
+                <label for="import-file-input" class="file-dropzone-label">
+                  <svg class="icon dropzone-icon" viewBox="0 0 20 20" width="20" height="20" fill="none" aria-hidden="true">
+                    <path d="M10 13V4.5M10 4.5L6.8 7.7M10 4.5L13.2 7.7" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+                    <path d="M3.5 13.5V15a1.5 1.5 0 0 0 1.5 1.5h10a1.5 1.5 0 0 0 1.5-1.5v-1.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+                  </svg>
+                  <span class="dropzone-copy">
+                    <span id="import-file-primary" class="dropzone-title">Выберите файл .md, Google Docs или .json</span>
+                    <span id="import-file-secondary" class="dropzone-hint">Нажмите или перетащите файл сюда</span>
+                  </span>
+                </label>
+                <button
+                  id="import-file-clear"
+                  type="button"
+                  class="icon-clear-btn"
+                  hidden
+                  aria-label="Убрать выбранный файл"
+                  title="Убрать файл"
+                >×</button>
+              </div>
+              <span id="import-file-err" class="field-error" aria-live="polite"></span>
+            </div>
+
+            <div class="field-row field-row-2">
+              <div class="field">
+                <div class="label-row">
+                  <label for="import-format">Формат файла</label>
+                </div>
+                <select id="import-format" name="format">
+                  <option value="auto">Автоопределение</option>
+                  <option value="md">Markdown / Google Docs</option>
+                  <option value="simple_json">Simple JSON</option>
+                  <option value="chatgpt_json">ChatGPT export</option>
+                </select>
+              </div>
+
+              <div class="field">
+                <div class="label-row label-row-inline">
+                  <label for="import-seq-mode">Шкала времени (ACT-R)</label>
+                  <button
+                    type="button"
+                    class="help-btn"
+                    popovertarget="seq-mode-help-popover"
+                    aria-label="Справка о шкале времени"
+                    title="Режимы turns и session"
+                  >?</button>
+                  <div id="seq-mode-help-popover" popover="auto" class="popover-panel help-popover">
+                    <div class="popover-head">
+                      <span class="popover-title">Режим event_seq</span>
+                      <button type="button" class="popover-close" popovertarget="seq-mode-help-popover" popovertargetaction="hide" aria-label="Закрыть">×</button>
+                    </div>
+                    <p class="popover-copy"><strong>turns</strong> — отдельный тик на каждый ход (сохраняет хронологию внутри файла). <strong>session</strong> — один тик на весь файл (не старит существующие узлы при большом архиве).</p>
+                  </div>
+                </div>
+                <select id="import-seq-mode" name="seq_mode">
+                  <option value="turns">turns (по ходам)</option>
+                  <option value="session">session (1 тик на файл)</option>
+                </select>
+              </div>
+            </div>
+
+            <details id="import-speaker-details" class="inline-details">
+              <summary class="inline-details-summary">
+                <span class="inline-details-title">Сопоставление ролей (speaker_map)</span>
+                <span class="inline-details-hint">опционально · .md</span>
+              </summary>
+              <div class="inline-details-body">
+                <div class="field">
+                  <label for="import-speaker-map">Имена спикеров (JSON или строки «Имя: роль»)</label>
+                  <textarea
+                    id="import-speaker-map"
+                    rows="3"
+                    spellcheck="false"
+                    placeholder="Алексей: user&#10;Бот: assistant"
+                    aria-describedby="import-speaker-map-err"
+                  ></textarea>
+                  <span id="import-speaker-map-err" class="field-error" aria-live="polite"></span>
+                </div>
+              </div>
+            </details>
+
+            <div id="import-progress-wrap" class="progress-row" hidden>
+              <div class="progress-head">
+                <label id="import-progress-label" for="import-progress" class="progress-label">Загрузка файла…</label>
+                <span id="import-progress-pct" class="progress-pct">0%</span>
+              </div>
+              <progress id="import-progress" class="ui-progress" value="0" max="100"></progress>
+            </div>
+
+            <div id="import-preview-box" class="preview-panel" hidden aria-live="polite">
+              <div class="preview-panel-head">
+                <span id="preview-panel-title" class="preview-panel-title">Результат предпросмотра</span>
+                <span id="preview-meta-line" class="preview-meta-line"></span>
+              </div>
+              <div class="preview-kpi-grid">
+                <div class="kpi-cell">
+                  <span class="kpi-label">Новых</span>
+                  <span id="preview-inserted" class="kpi-value">0</span>
+                </div>
+                <div class="kpi-cell">
+                  <span class="kpi-label">Дубликатов</span>
+                  <span id="preview-duplicates" class="kpi-value">0</span>
+                </div>
+                <div class="kpi-cell">
+                  <span class="kpi-label">Ходов</span>
+                  <span id="preview-turns" class="kpi-value">0</span>
+                </div>
+                <div class="kpi-cell">
+                  <span class="kpi-label">Батчей сна</span>
+                  <span id="preview-batches" class="kpi-value">0</span>
+                </div>
+              </div>
+              <div id="preview-warnings" class="preview-warnings" hidden></div>
+            </div>
+
+            <div class="card-footer">
+              <button id="import-preview-btn" type="submit" class="btn btn-primary">Предпросмотр (dry-run)</button>
+              <div class="footer-action-group">
+                <span id="import-apply-hint" class="footer-note">Сначала выполните предпросмотр</span>
+                <button id="import-apply-btn" type="button" class="btn btn-secondary" disabled>Импортировать в L2</button>
+              </div>
+            </div>
+          </form>
+        </article>
+
+        <!-- Primary Card 2: Profile Health, Export & Restore/Attach -->
+        <article class="card card-secondary" aria-labelledby="backup-card-title">
+          <div class="card-head">
+            <h2 id="backup-card-title" class="card-title">Профиль и бэкапы</h2>
+            <button id="verify-profile-btn" type="button" class="btn btn-secondary btn-sm">Проверить</button>
+          </div>
+
+          <div class="card-form">
+            <section class="verify-box" aria-labelledby="verify-status-text">
+              <div id="verify-status-row" class="verify-status-row" aria-live="polite">
+                <svg class="icon verify-icon verify-icon-ok" viewBox="0 0 20 20" width="16" height="16" fill="none" aria-hidden="true">
+                  <circle cx="10" cy="10" r="7.2" stroke="currentColor" stroke-width="1.6"/>
+                  <path d="M6.8 10.2L9 12.4L13.5 7.8" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+                </svg>
+                <svg class="icon verify-icon verify-icon-warn" viewBox="0 0 20 20" width="16" height="16" fill="none" aria-hidden="true">
+                  <path d="M10 3.2L17.2 16H2.8L10 3.2Z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/>
+                  <path d="M10 8V11.3M10 13.8V14" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+                </svg>
+                <svg class="icon verify-icon verify-icon-err" viewBox="0 0 20 20" width="16" height="16" fill="none" aria-hidden="true">
+                  <circle cx="10" cy="10" r="7.2" stroke="currentColor" stroke-width="1.6"/>
+                  <path d="M7.5 7.5L12.5 12.5M12.5 7.5L7.5 12.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+                </svg>
+                <span id="verify-status-text" class="verify-status-text">Проверка профиля…</span>
+              </div>
+
+              <dl class="verify-grid">
+                <div class="verify-item">
+                  <dt>SQLite</dt>
+                  <dd id="verify-sqlite-val">—</dd>
+                </div>
+                <div class="verify-item">
+                  <dt>Git-снимки</dt>
+                  <dd id="verify-git-val">—</dd>
+                </div>
+                <div class="verify-item">
+                  <dt>profile.json</dt>
+                  <dd id="verify-pjson-val">—</dd>
+                </div>
+                <div class="verify-item">
+                  <dt>Активные сны</dt>
+                  <dd id="verify-running-val">—</dd>
+                </div>
+              </dl>
+
+              <div id="verify-messages" class="verify-messages" hidden></div>
+            </section>
+
+            <section class="backup-subsection" aria-labelledby="export-sub-title">
+              <div class="subsection-head">
+                <div class="card-head-title-group">
+                  <h3 id="export-sub-title" class="subsection-title">Скачать резервную копию</h3>
+                  <button
+                    type="button"
+                    class="help-btn"
+                    popovertarget="export-help-popover"
+                    aria-label="Справка о форматах бэкапа"
+                    title="Отличия .db и .zip"
+                  >?</button>
+                  <div id="export-help-popover" popover="auto" class="popover-panel help-popover">
+                    <div class="popover-head">
+                      <span class="popover-title">Форматы экспорта</span>
+                      <button type="button" class="popover-close" popovertarget="export-help-popover" popovertargetaction="hide" aria-label="Закрыть">×</button>
+                    </div>
+                    <p class="popover-copy"><strong>.db</strong> — чистый снимок базы (<code>VACUUM INTO</code>) без истории снимков. <strong>.zip</strong> — полный бэкап с <code>snapshots/.git</code>. Файл <code>ai-memory.toml</code> в архив никогда не включается.</p>
+                  </div>
+                </div>
+              </div>
+              <div class="backup-actions-row">
+                <button id="export-db-btn" type="button" class="btn btn-secondary">
+                  <svg class="icon" viewBox="0 0 20 20" width="16" height="16" fill="none" aria-hidden="true">
+                    <path d="M10 3.5V12.5M10 12.5L6.8 9.3M10 12.5L13.2 9.3" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+                    <path d="M3.5 13.5V15a1.5 1.5 0 0 0 1.5 1.5h10a1.5 1.5 0 0 0 1.5-1.5v-1.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+                  </svg>
+                  <span>Скачать .db</span>
+                </button>
+                <button id="export-zip-btn" type="button" class="btn btn-secondary">
+                  <svg class="icon" viewBox="0 0 20 20" width="16" height="16" fill="none" aria-hidden="true">
+                    <path d="M10 3.5V12.5M10 12.5L6.8 9.3M10 12.5L13.2 9.3" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+                    <path d="M3.5 13.5V15a1.5 1.5 0 0 0 1.5 1.5h10a1.5 1.5 0 0 0 1.5-1.5v-1.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+                  </svg>
+                  <span>Полный .zip</span>
+                </button>
+              </div>
+              <span id="export-disabled-hint" class="field-hint" hidden></span>
+            </section>
+
+            <section class="backup-subsection" aria-labelledby="attach-sub-title">
+              <div class="subsection-head">
+                <h3 id="attach-sub-title" class="subsection-title">Восстановить из файла</h3>
+                <span class="card-unit-hint">до 512 МБ · .db, .zip</span>
+              </div>
+              <div id="attach-dropzone" class="file-dropzone file-dropzone-compact">
+                <input
+                  id="attach-file-input"
+                  class="sr-file-input"
+                  type="file"
+                  accept=".db,.sqlite,.sqlite3,.zip"
+                  aria-describedby="attach-file-err"
+                >
+                <label for="attach-file-input" class="file-dropzone-label">
+                  <svg class="icon dropzone-icon" viewBox="0 0 20 20" width="20" height="20" fill="none" aria-hidden="true">
+                    <path d="M10 13V4.5M10 4.5L6.8 7.7M10 4.5L13.2 7.7" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+                    <path d="M3.5 13.5V15a1.5 1.5 0 0 0 1.5 1.5h10a1.5 1.5 0 0 0 1.5-1.5v-1.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+                  </svg>
+                  <span class="dropzone-copy">
+                    <span id="attach-file-primary" class="dropzone-title">Выберите файл .db или .zip</span>
+                    <span id="attach-file-secondary" class="dropzone-hint">Нажмите или перетащите файл сюда</span>
+                  </span>
+                </label>
+                <button
+                  id="attach-file-clear"
+                  type="button"
+                  class="icon-clear-btn"
+                  hidden
+                  aria-label="Убрать выбранный файл бэкапа"
+                  title="Убрать файл"
+                >×</button>
+              </div>
+              <span id="attach-file-err" class="field-error" aria-live="polite"></span>
+
+              <div id="attach-progress-wrap" class="progress-row" hidden>
+                <div class="progress-head">
+                  <label id="attach-progress-label" for="attach-progress" class="progress-label">Восстановление…</label>
+                  <span id="attach-progress-pct" class="progress-pct">0%</span>
+                </div>
+                <progress id="attach-progress" class="ui-progress" value="0" max="100"></progress>
+              </div>
+            </section>
+
+            <div class="card-footer">
+              <span class="footer-note">ai-memory.toml сохраняется</span>
+              <button id="attach-profile-btn" type="button" class="btn btn-danger-tonal" disabled>Восстановить профиль</button>
+            </div>
+          </div>
+        </article>
+      </div>
     </section>
 
     <section id="view-settings" class="view-section" aria-labelledby="settings-page-title">
