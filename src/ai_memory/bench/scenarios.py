@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import json
 import re
+import subprocess
+import sys
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -21,7 +23,13 @@ from ai_memory.bench.runner import (
     make_chat_response,
     make_expand_tool_call,
 )
-from ai_memory.config import ForgettingConfig, MemoryConfig, SleepConfig
+from ai_memory.config import (
+    ForgettingConfig,
+    LLMProfileConfig,
+    MemoryConfig,
+    SleepConfig,
+)
+from ai_memory.core.locks import DataDirLock
 from ai_memory.core.models import (
     NodeCreateInput,
     NodeSourceInput,
@@ -33,7 +41,12 @@ from ai_memory.pipelines.recovery import execute_rollback
 from ai_memory.pipelines.sleep import SleepPipeline
 from ai_memory.pipelines.turn import TurnPipeline
 from ai_memory.storage.git_snapshots import GitSnapshotStore
-from ai_memory.storage.sqlite_store import SQLiteStore
+from ai_memory.storage.profile_io import (
+    attach_profile,
+    export_profile,
+    verify_profile,
+)
+from ai_memory.storage.sqlite_store import SQLiteStore, open_readonly_connection
 
 
 def _p1_payload(**overrides: Any) -> dict[str, Any]:
@@ -2005,6 +2018,206 @@ def _run_s14_deterministic(work_dir: Path) -> tuple[dict[str, bool], dict[str, A
         store.close()
 
 
+def _run_s15_deterministic(work_dir: Path) -> tuple[dict[str, bool], dict[str, Any]]:
+    """S15: Portability (VACUUM INTO / attach), Windows special-char paths (#, %, space),
+    cross-process .lock contention, and sleep in json_object_fallback mode (§7.4).
+    """
+    src_dir = work_dir / "src_profile"
+    analyzer = RuEnTextAnalyzer()
+
+    # 1. Seed source profile with 1 committed sleep_run + 1 U-node
+    src_cfg = MemoryConfig(data_dir=src_dir)
+    with SQLiteStore(src_dir, analyzer=analyzer) as src_store:
+        src_store.init_profile_metadata()
+        src_snaps = GitSnapshotStore(src_cfg.snapshots_dir)
+        src_snaps.ensure_initialized()
+        src_store.ensure_session("s15_src")
+        e1, _ = src_store.append_event(
+            session_id="s15_src",
+            role="user",
+            content="Портативный факт: проект использует SQLite WAL.",
+            increment_seq=True,
+        )
+        p1_src = _p1_payload(
+            add_nodes=[
+                {
+                    "draft_id": "d_port",
+                    "node_type": "fact",
+                    "title": "SQLite WAL",
+                    "n1_full": "Проект использует SQLite WAL.",
+                    "rationale": None,
+                    "epistemic_status": "confirmed",
+                    "cluster_id": "storage",
+                    "triggers": ["SQLite WAL"],
+                    "sources": [{"event_id": e1.id, "quote": "проект использует SQLite WAL"}],
+                    "propose_l0_reason": None,
+                }
+            ]
+        )
+        p3_src = {
+            "compressed_nodes": [
+                {
+                    "node_id": "d_port",
+                    "n2_summary": "Хранилище на SQLite WAL.",
+                    "beacon": "SQLite WAL",
+                    "extra_levels": [],
+                }
+            ]
+        }
+        with ScriptedLLMHarness(
+            [
+                make_chat_response(json.dumps(p1_src, ensure_ascii=False)),
+                make_chat_response(json.dumps(p3_src, ensure_ascii=False)),
+            ]
+        ) as h_src:
+            SleepPipeline(
+                config=src_cfg,
+                storage=src_store,
+                analyzer=analyzer,
+                llm_client=h_src.client,
+                snapshots=src_snaps,
+            ).run_sleep()
+
+    # 2. Export via parameterized VACUUM INTO ? to path containing #, %, and spaces
+    export_db = work_dir / "dir #1 %20 space" / "portable #profile %1.db"
+    exp_res = export_profile(src_dir, export_db)
+
+    # Verify Windows-safe RO URI on path with #, %, spaces
+    ro_conn = open_readonly_connection(export_db)
+    try:
+        ic_row = ro_conn.execute("PRAGMA integrity_check").fetchone()
+        ro_integrity_ok = ic_row is not None and str(ic_row[0]).lower() == "ok"
+        ro_nodes_count = int(ro_conn.execute("SELECT COUNT(*) FROM nodes").fetchone()[0])
+    finally:
+        ro_conn.close()
+
+    # 3. Attach into clean target directory (also containing #, %, spaces)
+    dst_dir = work_dir / "attached #2 %25 dir"
+    att_res = attach_profile(export_db, dst_dir)
+    ver_res = verify_profile(dst_dir)
+
+    # 4. Cross-process .lock contention -> second process gets LockAcquisitionError!
+    lock_probe_code = (
+        "import sys; from pathlib import Path; "
+        "from ai_memory.core.locks import DataDirLock; "
+        "from ai_memory.errors import LockAcquisitionError\n"
+        "try:\n"
+        "    with DataDirLock(Path(sys.argv[1]), op_name='s15_probe', timeout_sec=0.15):\n"
+        "        print('ACQUIRED_UNEXPECTEDLY')\n"
+        "except LockAcquisitionError:\n"
+        "    print('LOCK_ACQUISITION_ERROR')\n"
+    )
+    with DataDirLock(dst_dir, op_name="s15_holder", timeout_sec=2.0):
+        proc = subprocess.run(
+            [sys.executable, "-c", lock_probe_code, str(dst_dir)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=15,
+            shell=False,
+        )
+    second_proc_blocked = (
+        proc.returncode == 0 and "LOCK_ACQUISITION_ERROR" in proc.stdout
+    )
+
+    # 5. Sleep in json_object_fallback mode with <think>...</think> wrapper + Tier-2
+    fb_profile = LLMProfileConfig(
+        base_url="http://127.0.0.1:1234/v1",
+        model="mock-fallback-7b",
+        temperature=0.0,
+        structured_mode="json_object_fallback",
+    )
+    dst_cfg = MemoryConfig(data_dir=dst_dir, archivist_llm=fb_profile)
+    with SQLiteStore(dst_dir, analyzer=analyzer) as dst_store:
+        dst_snaps = GitSnapshotStore(dst_cfg.snapshots_dir)
+        dst_store.ensure_session("s15_fb")
+        e2, _ = dst_store.append_event(
+            session_id="s15_fb",
+            role="user",
+            content="Режим json_object_fallback: порт сервиса 8443.",
+            increment_seq=True,
+        )
+        p1_fb = _p1_payload(
+            add_nodes=[
+                {
+                    "draft_id": "d_fb",
+                    "node_type": "fact",
+                    "title": "Порт сервиса 8443",
+                    "n1_full": "Сервис слушает порт 8443.",
+                    "rationale": None,
+                    "epistemic_status": "confirmed",
+                    "cluster_id": "net",
+                    "triggers": ["порт 8443"],
+                    "sources": [{"event_id": e2.id, "quote": "порт сервиса 8443"}],
+                    "propose_l0_reason": None,
+                }
+            ]
+        )
+        p3_fb = {
+            "compressed_nodes": [
+                {
+                    "node_id": "d_fb",
+                    "n2_summary": "Порт сервиса — 8443.",
+                    "beacon": "Порт 8443",
+                    "extra_levels": [],
+                }
+            ]
+        }
+        with ScriptedLLMHarness(
+            [
+                make_chat_response(
+                    f"<think>checking fallback schema</think>\n{json.dumps(p1_fb, ensure_ascii=False)}"
+                ),
+                make_chat_response(
+                    f"<think>compressing</think>\n{json.dumps(p3_fb, ensure_ascii=False)}"
+                ),
+            ],
+            profile=fb_profile,
+        ) as h_fb:
+            fb_series = SleepPipeline(
+                config=dst_cfg,
+                storage=dst_store,
+                analyzer=analyzer,
+                llm_client=h_fb.client,
+                snapshots=dst_snaps,
+            ).run_sleep()
+            fb_requests = list(h_fb.requests)
+
+        final_nodes = dst_store.export_l1_snapshot().nodes
+
+    fallback_ok = (
+        len(fb_series.runs) == 1
+        and fb_series.runs[0].status == "committed"
+        and len(fb_requests) == 2
+        and all(
+            req.get("response_format", {}).get("type") == "json_object"
+            for req in fb_requests
+        )
+        and len(final_nodes) == 2
+        and any(n.title == "Порт сервиса 8443" for n in final_nodes)
+    )
+
+    checks = {
+        "vacuum_export_special_chars_integrity_and_ro_uri_ok": (
+            exp_res.integrity_ok and ro_integrity_ok and ro_nodes_count == 1
+        ),
+        "attach_initializes_snapshots_base_run_id_and_verifies_ok": (
+            ver_res.ok
+            and (dst_dir / "snapshots" / ".git").is_dir()
+            and len(att_res.head_ref) == 40
+            and att_res.snapshot_base_sleep_run_id == 1
+        ),
+        "cross_process_lock_contention_raises_lock_acquisition_error": second_proc_blocked,
+        "sleep_json_object_fallback_passes_tier2_and_commits": fallback_ok,
+    }
+    return checks, {
+        "exported_bytes": exp_res.size_bytes,
+        "attached_head": att_res.head_ref,
+        "snapshot_base_sleep_run_id": att_res.snapshot_base_sleep_run_id,
+        "final_nodes_count": len(final_nodes),
+    }
+
+
 SCENARIOS: dict[str, ScenarioSpec] = {
     "S01": ScenarioSpec(
         scenario_id="S01",
@@ -2075,5 +2288,10 @@ SCENARIOS: dict[str, ScenarioSpec] = {
         scenario_id="S14",
         name="Idempotent .md/.json import (v1->v2) & multi-batch sleep with single forgetting",
         run_deterministic=_run_s14_deterministic,
+    ),
+    "S15": ScenarioSpec(
+        scenario_id="S15",
+        name="Portability (VACUUM INTO/attach), Windows #/% paths, .lock & json_object_fallback",
+        run_deterministic=_run_s15_deterministic,
     ),
 }

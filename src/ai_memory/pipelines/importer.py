@@ -36,7 +36,7 @@ from ai_memory.core.models import (
     estimate_tokens,
 )
 from ai_memory.core.ports import SnapshotStore, StoragePort
-from ai_memory.errors import ImportFormatError
+from ai_memory.errors import ImportFormatError, ValidationError
 from ai_memory.llm.client import strip_think_blocks
 from ai_memory.pipelines.recovery import recover_interrupted_sleep_runs
 from ai_memory.pipelines.sleep import SleepPipeline
@@ -596,6 +596,10 @@ class ImportPipeline:
             raise ImportFormatError(f"Unsupported format: {fmt!r}")
         if seq_mode is not None and seq_mode not in ("turns", "session"):
             raise ImportFormatError(f"Unsupported seq_mode: {seq_mode!r}")
+        if max_batches is not None and (
+            isinstance(max_batches, bool) or max_batches < 1
+        ):
+            raise ValidationError("max_batches must be a positive integer (>= 1)")
 
         path = Path(file_path)
         if not path.is_file():

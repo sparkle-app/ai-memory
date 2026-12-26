@@ -407,6 +407,7 @@ class TurnPipeline:
             # 0. Pre-flight crash recovery strictly BEFORE reading L1 or writing L2 (§4.1 п. 0)
             t0 = time.perf_counter()
             if self._snapshots is not None:
+                self._snapshots.ensure_initialized()
                 rec = recover_interrupted_sleep_runs(
                     self._storage,
                     self._snapshots,
