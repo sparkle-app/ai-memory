@@ -1,9 +1,10 @@
 /**
- * Application shell for ai-memory local Web UI (Stages U1-U2: navigation, theme, status, views).
+ * Application shell for ai-memory local Web UI (Stages U1-U3: navigation, theme, status, job polling).
  */
 
-import { getConfig, getStatus, initProfile } from "./api.js";
+import { getActiveJobs, getConfig, getJob, getStatus, initProfile } from "./api.js";
 import { BackupImportView } from "./views/backup_import.js";
+import { ChatView } from "./views/chat.js";
 import { SettingsView } from "./views/settings.js";
 
 const THEME_STORAGE_KEY = "ai-memory-color-scheme";
@@ -14,9 +15,12 @@ const THEME_LABELS = {
 };
 
 const VIEW_TITLES = {
-  settings: "ai-memory — Настройки",
+  chat: "ai-memory — Чат",
   "backup-import": "ai-memory — Импорт и бэкапы",
+  settings: "ai-memory — Настройки",
 };
+
+const POLL_INTERVAL_MS = 1000;
 
 let toastTimer = null;
 
@@ -122,18 +126,19 @@ function initPopoverFallback() {
       const rect = trigger.getBoundingClientRect();
       pop.style.position = "fixed";
       pop.style.margin = "0";
-      pop.style.top = `${Math.min(window.innerHeight - 160, rect.bottom + 6)}px`;
-      pop.style.left = `${Math.max(12, Math.min(window.innerWidth - 260, rect.right - 220))}px`;
+      pop.style.top = `${Math.min(window.innerHeight - 240, rect.bottom + 6)}px`;
+      pop.style.left = `${Math.max(12, Math.min(window.innerWidth - 320, rect.right - 280))}px`;
     });
   }
 }
 
 function resolveViewFromHash() {
   const hash = String(window.location.hash || "").replace(/^#/, "").trim();
-  return Object.hasOwn(VIEW_TITLES, hash) ? hash : "settings";
+  return Object.hasOwn(VIEW_TITLES, hash) ? hash : "chat";
 }
 
-function renderHeaderStatus(statusPayload) {
+function renderHeaderStatus(statusPayload, activeView = "chat") {
+  if (!statusPayload) return;
   const pill = document.getElementById("header-profile-status");
   const textEl = document.getElementById("header-profile-text");
   const initBanner = document.getElementById("init-banner");
@@ -154,11 +159,37 @@ function renderHeaderStatus(statusPayload) {
   initBanner.hidden = true;
   pill.classList.add("is-ok");
   const c = statusPayload.counts || {};
-  const parts = [`Узлов: ${c.nodes_active ?? 0}`, `Ожидают сна: ${c.pending_events ?? 0}`];
+  const parts = [`Узлов: ${c.nodes_active ?? 0}`];
+  // Pending sleep queue is already displayed in the Chat topbar — avoid repeating it on Chat.
+  if (activeView !== "chat") {
+    parts.push(`Ожидают сна: ${c.pending_events ?? 0}`);
+  }
   if ((c.open_conflicts ?? 0) > 0) {
     parts.push(`Конфликтов: ${c.open_conflicts}`);
   }
   textEl.textContent = parts.join(" · ");
+}
+
+function renderHeaderJobBadge(job, activeView = "chat") {
+  const btn = document.getElementById("header-job-pill");
+  const textEl = document.getElementById("header-job-text");
+  // On the Chat tab, live sleep progress and pending turn status are shown inline in the workspace.
+  if (!job || job.status !== "running" || activeView === "chat") {
+    btn.hidden = true;
+    return;
+  }
+  btn.hidden = false;
+  const p = job.progress || {};
+  if (job.kind === "sleep") {
+    const pct = typeof p.percent === "number" ? ` · ${Math.round(p.percent)}%` : "";
+    const batch = p.batches_total > 0 ? ` ${p.batch_index || 1}/${p.batches_total}` : "";
+    textEl.textContent = `Сон${batch}${pct}`;
+  } else if (job.kind === "chat_turn") {
+    const sec = typeof p.elapsed_sec === "number" ? ` · ${p.elapsed_sec.toFixed(0)} с` : "";
+    textEl.textContent = `Ответ модели${sec}`;
+  } else {
+    textEl.textContent = `Выполняется: ${job.kind}`;
+  }
 }
 
 async function bootstrap() {
@@ -167,10 +198,28 @@ async function bootstrap() {
 
   let settingsView = null;
   let backupImportView = null;
+  let chatView = null;
   let activeView = resolveViewFromHash();
+  let lastStatusPayload = null;
+  let lastActiveJob = null;
+
+  let polledJobId = null;
+  let pollTimer = null;
+  let pollToken = 0;
+
+  const stopPolling = () => {
+    pollToken += 1;
+    polledJobId = null;
+    lastActiveJob = null;
+    if (pollTimer !== null) {
+      window.clearTimeout(pollTimer);
+      pollTimer = null;
+    }
+    renderHeaderJobBadge(null, activeView);
+  };
 
   const applyView = (viewName, { updateHash = false } = {}) => {
-    const next = Object.hasOwn(VIEW_TITLES, viewName) ? viewName : "settings";
+    const next = Object.hasOwn(VIEW_TITLES, viewName) ? viewName : "chat";
     activeView = next;
     document.title = VIEW_TITLES[next];
 
@@ -192,15 +241,111 @@ async function bootstrap() {
       window.history.replaceState(null, "", `#${next}`);
     }
 
+    renderHeaderStatus(lastStatusPayload, activeView);
+    renderHeaderJobBadge(lastActiveJob, activeView);
+
     if (next === "backup-import" && backupImportView) {
       backupImportView.ensureVerifyLoaded();
+    } else if (next === "chat" && chatView) {
+      chatView.ensureLoaded();
     }
+  };
+
+  const syncAllViewsStatus = (statusPayload) => {
+    lastStatusPayload = statusPayload;
+    renderHeaderStatus(statusPayload, activeView);
+    backupImportView.syncStatus(statusPayload);
+    chatView.syncStatus(statusPayload);
   };
 
   const refreshStatus = async () => {
     const statusPayload = await getStatus();
-    renderHeaderStatus(statusPayload);
-    backupImportView.syncStatus(statusPayload);
+    syncAllViewsStatus(statusPayload);
+  };
+
+  const startPollingJob = (job) => {
+    if (!job || job.status !== "running") {
+      stopPolling();
+      return;
+    }
+    if (polledJobId === job.job_id) {
+      lastActiveJob = job;
+      renderHeaderJobBadge(job, activeView);
+      chatView.onJobUpdate(job);
+      return;
+    }
+    stopPolling();
+    polledJobId = job.job_id;
+    lastActiveJob = job;
+    const myToken = ++pollToken;
+
+    renderHeaderJobBadge(job, activeView);
+    chatView.onJobUpdate(job);
+
+    const tick = async () => {
+      if (myToken !== pollToken || !polledJobId) return;
+      let curJob = null;
+      try {
+        const res = await getJob(polledJobId);
+        if (myToken !== pollToken) return;
+        curJob = res.job;
+      } catch (err) {
+        if (myToken !== pollToken) return;
+        if (err && err.status === 404) {
+          stopPolling();
+          showToast(
+            "Фоновая задача не найдена на сервере (возможно, сервер был перезапущен)",
+            "warn"
+          );
+          try {
+            await chatView.onJobFinished(null);
+          } catch (_) {
+            // Keep UI unlocked
+          }
+          try {
+            await refreshStatus();
+          } catch (_) {
+            // Best-effort status sync
+          }
+          return;
+        }
+        // Brief backoff on transient network/5xx poll hiccup
+        pollTimer = window.setTimeout(tick, POLL_INTERVAL_MS * 2);
+        return;
+      }
+
+      if (curJob && curJob.status === "running") {
+        lastActiveJob = curJob;
+        renderHeaderJobBadge(curJob, activeView);
+        chatView.onJobUpdate(curJob);
+        pollTimer = window.setTimeout(tick, POLL_INTERVAL_MS);
+        return;
+      }
+
+      stopPolling();
+      try {
+        await chatView.onJobFinished(curJob);
+      } catch (finishErr) {
+        showToast(`Ошибка обновления чата: ${finishErr.message}`, "warn");
+      }
+      try {
+        await refreshStatus();
+      } catch (statusErr) {
+        showToast(
+          `Задача завершена, но не удалось обновить статус: ${statusErr.message}`,
+          "warn"
+        );
+      }
+      if (curJob && curJob.kind === "sleep" && backupImportView.verifyLoaded) {
+        try {
+          await backupImportView.refreshVerify({ notify: false });
+        } catch (_) {
+          // Best-effort verify sync
+        }
+      }
+    };
+
+    pollTimer = window.setTimeout(tick, POLL_INTERVAL_MS);
   };
 
   const reloadFileConfig = async () => {
@@ -208,8 +353,8 @@ async function bootstrap() {
       getStatus(),
       getConfig(),
     ]);
-    renderHeaderStatus(statusPayload);
-    backupImportView.syncStatus(statusPayload);
+    chatView.invalidateContext();
+    syncAllViewsStatus(statusPayload);
     settingsView.renderFileConfig(configPayload);
   };
 
@@ -218,24 +363,34 @@ async function bootstrap() {
       getStatus(),
       getConfig(),
     ]);
-    renderHeaderStatus(statusPayload);
-    backupImportView.syncStatus(statusPayload);
+    syncAllViewsStatus(statusPayload);
     settingsView.renderRuntimeConfig(
       configPayload.initialized,
       configPayload.runtime_settings
     );
+    await chatView.resetForProfileChange();
   };
 
   const refreshInitial = async () => {
-    const [statusPayload, configPayload] = await Promise.all([
+    const [statusPayload, configPayload, jobsPayload] = await Promise.all([
       getStatus(),
       getConfig(),
+      getActiveJobs(),
     ]);
-    renderHeaderStatus(statusPayload);
-    backupImportView.syncStatus(statusPayload);
+    syncAllViewsStatus(statusPayload);
     settingsView.renderAll(configPayload);
+
+    if (jobsPayload && jobsPayload.active_job && jobsPayload.active_job.status === "running") {
+      startPollingJob(jobsPayload.active_job);
+    } else {
+      lastActiveJob = null;
+      renderHeaderJobBadge(null, activeView);
+    }
+
     if (activeView === "backup-import") {
       await backupImportView.ensureVerifyLoaded();
+    } else if (activeView === "chat") {
+      await chatView.ensureLoaded();
     }
   };
 
@@ -245,7 +400,6 @@ async function bootstrap() {
     try {
       await initProfile();
       showToast("Профиль инициализирован", "ok");
-      // Preserve unsaved edits in LLM/TOML drafts while updating status, runtime & verify state
       backupImportView.invalidatePreview();
       await handleProfileReplaced();
       if (activeView === "backup-import" || backupImportView.verifyLoaded) {
@@ -262,20 +416,37 @@ async function bootstrap() {
     onToast: showToast,
     onRefreshStatus: refreshStatus,
     onReloadFileConfig: reloadFileConfig,
+    onRuntimeSettingsChanged: () => {
+      chatView.invalidateContext();
+    },
   });
 
   backupImportView = new BackupImportView({
     onToast: showToast,
     onRefreshStatus: refreshStatus,
     onProfileReplaced: handleProfileReplaced,
+    onJobStarted: startPollingJob,
+    onSessionsMutated: () => {
+      chatView.invalidateSessions();
+    },
+  });
+
+  chatView = new ChatView({
+    onToast: showToast,
+    onJobStarted: startPollingJob,
+    onRefreshStatus: refreshStatus,
   });
 
   for (const tab of document.querySelectorAll(".nav-tab[data-view]")) {
     tab.addEventListener("click", () => {
-      const target = tab.getAttribute("data-view") || "settings";
+      const target = tab.getAttribute("data-view") || "chat";
       applyView(target, { updateHash: true });
     });
   }
+
+  document.getElementById("header-job-pill").addEventListener("click", () => {
+    applyView("chat", { updateHash: true });
+  });
 
   window.addEventListener("hashchange", () => {
     applyView(resolveViewFromHash(), { updateHash: false });

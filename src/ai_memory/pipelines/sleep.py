@@ -24,7 +24,7 @@ from __future__ import annotations
 import copy
 import time
 from collections import defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from typing import Any
 
@@ -1265,6 +1265,19 @@ class SleepPipeline:
                 return cp.ref
         return self._snapshots.get_head_ref()
 
+    def _emit_progress(
+        self,
+        callback: Callable[[dict[str, Any]], None] | None,
+        payload: dict[str, Any],
+    ) -> None:
+        if callback is None:
+            return
+        try:
+            callback(payload)
+        except Exception:
+            # Progress telemetry must never abort or corrupt an atomic sleep commit.
+            return
+
     def _execute_single_batch(
         self,
         *,
@@ -1274,6 +1287,7 @@ class SleepPipeline:
         recompress_all_non_l0: bool,
         series_created_node_ids: set[str],
         series_l1_changed_before: bool,
+        phase_progress_fn: Callable[[str], None] | None = None,
     ) -> tuple[SleepReport, bool]:
         """Execute Phases 0-4 for a single atomic sleep_run.
 
@@ -1350,6 +1364,8 @@ class SleepPipeline:
 
         try:
             # --- Phase 0: RecordUsed ---
+            if phase_progress_fn is not None:
+                phase_progress_fn("P0")
             t0 = time.perf_counter()
             if batch_events:
                 phase0_res, r0 = self._run_phase0(
@@ -1369,6 +1385,8 @@ class SleepPipeline:
                 raise _PhaseValidationExhaustedError("phase0", err_msg, rep)
 
             # --- Phase 1: Extract ---
+            if phase_progress_fn is not None:
+                phase_progress_fn("P1")
             t0 = time.perf_counter()
             if batch_events:
                 phase1_res, shadow_after_p1, r1 = self._run_phase1(
@@ -1402,6 +1420,8 @@ class SleepPipeline:
                 raise _PhaseValidationExhaustedError("phase1", err_msg, rep)
 
             # --- Phase 2: Resolve ---
+            if phase_progress_fn is not None:
+                phase_progress_fn("P2")
             t0 = time.perf_counter()
             if batch_events:
                 phase2_res, shadow_after_p2, r2 = self._run_phase2(
@@ -1430,6 +1450,8 @@ class SleepPipeline:
                 raise _PhaseValidationExhaustedError("phase2", err_msg, rep)
 
             # --- Phase 3: Star Compress ---
+            if phase_progress_fn is not None:
+                phase_progress_fn("P3")
             t0 = time.perf_counter()
             nodes_to_compress = self._collect_nodes_to_compress(
                 l1_snap=l1_snap,
@@ -1565,6 +1587,8 @@ class SleepPipeline:
             raise
 
         # --- Phase 4: Atomic SQLite COMMIT (running + l1_committed=true) -> GitSnapshotStore.save ---
+        if phase_progress_fn is not None:
+            phase_progress_fn("P4")
         t0 = time.perf_counter()
         all_conflicts: list[ConflictCandidate] = [
             *phase1_res.conflicts,
@@ -1751,6 +1775,7 @@ class SleepPipeline:
         series_created_node_ids: set[str],
         series_state: dict[str, Any],
         runs_out: list[SleepReport],
+        phase_progress_fn: Callable[[str], None] | None = None,
     ) -> bool:
         """Execute a batch of logical turns, bisecting strictly on Phase 0/1 failures (§6.2)."""
         flat_events = [ev for turn in logical_turns for ev in turn]
@@ -1762,6 +1787,7 @@ class SleepPipeline:
                 recompress_all_non_l0=recompress_on_final,
                 series_created_node_ids=series_created_node_ids,
                 series_l1_changed_before=bool(series_state["l1_changed"]),
+                phase_progress_fn=phase_progress_fn,
             )
             runs_out.append(rep)
             if changed:
@@ -1791,6 +1817,7 @@ class SleepPipeline:
                 series_created_node_ids=series_created_node_ids,
                 series_state=series_state,
                 runs_out=runs_out,
+                phase_progress_fn=phase_progress_fn,
             )
             ok_right = self._run_turns_with_bisect(
                 logical_turns=right_turns,
@@ -1800,6 +1827,7 @@ class SleepPipeline:
                 series_created_node_ids=series_created_node_ids,
                 series_state=series_state,
                 runs_out=runs_out,
+                phase_progress_fn=phase_progress_fn,
             )
             return ok_left and ok_right
 
@@ -1810,6 +1838,8 @@ class SleepPipeline:
         force_forgetting: bool = False,
         recompress_preset: str | None = None,
         dry_run: bool = False,
+        progress_callback: Callable[[dict[str, Any]], None] | None = None,
+        should_stop: Callable[[], bool] | None = None,
     ) -> SleepSeriesReport:
         """Execute offline Archivist consolidation (0-pending fast-path, multi-batch, bisect)."""
         effective_max_batches = (
@@ -1842,12 +1872,32 @@ class SleepPipeline:
                 warnings=(),
             )
 
+        phase_weights: dict[str, float] = {
+            "P0": 0.05,
+            "P1": 0.22,
+            "P2": 0.52,
+            "P3": 0.74,
+            "P4": 0.90,
+        }
+
         warnings: list[str] = []
         with DataDirLock(
             self._config.data_dir,
             op_name="sleep",
             timeout_sec=self._config.sleep.lock_timeout_sec,
         ):
+            self._emit_progress(
+                progress_callback,
+                {
+                    "stage": "preflight",
+                    "phase": "preflight",
+                    "batch_index": 0,
+                    "batches_total": 0,
+                    "events_processed": 0,
+                    "events_remaining": 0,
+                    "percent": 0,
+                },
+            )
             # 0. Ensure snapshots initialized & run pre-flight crash recovery
             self._snapshots.ensure_initialized()
             rec = recover_interrupted_sleep_runs(
@@ -1889,6 +1939,18 @@ class SleepPipeline:
                         warnings=tuple(warnings),
                         forgetting_ran=False,
                     )
+                    self._emit_progress(
+                        progress_callback,
+                        {
+                            "stage": "completed",
+                            "phase": "done",
+                            "batch_index": 1,
+                            "batches_total": 1,
+                            "events_processed": 0,
+                            "events_remaining": 0,
+                            "percent": 100,
+                        },
+                    )
                     return SleepSeriesReport(
                         runs=(noop_rep,),
                         batches_executed=1,
@@ -1901,6 +1963,22 @@ class SleepPipeline:
 
                 # --recompress and/or --force-forgetting at 0 pending events
                 series_created: set[str] = set()
+
+                def _maint_phase(ph: str) -> None:
+                    pct = min(99, max(1, round(100.0 * phase_weights.get(ph, 0.5))))
+                    self._emit_progress(
+                        progress_callback,
+                        {
+                            "stage": "maintenance",
+                            "phase": ph,
+                            "batch_index": 1,
+                            "batches_total": 1,
+                            "events_processed": 0,
+                            "events_remaining": 0,
+                            "percent": pct,
+                        },
+                    )
+
                 try:
                     rep, _changed = self._execute_single_batch(
                         batch_events=(),
@@ -1909,9 +1987,22 @@ class SleepPipeline:
                         recompress_all_non_l0=(recompress_preset is not None),
                         series_created_node_ids=series_created,
                         series_l1_changed_before=False,
+                        phase_progress_fn=_maint_phase,
                     )
                 except _PhaseValidationExhaustedError as exc:
                     rep = exc.report
+                self._emit_progress(
+                    progress_callback,
+                    {
+                        "stage": "completed",
+                        "phase": "done",
+                        "batch_index": 1,
+                        "batches_total": 1,
+                        "events_processed": 0,
+                        "events_remaining": 0,
+                        "percent": 100,
+                    },
+                )
                 return SleepSeriesReport(
                     runs=(rep,),
                     batches_executed=1,
@@ -1930,6 +2021,8 @@ class SleepPipeline:
                 max_tokens=self._config.sleep.batch_max_tokens,
             )
             batches_to_run = batches[:effective_max_batches]
+            batches_total = len(batches_to_run)
+            total_pending_initial = len(pending)
             queue_exhausted_by_plan = len(batches) <= effective_max_batches
 
             runs_out: list[SleepReport] = []
@@ -1938,14 +2031,44 @@ class SleepPipeline:
                 "l1_changed": False,
                 "forgetting_ran": False,
             }
+            events_processed_so_far = 0
 
             for b_idx, batch_turns in enumerate(batches_to_run):
-                is_last_planned = b_idx == len(batches_to_run) - 1
+                # Cooperative stop strictly BETWEEN atomic batches (never mid-batch!)
+                if should_stop is not None and should_stop():
+                    warnings.append("stopped_by_user_between_batches")
+                    break
+
+                is_last_planned = b_idx == batches_total - 1
                 run_forgetting_here = is_last_planned and (
                     queue_exhausted_by_plan or force_forgetting
                 )
                 recompress_here = is_last_planned and (recompress_preset is not None)
 
+                def _batch_phase(
+                    ph: str,
+                    *,
+                    _b_idx: int = b_idx,
+                    _proc_before: int = events_processed_so_far,
+                ) -> None:
+                    frac = (_b_idx + phase_weights.get(ph, 0.5)) / max(1, batches_total)
+                    pct = min(99, max(1, round(100.0 * frac)))
+                    self._emit_progress(
+                        progress_callback,
+                        {
+                            "stage": "consolidating",
+                            "phase": ph,
+                            "batch_index": _b_idx + 1,
+                            "batches_total": batches_total,
+                            "events_processed": _proc_before,
+                            "events_remaining": max(
+                                0, total_pending_initial - _proc_before
+                            ),
+                            "percent": pct,
+                        },
+                    )
+
+                before_runs_len = len(runs_out)
                 ok = self._run_turns_with_bisect(
                     logical_turns=batch_turns,
                     compression_cfg=compression_cfg,
@@ -1954,6 +2077,27 @@ class SleepPipeline:
                     series_created_node_ids=series_created_node_ids,
                     series_state=series_state,
                     runs_out=runs_out,
+                    phase_progress_fn=_batch_phase,
+                )
+                events_processed_so_far += sum(
+                    r.events_processed_count for r in runs_out[before_runs_len:]
+                )
+                self._emit_progress(
+                    progress_callback,
+                    {
+                        "stage": "batch_done",
+                        "phase": "P4",
+                        "batch_index": b_idx + 1,
+                        "batches_total": batches_total,
+                        "events_processed": events_processed_so_far,
+                        "events_remaining": max(
+                            0, total_pending_initial - events_processed_so_far
+                        ),
+                        "percent": min(
+                            99 if b_idx + 1 < batches_total else 100,
+                            round(100.0 * (b_idx + 1) / max(1, batches_total)),
+                        ),
+                    },
                 )
                 if not ok:
                     warnings.append(

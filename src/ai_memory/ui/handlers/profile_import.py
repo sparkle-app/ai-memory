@@ -162,11 +162,13 @@ def parse_import_params(
     query: Mapping[str, list[str]],
     *,
     raw_speaker_map_header: str | None = None,
+    allow_start_sleep: bool = False,
 ) -> dict[str, Any]:
     """Validate query parameters and optional X-Speaker-Map JSON header for import routes."""
-    validate_allowed_query_keys(
-        query, frozenset({"filename", "format", "seq_mode", "session_id"})
-    )
+    allowed_keys = {"filename", "format", "seq_mode", "session_id"}
+    if allow_start_sleep:
+        allowed_keys.add("start_sleep")
+    validate_allowed_query_keys(query, frozenset(allowed_keys))
 
     raw_fmt = get_single_query_param(query, "format")
     fmt: ImportFormat = "auto"
@@ -206,12 +208,18 @@ def parse_import_params(
     )
 
     speaker_map = parse_speaker_map_header(raw_speaker_map_header)
+    start_sleep = (
+        parse_bool_query_param(query, "start_sleep", default=False)
+        if allow_start_sleep
+        else False
+    )
     return {
         "filename": safe_filename,
         "format": fmt,
         "seq_mode": seq_mode,
         "session_id": session_id,
         "speaker_map": speaker_map,
+        "start_sleep": start_sleep,
     }
 
 
@@ -570,8 +578,9 @@ def handle_import_apply(
     seq_mode: SeqMode | None,
     session_id: str | None,
     speaker_map: Mapping[str, Role] | None,
+    start_sleep: bool = False,
 ) -> dict[str, Any]:
-    """POST /api/v1/import/apply — idempotent atomic import into L2 (run_sleep=False in U2)."""
+    """POST /api/v1/import/apply — idempotent atomic import into L2 (+ optional background sleep)."""
     cfg = ctx.get_config()
     if not _is_initialized_profile(cfg):
         raise StorageError(
@@ -597,4 +606,21 @@ def handle_import_apply(
                 speaker_map=speaker_map,
             )
 
-    return _serialize_import_report(report, filename=safe_filename)
+    extra_warnings: list[str] = []
+    sleep_job: dict[str, Any] | None = None
+    if start_sleep and report.inserted_count > 0:
+        from ai_memory.ui.handlers.chat_sleep import start_sleep_job
+
+        try:
+            sleep_job = start_sleep_job(ctx)
+        except ActiveJobConflictError:
+            extra_warnings.append(
+                "Импорт в L2 выполнен, но фоновый сон не запущен: другая задача уже выполняется."
+            )
+
+    payload = _serialize_import_report(
+        report, filename=safe_filename, extra_warnings=extra_warnings
+    )
+    payload["sleep_job_id"] = sleep_job["job_id"] if sleep_job is not None else None
+    payload["sleep_job"] = sleep_job
+    return payload

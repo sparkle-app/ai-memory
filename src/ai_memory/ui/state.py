@@ -1,9 +1,10 @@
-"""Thread-safe server state, in-process JobManager, and TurnTrace ring buffer."""
+"""Thread-safe server state, in-process JobManager (sync + background), and TurnTrace buffer."""
 
 from __future__ import annotations
 
 import secrets
 import threading
+import time
 import uuid
 from collections import OrderedDict, deque
 from collections.abc import Callable, Iterator
@@ -14,7 +15,11 @@ from pathlib import Path
 from typing import Any, Literal
 
 from ai_memory.config import LLMProfileConfig, MemoryConfig
-from ai_memory.errors import AIMemoryError
+from ai_memory.errors import (
+    AIMemoryError,
+    EntityNotFoundError,
+    ValidationError,
+)
 from ai_memory.llm.client import OpenAICompatClient
 from ai_memory.nlp.analyzer import RuEnTextAnalyzer
 
@@ -52,20 +57,59 @@ class JobRecord:
     error: dict[str, Any] | None = None
     cancel_requested: bool = False
     cancellable: bool = False
+    started_mono: float = field(default_factory=time.monotonic)
+    finished_mono: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
+        prog = dict(self.progress)
+        end_mono = self.finished_mono if self.finished_mono is not None else time.monotonic()
+        elapsed = max(0.0, round(end_mono - self.started_mono, 1))
+        prog["elapsed_sec"] = elapsed
+        pct = prog.get("percent")
+        if (
+            self.status == "running"
+            and isinstance(pct, (int, float))
+            and not isinstance(pct, bool)
+            and 1 <= float(pct) < 100
+            and elapsed >= 0.5
+        ):
+            eta = round(elapsed * (100.0 - float(pct)) / float(pct), 1)
+            prog["eta_sec"] = max(0.0, eta)
+        elif self.status != "running":
+            prog["eta_sec"] = 0.0
+        else:
+            prog.setdefault("eta_sec", None)
+
         return {
             "job_id": self.job_id,
             "kind": self.kind,
             "status": self.status,
             "started_at": self.started_at,
             "finished_at": self.finished_at,
-            "progress": dict(self.progress),
+            "progress": prog,
             "result": self.result,
             "error": dict(self.error) if self.error is not None else None,
             "cancel_requested": self.cancel_requested,
             "cancellable": self.cancellable,
         }
+
+
+class JobController:
+    """Thread-safe progress & cooperative-cancel handle passed to background workers."""
+
+    def __init__(self, manager: JobManager, rec: JobRecord) -> None:
+        self._manager = manager
+        self._rec = rec
+
+    @property
+    def job_id(self) -> str:
+        return self._rec.job_id
+
+    def update_progress(self, **fields: Any) -> None:
+        self._manager._update_job_progress(self._rec, fields)
+
+    def is_cancel_requested(self) -> bool:
+        return self._manager._is_cancel_requested(self._rec)
 
 
 class JobManager:
@@ -90,6 +134,15 @@ class JobManager:
                 break
             self._by_id.pop(evict_key, None)
 
+    def _update_job_progress(self, rec: JobRecord, fields: dict[str, Any]) -> None:
+        with self._lock:
+            if rec.status == "running":
+                rec.progress.update(fields)
+
+    def _is_cancel_requested(self, rec: JobRecord) -> bool:
+        with self._lock:
+            return rec.cancel_requested
+
     def get_active(self) -> dict[str, Any] | None:
         with self._lock:
             return self._active.to_dict() if self._active is not None else None
@@ -103,6 +156,24 @@ class JobManager:
         with self._lock:
             rec = self._by_id.get(job_id)
             return rec.to_dict() if rec is not None else None
+
+    def request_cancel(self, job_id: str) -> dict[str, Any]:
+        """Request cooperative cancellation of a running cancellable job."""
+        with self._lock:
+            rec = self._by_id.get(job_id)
+            if rec is None:
+                raise EntityNotFoundError(f"Job not found: {job_id!r}")
+            if rec.status != "running":
+                raise ValidationError(
+                    f"Job {job_id!r} is already {rec.status!r} and cannot be cancelled"
+                )
+            if not rec.cancellable:
+                raise ValidationError(
+                    f"Job {job_id!r} ({rec.kind}) does not support cancellation"
+                )
+            rec.cancel_requested = True
+            rec.progress["cancel_requested"] = True
+            return rec.to_dict()
 
     @contextmanager
     def acquire_sync(self, kind: str) -> Iterator[JobRecord]:
@@ -120,6 +191,7 @@ class JobManager:
             with self._lock:
                 rec.status = "failed"
                 rec.finished_at = _utc_now_iso()
+                rec.finished_mono = time.monotonic()
                 rec.error = {"error": type(exc).__name__, "message": str(exc)}
                 if self._active is rec:
                     self._active = None
@@ -130,10 +202,89 @@ class JobManager:
             with self._lock:
                 rec.status = "completed"
                 rec.finished_at = _utc_now_iso()
+                rec.finished_mono = time.monotonic()
                 if self._active is rec:
                     self._active = None
                 self._recent.appendleft(rec.to_dict())
                 self._evict_finished_overflow()
+
+    def start_background(
+        self,
+        kind: str,
+        worker: Callable[[JobController], Any],
+        *,
+        cancellable: bool = False,
+        initial_progress: dict[str, Any] | None = None,
+        error_sanitizer: Callable[[BaseException], dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """Spawn a background daemon thread holding the single active job slot."""
+        job_id = f"job_{uuid.uuid4().hex[:10]}"
+        rec = JobRecord(
+            job_id=job_id,
+            kind=kind,
+            status="running",
+            progress=dict(initial_progress or {}),
+            cancellable=cancellable,
+        )
+        with self._lock:
+            if self._active is not None:
+                raise ActiveJobConflictError(self._active.to_dict())
+            self._active = rec
+            self._by_id[job_id] = rec
+            snapshot = rec.to_dict()
+
+        ctrl = JobController(self, rec)
+
+        def _runner() -> None:
+            try:
+                result = worker(ctrl)
+            except BaseException as exc:
+                err_payload = (
+                    error_sanitizer(exc)
+                    if error_sanitizer is not None
+                    else {
+                        "error": type(exc).__name__,
+                        "code": "job_failed",
+                        "message": str(exc),
+                        "details": {},
+                    }
+                )
+                with self._lock:
+                    rec.status = "failed"
+                    rec.finished_at = _utc_now_iso()
+                    rec.finished_mono = time.monotonic()
+                    rec.error = err_payload
+                    if self._active is rec:
+                        self._active = None
+                    self._recent.appendleft(rec.to_dict())
+                    self._evict_finished_overflow()
+            else:
+                with self._lock:
+                    stopped_early = bool(
+                        isinstance(result, dict) and result.get("stopped_early")
+                    )
+                    rec.result = result
+                    rec.status = (
+                        "cancelled"
+                        if (rec.cancel_requested and stopped_early)
+                        else "completed"
+                    )
+                    if rec.status == "completed":
+                        rec.progress["percent"] = 100
+                    rec.finished_at = _utc_now_iso()
+                    rec.finished_mono = time.monotonic()
+                    if self._active is rec:
+                        self._active = None
+                    self._recent.appendleft(rec.to_dict())
+                    self._evict_finished_overflow()
+
+        thread = threading.Thread(
+            target=_runner,
+            name=f"ai-memory-job-{job_id}",
+            daemon=True,
+        )
+        thread.start()
+        return snapshot
 
 
 def _default_ui_llm_factory(profile: LLMProfileConfig) -> OpenAICompatClient:
@@ -161,7 +312,7 @@ class UIContext:
         self.llm_client_factory: UILlmFactory = (
             llm_client_factory if llm_client_factory is not None else _default_ui_llm_factory
         )
-        # RAM ring buffer for TurnTrace (populated in U3, kept bounded here)
+        # RAM ring buffer for TurnTrace (last 50 turns)
         self._trace_order: deque[int] = deque(maxlen=50)
         self._traces: dict[int, dict[str, Any]] = {}
         # Lightweight cache for has_uncommitted_diff keyed by (head_sha, db/wal stat)
@@ -176,6 +327,11 @@ class UIContext:
     def set_cached_diff(self, cache_key: tuple[Any, ...], value: bool) -> None:
         with self._lock:
             self._diff_cache = (cache_key, value)
+
+    def clear_diff_cache(self) -> None:
+        """Invalidate only the cached diff status (e.g. after sleep)."""
+        with self._lock:
+            self._diff_cache = None
 
     def clear_profile_caches(self) -> None:
         """Invalidate per-profile in-memory caches (e.g. after profile attach/init)."""

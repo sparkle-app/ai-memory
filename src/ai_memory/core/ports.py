@@ -149,6 +149,8 @@ class StoragePort(Protocol):
         metadata: dict[str, Any] | None = None,
     ) -> None: ...
 
+    def list_sessions(self, limit: int = 50) -> list[dict[str, Any]]: ...
+
     def append_event(
         self,
         *,

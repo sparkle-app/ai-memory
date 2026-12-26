@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
   <meta name="csrf-token" content="__AI_MEMORY_CSRF_TOKEN__">
-  <title>ai-memory — Настройки</title>
+  <title>ai-memory — Чат</title>
   <link rel="icon" type="image/svg+xml" href="/favicon.svg">
   <script src="/static/js/theme-init.js"></script>
   <link rel="stylesheet" href="/static/styles.css">
@@ -18,20 +18,26 @@
         <a class="brand-link" href="/" aria-label="ai-memory">
           <svg class="brand-mark" viewBox="0 0 32 32" width="26" height="26" fill="none" aria-hidden="true">
             <rect x="2" y="2" width="28" height="28" rx="7" fill="currentColor" class="brand-mark-bg"/>
-            <path d="M10 11.5L16 8.5L22 11.5M10 11.5V19.5L16 23L22 19.5V11.5M16 15.5V23M16 15.5L10 11.5M16 15.5L22 11.5" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
-            <circle cx="16" cy="8.5" r="1.9" fill="#ffffff"/>
-            <circle cx="10" cy="19.5" r="1.9" fill="#ffffff"/>
-            <circle cx="22" cy="19.5" r="1.9" fill="#ffffff"/>
+            <path d="M10 11.5L16 8.5L22 11.5M10 11.5V19.5L16 23L22 19.5V11.5M16 15.5V23M16 15.5L10 11.5M16 15.5L22 11.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" class="brand-mark-fg"/>
+            <circle cx="16" cy="8.5" r="1.9" fill="currentColor" class="brand-mark-fg"/>
+            <circle cx="10" cy="19.5" r="1.9" fill="currentColor" class="brand-mark-fg"/>
+            <circle cx="22" cy="19.5" r="1.9" fill="currentColor" class="brand-mark-fg"/>
           </svg>
           <span class="brand-name">ai-memory</span>
         </a>
         <nav class="main-nav" aria-label="Разделы">
+          <button type="button" class="nav-tab is-active" data-view="chat" aria-current="page">Чат</button>
           <button type="button" class="nav-tab" data-view="backup-import">Импорт и бэкапы</button>
-          <button type="button" class="nav-tab is-active" data-view="settings" aria-current="page">Настройки</button>
+          <button type="button" class="nav-tab" data-view="settings">Настройки</button>
         </nav>
       </div>
 
       <div class="header-meta">
+        <button id="header-job-pill" type="button" class="job-pill" hidden aria-live="polite">
+          <span class="job-dot" aria-hidden="true"></span>
+          <span id="header-job-text">Выполняется…</span>
+        </button>
+
         <div id="header-profile-status" class="status-pill" aria-live="polite">
           <span class="status-dot" aria-hidden="true"></span>
           <span id="header-profile-text">Загрузка…</span>
@@ -83,6 +89,189 @@
         </div>
       </div>
       <button id="init-profile-btn" type="button" class="btn btn-primary">Инициализировать профиль</button>
+    </section>
+
+    <section id="view-chat" class="view-section view-chat" aria-labelledby="chat-view-heading">
+      <h1 id="chat-view-heading" class="sr-only">Чат с памятью</h1>
+
+      <div class="chat-shell">
+        <!-- Sessions sidebar -->
+        <aside class="chat-sidebar" aria-label="Сессии диалогов">
+          <div class="chat-sidebar-head">
+            <h2 class="chat-sidebar-title">Сессии</h2>
+            <button id="chat-new-session-btn" type="button" class="btn btn-secondary btn-sm">+ Новая</button>
+          </div>
+          <div id="chat-sessions-list" class="sessions-list" role="list"></div>
+        </aside>
+
+        <!-- Main conversation column -->
+        <div class="chat-main">
+          <!-- Compact ContextStatus + Sleep trigger bar -->
+          <div id="chat-topbar" class="chat-topbar">
+            <div id="chat-context-strip" class="context-strip" aria-live="polite">
+              <span class="ctx-metric">
+                <span class="ctx-label">История</span>
+                <span id="ctx-history-val" class="ctx-value">0%</span>
+              </span>
+              <span class="path-sep" aria-hidden="true">·</span>
+              <span id="ctx-l0-wrap" class="ctx-metric">
+                <span class="ctx-label">L0</span>
+                <span id="ctx-l0-val" class="ctx-value">0 / 800</span>
+              </span>
+              <span class="path-sep" id="ctx-pending-sep" aria-hidden="true">·</span>
+              <span id="ctx-pending-wrap" class="ctx-metric">
+                <span class="ctx-label">Очередь сна</span>
+                <span id="ctx-pending-val" class="ctx-value">0</span>
+              </span>
+            </div>
+
+            <div class="chat-topbar-actions">
+              <button
+                id="sleep-menu-btn"
+                type="button"
+                class="btn btn-secondary btn-sm"
+                popovertarget="sleep-popover"
+              >
+                <svg class="icon" viewBox="0 0 20 20" width="15" height="15" fill="none" aria-hidden="true">
+                  <path d="M10 3.2L16.8 6.8L10 10.4L3.2 6.8L10 3.2Z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/>
+                  <path d="M3.2 10.2L10 13.8L16.8 10.2" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+                  <path d="M3.2 13.4L10 17L16.8 13.4" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+                </svg>
+                <span>Запустить сон</span>
+              </button>
+
+              <div id="sleep-popover" popover="auto" class="popover-panel sleep-popover">
+                <div class="popover-head">
+                  <span class="popover-title">Консолидация памяти (sleep)</span>
+                  <button type="button" class="popover-close" popovertarget="sleep-popover" popovertargetaction="hide" aria-label="Закрыть">×</button>
+                </div>
+
+                <div id="sleep-plan-summary" class="sleep-plan-summary" aria-live="polite">
+                  Оценка очереди…
+                </div>
+
+                <form id="sleep-start-form" class="sleep-form" novalidate>
+                  <div class="field-row field-row-2">
+                    <div class="field">
+                      <label for="sleep-max-batches">Макс. батчей</label>
+                      <input
+                        id="sleep-max-batches"
+                        type="number"
+                        min="1"
+                        max="500"
+                        step="1"
+                        inputmode="numeric"
+                        placeholder="По умолчанию"
+                        aria-describedby="sleep-max-batches-err"
+                      >
+                      <span id="sleep-max-batches-err" class="field-error" aria-live="polite"></span>
+                    </div>
+
+                    <div class="field">
+                      <label for="sleep-recompress-preset">Пересжать (recompress)</label>
+                      <select id="sleep-recompress-preset">
+                        <option value="">Не пересжимать</option>
+                        <option value="compact_k3">compact_k3</option>
+                        <option value="default_k3">default_k3</option>
+                        <option value="detailed_k3">detailed_k3</option>
+                      </select>
+                    </div>
+                  </div>
+
+                  <div class="checkbox-row">
+                    <input id="sleep-force-forgetting" type="checkbox">
+                    <label for="sleep-force-forgetting">Запустить забывание (maintenance)</label>
+                  </div>
+
+                  <div class="sleep-form-footer">
+                    <button id="sleep-start-submit" type="submit" class="btn btn-primary btn-sm">Начать сон</button>
+                  </div>
+                </form>
+              </div>
+            </div>
+          </div>
+
+          <div id="chat-overflow-banner" class="chat-alert-strip inline-notice notice-warn" hidden role="status">
+            <svg class="icon" viewBox="0 0 20 20" width="16" height="16" fill="none" aria-hidden="true">
+              <path d="M10 3.2L17.2 16H2.8L10 3.2Z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/>
+              <path d="M10 8V11.3M10 13.8V14" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+            </svg>
+            <span id="chat-overflow-text"></span>
+          </div>
+
+          <!-- Background sleep progress strip -->
+          <div id="sleep-progress-strip" class="sleep-progress-strip" hidden>
+            <div class="sleep-progress-top">
+              <div class="sleep-progress-meta">
+                <label id="sleep-progress-label" for="sleep-progress-bar" class="sleep-progress-title">Фоновый сон…</label>
+                <span id="sleep-progress-detail" class="sleep-progress-detail"></span>
+              </div>
+              <button id="sleep-cancel-btn" type="button" class="btn btn-secondary btn-sm">Остановить после батча</button>
+            </div>
+            <div class="sleep-progress-track-row">
+              <progress id="sleep-progress-bar" class="ui-progress" value="0" max="100"></progress>
+              <span id="sleep-progress-pct" class="progress-pct">0%</span>
+            </div>
+          </div>
+
+          <!-- Messages stream -->
+          <div id="chat-messages-scroll" class="chat-messages-scroll">
+            <div id="chat-empty-state" class="chat-empty-state">
+              <p id="chat-empty-title" class="chat-empty-title">Начните диалог с активной памятью</p>
+              <p id="chat-empty-desc" class="chat-empty-desc">Реплики сохраняются в L2, а факты и связи переносятся в граф L1 после запуска сна.</p>
+            </div>
+            <div id="chat-messages-list" class="chat-messages-list" aria-live="off"></div>
+            <div id="chat-pending-bubble" class="chat-pending-bubble" hidden role="status" aria-live="polite">
+              <span class="job-dot" aria-hidden="true"></span>
+              <span id="chat-pending-text">Модель формирует ответ…</span>
+            </div>
+          </div>
+
+          <!-- Composer -->
+          <form id="chat-form" class="chat-composer" novalidate>
+            <label for="chat-input" class="sr-only">Сообщение</label>
+            <textarea
+              id="chat-input"
+              class="chat-textarea"
+              rows="2"
+              placeholder="Напишите сообщение… (Enter — отправить, Shift+Enter — новая строка)"
+              aria-describedby="chat-input-err"
+            ></textarea>
+            <span id="chat-input-err" class="field-error" aria-live="polite"></span>
+
+            <div class="composer-bar">
+              <div class="composer-options">
+                <label for="chat-projection-mode" class="sr-only">Режим проекции L1</label>
+                <select id="chat-projection-mode" class="select-compact" title="Режим проекции L1 для этого хода">
+                  <option value="">Проекция: по профилю</option>
+                  <option value="gradient">gradient</option>
+                  <option value="n1_only">n1_only</option>
+                  <option value="n2_only">n2_only</option>
+                  <option value="beacons_only">beacons_only</option>
+                </select>
+                <div class="checkbox-row checkbox-compact">
+                  <input id="chat-no-memory" type="checkbox">
+                  <label for="chat-no-memory">Без памяти</label>
+                </div>
+              </div>
+
+              <button id="chat-send-btn" type="submit" class="btn btn-primary">Отправить</button>
+            </div>
+          </form>
+        </div>
+
+        <!-- TurnTrace inspector drawer -->
+        <aside id="trace-drawer" class="trace-drawer" hidden aria-labelledby="trace-drawer-title">
+          <div class="trace-head">
+            <div class="trace-head-copy">
+              <h2 id="trace-drawer-title" class="trace-title">Трасса хода</h2>
+              <span id="trace-mode-badge" class="trace-badge"></span>
+            </div>
+            <button id="trace-close-btn" type="button" class="icon-clear-btn" aria-label="Закрыть панель трассы" title="Закрыть">×</button>
+          </div>
+          <div id="trace-body" class="trace-body"></div>
+        </aside>
+      </div>
     </section>
 
     <section id="view-backup-import" class="view-section" hidden aria-labelledby="backup-page-title">
@@ -221,6 +410,11 @@
                 </div>
               </div>
               <div id="preview-warnings" class="preview-warnings" hidden></div>
+            </div>
+
+            <div class="checkbox-row">
+              <input id="import-start-sleep" type="checkbox">
+              <label for="import-start-sleep">Запустить фоновый сон сразу после импорта</label>
             </div>
 
             <div class="card-footer">
@@ -371,7 +565,7 @@
       </div>
     </section>
 
-    <section id="view-settings" class="view-section" aria-labelledby="settings-page-title">
+    <section id="view-settings" class="view-section" hidden aria-labelledby="settings-page-title">
       <div class="page-head">
         <h1 id="settings-page-title" class="page-title">Настройки профиля</h1>
         <div id="settings-paths-meta" class="paths-meta" aria-label="Пути профиля"></div>

@@ -141,10 +141,18 @@ function parseSpeakerMapInput(rawText) {
 }
 
 export class BackupImportView {
-  constructor({ onToast, onRefreshStatus, onProfileReplaced }) {
+  constructor({
+    onToast,
+    onRefreshStatus,
+    onProfileReplaced,
+    onJobStarted = null,
+    onSessionsMutated = null,
+  }) {
     this.onToast = onToast;
     this.onRefreshStatus = onRefreshStatus;
     this.onProfileReplaced = onProfileReplaced;
+    this.onJobStarted = onJobStarted;
+    this.onSessionsMutated = onSessionsMutated;
 
     this.profileInitialized = false;
     this.profileDataDir = "";
@@ -509,6 +517,7 @@ export class BackupImportView {
       "import-speaker-map",
       "import-file-input",
       "import-file-clear",
+      "import-start-sleep",
     ]) {
       const el = document.getElementById(id);
       if (el) el.disabled = this.importBusy;
@@ -719,6 +728,7 @@ export class BackupImportView {
 
     // Use the exact parameters frozen during the approved dry-run preview!
     const reqParams = this.lastPreviewParams;
+    const startSleep = Boolean(document.getElementById("import-start-sleep").checked);
     const seq = ++this._importSeq;
 
     this.importBusy = true;
@@ -730,6 +740,7 @@ export class BackupImportView {
         format: reqParams.format,
         seqMode: reqParams.seqMode,
         speakerMap: reqParams.speakerMap,
+        startSleep,
         onProgress: (loaded, total) => {
           if (seq !== this._importSeq) return;
           const pct = (loaded / total) * 100;
@@ -744,10 +755,17 @@ export class BackupImportView {
       this.lastPreview = report;
       this.lastPreviewParams = reqParams;
       this._renderImportReport(report, { applied: true });
+      const sleepNote = report.sleep_job_id ? " · запущен фоновый сон" : "";
       this.onToast(
-        `Импортировано в L2: ${formatInt(report.inserted_count)} сообщений (+${formatInt(report.event_seq_ticks_added)} event_seq)`,
+        `Импортировано в L2: ${formatInt(report.inserted_count)} сообщений (+${formatInt(report.event_seq_ticks_added)} event_seq)${sleepNote}`,
         "ok"
       );
+      if (typeof this.onSessionsMutated === "function") {
+        this.onSessionsMutated();
+      }
+      if (report.sleep_job && typeof this.onJobStarted === "function") {
+        this.onJobStarted(report.sleep_job);
+      }
       try {
         await this.onRefreshStatus();
       } catch (refreshErr) {

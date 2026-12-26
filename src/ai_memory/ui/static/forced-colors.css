@@ -13,6 +13,10 @@
   .file-dropzone,
   .preview-panel,
   .verify-box,
+  .chat-shell,
+  .trace-drawer,
+  .sleep-progress-strip,
+  .job-pill,
   progress.ui-progress {
     border: 1px solid CanvasText;
   }
@@ -25,7 +29,19 @@
   .icon-btn,
   .help-btn,
   .nav-tab.is-active,
-  .segmented-btn.is-active {
+  .segmented-btn.is-active,
+  .session-item.is-active,
+  .trace-trigger-btn.is-active {
     border: 1px solid ButtonText;
+  }
+
+  .btn-primary:disabled,
+  .btn-danger:disabled {
+    border: 1px solid GrayText;
+    color: GrayText;
+  }
+
+  .chat-messages-scroll {
+    mask: none;
   }
 }

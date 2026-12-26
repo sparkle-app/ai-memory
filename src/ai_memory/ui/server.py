@@ -14,7 +14,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 from ai_memory.config import LOOPBACK_HOSTS, MemoryConfig
 from ai_memory.errors import (
@@ -30,6 +30,17 @@ from ai_memory.errors import (
     StorageError,
     UnsupportedSchemaVersionError,
     ValidationError,
+)
+from ai_memory.ui.handlers.chat_sleep import (
+    handle_chat_turn_start,
+    handle_job_cancel,
+    handle_job_get,
+    handle_jobs_active,
+    handle_session_messages,
+    handle_sessions_list,
+    handle_sleep_plan,
+    handle_sleep_start,
+    handle_trace_get,
 )
 from ai_memory.ui.handlers.profile_import import (
     MAX_ATTACH_UPLOAD_BYTES,
@@ -701,6 +712,7 @@ class _UIRequestHandler(BaseHTTPRequestHandler):
                 params = parse_import_params(
                     query,
                     raw_speaker_map_header=self.headers.get("X-Speaker-Map"),
+                    allow_start_sleep=True,
                 )
                 precheck_import_apply(ctx)
                 tmp_dir, uploaded_path = self._stream_raw_body_to_temp_file(
@@ -716,10 +728,85 @@ class _UIRequestHandler(BaseHTTPRequestHandler):
                         seq_mode=params["seq_mode"],
                         session_id=params["session_id"],
                         speaker_map=params["speaker_map"],
+                        start_sleep=params["start_sleep"],
                     )
                 finally:
                     tmp_dir.cleanup()
                 self._send_json(200, res)
+                return
+
+            # --- Stage U3: Jobs polling, Sessions, Chat turns, TurnTrace, Background Sleep ---
+            if method in ("GET", "HEAD") and path == "/api/v1/jobs/active":
+                self._send_json(200, handle_jobs_active(ctx), head_only=head_only)
+                return
+            if method in ("GET", "HEAD") and path.startswith("/api/v1/jobs/"):
+                rest = path[len("/api/v1/jobs/") :]
+                if rest and "/" not in rest:
+                    job_id = unquote(rest)
+                    self._send_json(
+                        200, handle_job_get(ctx, job_id), head_only=head_only
+                    )
+                    return
+            if method == "POST" and path.startswith("/api/v1/jobs/") and path.endswith("/cancel"):
+                rest = path[len("/api/v1/jobs/") : -len("/cancel")]
+                if rest and "/" not in rest and rest != "active":
+                    _ = self._read_json_body()
+                    job_id = unquote(rest)
+                    self._send_json(200, handle_job_cancel(ctx, job_id))
+                    return
+
+            if method in ("GET", "HEAD") and path == "/api/v1/sessions":
+                query = parse_qs(parsed.query, keep_blank_values=True)
+                self._send_json(
+                    200, handle_sessions_list(ctx, query), head_only=head_only
+                )
+                return
+            if (
+                method in ("GET", "HEAD")
+                and path.startswith("/api/v1/sessions/")
+                and path.endswith("/messages")
+            ):
+                raw_seg = path[len("/api/v1/sessions/") : -len("/messages")]
+                if raw_seg and "/" not in raw_seg:
+                    # Percent-encoded %2F / %5C are valid inside imported session_ids
+                    # (bound strictly as SQLite parameters, never used in filesystem paths).
+                    session_id = unquote(raw_seg)
+                    if "\x00" in session_id:
+                        raise ValidationError("Invalid session_id in path")
+                    query = parse_qs(parsed.query, keep_blank_values=True)
+                    self._send_json(
+                        200,
+                        handle_session_messages(ctx, session_id, query),
+                        head_only=head_only,
+                    )
+                    return
+
+            if method == "POST" and path == "/api/v1/chat/turns":
+                body = self._read_json_body()
+                self._send_json(202, handle_chat_turn_start(ctx, body))
+                return
+
+            if method in ("GET", "HEAD") and path.startswith("/api/v1/traces/"):
+                raw_eid = path[len("/api/v1/traces/") :]
+                if raw_eid and "/" not in raw_eid:
+                    if not (raw_eid.isascii() and raw_eid.isdigit()):
+                        raise ValidationError("assistant_event_id must be a positive integer")
+                    self._send_json(
+                        200,
+                        handle_trace_get(ctx, int(raw_eid, 10)),
+                        head_only=head_only,
+                    )
+                    return
+
+            if method in ("GET", "HEAD") and path == "/api/v1/sleep/plan":
+                query = parse_qs(parsed.query, keep_blank_values=True)
+                self._send_json(
+                    200, handle_sleep_plan(ctx, query), head_only=head_only
+                )
+                return
+            if method == "POST" and path == "/api/v1/sleep/start":
+                body = self._read_json_body()
+                self._send_json(202, handle_sleep_start(ctx, body))
                 return
 
             if path.startswith("/api/"):

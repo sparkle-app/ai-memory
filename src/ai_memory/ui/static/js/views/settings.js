@@ -97,10 +97,16 @@ function setFieldError(inputEl, errorElId, message) {
 }
 
 export class SettingsView {
-  constructor({ onToast, onRefreshStatus, onReloadFileConfig }) {
+  constructor({
+    onToast,
+    onRefreshStatus,
+    onReloadFileConfig,
+    onRuntimeSettingsChanged = () => {},
+  }) {
     this.onToast = onToast;
     this.onRefreshStatus = onRefreshStatus;
     this.onReloadFileConfig = onReloadFileConfig;
+    this.onRuntimeSettingsChanged = onRuntimeSettingsChanged;
 
     this.activeTarget = "solver";
     this.configData = null;
@@ -876,6 +882,7 @@ export class SettingsView {
       const res = await patchRuntimeSettings(updates);
       this.renderRuntimeConfig(true, res.runtime_settings);
       this.onToast("Живые лимиты памяти обновлены", "ok");
+      this.onRuntimeSettingsChanged();
       await this.onRefreshStatus();
     } catch (err) {
       this.onToast(err.message, "error");

@@ -221,13 +221,19 @@ export function attachProfileFile(file, { force = false, onProgress, signal } = 
   });
 }
 
-function buildImportQuery(file, { format = "auto", seqMode = "turns" } = {}) {
+function buildImportQuery(
+  file,
+  { format = "auto", seqMode = "turns", startSleep = false } = {}
+) {
   const qs = new URLSearchParams({
     filename: file.name || "dialogue.md",
     format,
   });
   if (seqMode) {
     qs.set("seq_mode", seqMode);
+  }
+  if (startSleep) {
+    qs.set("start_sleep", "1");
   }
   return qs.toString();
 }
@@ -249,15 +255,99 @@ export function importPreviewFile(
 
 export function importApplyFile(
   file,
-  { format = "auto", seqMode = "turns", speakerMap = null, onProgress, signal } = {}
+  {
+    format = "auto",
+    seqMode = "turns",
+    speakerMap = null,
+    startSleep = false,
+    onProgress,
+    signal,
+  } = {}
 ) {
   const extraHeaders = {};
   if (speakerMap && Object.keys(speakerMap).length > 0) {
     extraHeaders["X-Speaker-Map"] = encodeAsciiJsonHeader(speakerMap);
   }
   return apiUploadBinary(
-    `/api/v1/import/apply?${buildImportQuery(file, { format, seqMode })}`,
+    `/api/v1/import/apply?${buildImportQuery(file, { format, seqMode, startSleep })}`,
     file,
     { extraHeaders, onProgress, signal }
   );
+}
+
+// --- Stage U3: Jobs polling, Sessions, Chat turns, TurnTrace, Background Sleep ---
+
+export function getActiveJobs({ signal } = {}) {
+  return apiRequest("GET", "/api/v1/jobs/active", undefined, { signal });
+}
+
+export function getJob(jobId, { signal } = {}) {
+  return apiRequest(
+    "GET",
+    `/api/v1/jobs/${encodeURIComponent(jobId)}`,
+    undefined,
+    { signal }
+  );
+}
+
+export function cancelJob(jobId) {
+  return apiRequest("POST", `/api/v1/jobs/${encodeURIComponent(jobId)}/cancel`, {});
+}
+
+export function listSessions({ limit = 50, signal } = {}) {
+  return apiRequest("GET", `/api/v1/sessions?limit=${encodeURIComponent(limit)}`, undefined, {
+    signal,
+  });
+}
+
+export function getSessionMessages(sessionId, { limit = 200, signal } = {}) {
+  return apiRequest(
+    "GET",
+    `/api/v1/sessions/${encodeURIComponent(sessionId)}/messages?limit=${encodeURIComponent(limit)}`,
+    undefined,
+    { signal }
+  );
+}
+
+export function startChatTurn({ sessionId, message, noMemory = false, projectionMode = null }) {
+  const payload = {
+    session_id: sessionId,
+    message,
+    no_memory: Boolean(noMemory),
+  };
+  if (projectionMode) {
+    payload.projection_mode = projectionMode;
+  }
+  return apiRequest("POST", "/api/v1/chat/turns", payload);
+}
+
+export function getTurnTrace(assistantEventId, { signal } = {}) {
+  return apiRequest(
+    "GET",
+    `/api/v1/traces/${encodeURIComponent(assistantEventId)}`,
+    undefined,
+    { signal }
+  );
+}
+
+export function getSleepPlan({ maxBatches = null, signal } = {}) {
+  const qs = maxBatches ? `?max_batches=${encodeURIComponent(maxBatches)}` : "";
+  return apiRequest("GET", `/api/v1/sleep/plan${qs}`, undefined, { signal });
+}
+
+export function startSleep({
+  maxBatches = null,
+  forceForgetting = false,
+  recompressPreset = null,
+} = {}) {
+  const payload = {
+    force_forgetting: Boolean(forceForgetting),
+  };
+  if (maxBatches !== null && maxBatches !== undefined && maxBatches !== "") {
+    payload.max_batches = maxBatches;
+  }
+  if (recompressPreset) {
+    payload.recompress_preset = recompressPreset;
+  }
+  return apiRequest("POST", "/api/v1/sleep/start", payload);
 }

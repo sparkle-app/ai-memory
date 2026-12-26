@@ -50,6 +50,7 @@ from ai_memory.core.models import (
     SleepRunStatus,
     SleepStatus,
     Trigger,
+    estimate_tokens,
 )
 from ai_memory.core.ports import TextAnalyzer
 from ai_memory.errors import (
@@ -327,6 +328,499 @@ def export_l1_snapshot_readonly(db_path: Path) -> L1SnapshotState:
         return _export_l1_snapshot_from_conn(conn)
     except sqlite3.Error as exc:
         raise StorageError(f"Failed reading L1 snapshot from {db_path}: {exc}") from exc
+    finally:
+        conn.close()
+
+
+def _list_sessions_from_conn(
+    conn: sqlite3.Connection, *, limit: int = 50
+) -> list[dict[str, Any]]:
+    rows = conn.execute(
+        """
+        SELECT
+            s.session_id,
+            s.title,
+            s.source,
+            s.created_at,
+            s.updated_at,
+            COALESCE(SUM(CASE WHEN e.role = 'user' THEN 1 ELSE 0 END), 0) AS turn_count,
+            COALESCE(SUM(CASE WHEN e.role IN ('user', 'assistant') THEN 1 ELSE 0 END), 0) AS message_count,
+            MAX(e.created_at) AS last_event_at,
+            (
+                SELECT e2.content
+                FROM events e2
+                WHERE e2.session_id = s.session_id AND e2.role = 'user'
+                ORDER BY e2.id ASC
+                LIMIT 1
+            ) AS first_user_msg
+        FROM sessions s
+        LEFT JOIN events e ON e.session_id = s.session_id
+        GROUP BY s.session_id
+        ORDER BY COALESCE(MAX(e.created_at), s.updated_at, s.created_at) DESC,
+                 s.session_id DESC
+        LIMIT ?
+        """,
+        (max(1, int(limit)),),
+    ).fetchall()
+
+    out: list[dict[str, Any]] = []
+    for row in rows:
+        raw_title = (str(row["title"]).strip() if row["title"] is not None else "")
+        if not raw_title and row["first_user_msg"]:
+            snippet = " ".join(str(row["first_user_msg"]).split())
+            raw_title = snippet[:52] + ("…" if len(snippet) > 52 else "")
+        out.append(
+            {
+                "session_id": str(row["session_id"]),
+                "title": raw_title or str(row["session_id"]),
+                "source": str(row["source"]),
+                "turn_count": int(row["turn_count"]),
+                "message_count": int(row["message_count"]),
+                "last_event_at": (
+                    str(row["last_event_at"])
+                    if row["last_event_at"] is not None
+                    else str(row["updated_at"])
+                ),
+                "created_at": str(row["created_at"]),
+            }
+        )
+    return out
+
+
+def _estimate_sleep_minutes_from_conn(
+    conn: sqlite3.Connection, defaults: MemoryConfig
+) -> tuple[int, int, float]:
+    """Return `(pending_count, pending_tokens, estimated_sleep_minutes)` read-only."""
+    pending_rows = conn.execute(
+        "SELECT content FROM events WHERE sleep_status = 'pending' ORDER BY id ASC"
+    ).fetchall()
+    pending_count = len(pending_rows)
+    pending_tokens = sum(estimate_tokens(str(r["content"])) for r in pending_rows)
+    if pending_tokens <= 0:
+        return pending_count, 0, 0.0
+
+    run_rows = conn.execute(
+        """
+        SELECT status, started_at, finished_at, report_json
+        FROM sleep_runs
+        WHERE status IN ('committed', 'no_op')
+        ORDER BY sleep_run_id ASC
+        """
+    ).fetchall()
+    qualifying: list[tuple[int, float]] = []
+    for r in run_rows:
+        raw_rep = r["report_json"]
+        if not raw_rep:
+            continue
+        try:
+            rep = json.loads(str(raw_rep))
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(rep, dict):
+            continue
+        tok = rep.get("events_processed_tokens")
+        if not isinstance(tok, int) or isinstance(tok, bool) or tok <= 0:
+            continue
+        dur_min: float | None = None
+        raw_dur = rep.get("duration_minutes")
+        if (
+            isinstance(raw_dur, (int, float))
+            and not isinstance(raw_dur, bool)
+            and float(raw_dur) > 0.0
+        ):
+            dur_min = float(raw_dur)
+        else:
+            ts0 = str(r["started_at"] or "").strip()
+            ts1 = str(r["finished_at"] or "").strip()
+            if ts0 and ts1:
+                try:
+                    t0 = datetime.fromisoformat(
+                        ts0[:-1] + "+00:00" if ts0.endswith("Z") else ts0
+                    ).timestamp()
+                    t1 = datetime.fromisoformat(
+                        ts1[:-1] + "+00:00" if ts1.endswith("Z") else ts1
+                    ).timestamp()
+                    if t1 > t0:
+                        dur_min = (t1 - t0) / 60.0
+                except ValueError:
+                    pass
+        if dur_min is not None and dur_min > 0.0:
+            qualifying.append((tok, dur_min))
+
+    recent = qualifying[-5:]
+    if recent:
+        total_tok = sum(t for t, _ in recent)
+        total_min = sum(d for _, d in recent)
+        tpm = (
+            total_tok / total_min
+            if total_min > 0.0
+            else defaults.sleep.default_tokens_per_minute
+        )
+    else:
+        tpm = defaults.sleep.default_tokens_per_minute
+
+    est = max(0.1, round(pending_tokens / max(1.0, tpm), 1))
+    return pending_count, pending_tokens, est
+
+
+def read_ui_sessions_readonly(
+    db_path: Path, *, limit: int = 50
+) -> list[dict[str, Any]]:
+    """Strictly read-only SQLite read (`PRAGMA query_only=ON`) for UI sessions list."""
+    conn = open_readonly_connection(db_path)
+    try:
+        ver = get_schema_version(conn)
+        if ver > CURRENT_SCHEMA_VERSION:
+            raise UnsupportedSchemaVersionError(ver, CURRENT_SCHEMA_VERSION)
+        return _list_sessions_from_conn(conn, limit=limit)
+    except (StorageError, UnsupportedSchemaVersionError):
+        raise
+    except sqlite3.Error as exc:
+        raise StorageError(f"Failed listing sessions from {db_path}: {exc}") from exc
+    finally:
+        conn.close()
+
+
+def read_ui_session_messages_readonly(
+    db_path: Path,
+    session_id: str,
+    defaults: MemoryConfig,
+    *,
+    limit: int = 200,
+) -> tuple[bool, list[dict[str, Any]], dict[str, Any] | None]:
+    """Read-only clean dialogue history + live ContextStatus snapshot for one session."""
+    conn = open_readonly_connection(db_path)
+    try:
+        ver = get_schema_version(conn)
+        if ver > CURRENT_SCHEMA_VERSION:
+            raise UnsupportedSchemaVersionError(ver, CURRENT_SCHEMA_VERSION)
+
+        sess_row = conn.execute(
+            "SELECT session_id, title, source FROM sessions WHERE session_id = ?",
+            (session_id,),
+        ).fetchone()
+        if sess_row is None:
+            return False, [], None
+
+        rows_desc = conn.execute(
+            """
+            SELECT id, event_seq, role, content, created_at, sleep_status, metadata_json
+            FROM events
+            WHERE session_id = ?
+              AND role IN ('user', 'assistant')
+            ORDER BY id DESC
+            LIMIT ?
+            """,
+            (session_id, max(1, int(limit))),
+        ).fetchall()
+        rows_asc = list(reversed(rows_desc))
+
+        messages: list[dict[str, Any]] = []
+        for r in rows_asc:
+            shown_n1_n2: list[str] = []
+            shown_beacons: list[str] = []
+            think_stripped = False
+            try:
+                meta = json.loads(str(r["metadata_json"] or "{}"))
+            except json.JSONDecodeError:
+                meta = {}
+            if isinstance(meta, dict):
+                raw_n12 = meta.get("shown_n1_n2_ids")
+                if isinstance(raw_n12, list):
+                    shown_n1_n2 = [str(x) for x in raw_n12 if isinstance(x, str)]
+                raw_b = meta.get("shown_beacon_ids")
+                if isinstance(raw_b, list):
+                    shown_beacons = [str(x) for x in raw_b if isinstance(x, str)]
+                think_stripped = bool(meta.get("think_stripped", False))
+
+            messages.append(
+                {
+                    "event_id": int(r["id"]),
+                    "event_seq": int(r["event_seq"]),
+                    "role": str(r["role"]),
+                    "content": str(r["content"]),
+                    "created_at": str(r["created_at"]),
+                    "sleep_status": str(r["sleep_status"]),
+                    "shown_n1_n2_ids": shown_n1_n2,
+                    "shown_beacon_ids": shown_beacons,
+                    "think_stripped": think_stripped,
+                }
+            )
+
+        # Compute live ContextStatus snapshot strictly read-only for the top strip
+        settings, _ = _read_runtime_settings_from_conn(conn, defaults)
+        all_dialogue = conn.execute(
+            """
+            SELECT id, role, content, sleep_status
+            FROM events
+            WHERE session_id = ? AND role IN ('user', 'assistant')
+            ORDER BY id ASC
+            """,
+            (session_id,),
+        ).fetchall()
+        turns: list[list[sqlite3.Row]] = []
+        cur_turn: list[sqlite3.Row] = []
+        for r in all_dialogue:
+            if str(r["role"]) == "user" and cur_turn:
+                turns.append(cur_turn)
+                cur_turn = [r]
+            else:
+                cur_turn.append(r)
+        if cur_turn:
+            turns.append(cur_turn)
+
+        selected_rev: list[list[sqlite3.Row]] = []
+        hist_tokens = 0
+        max_turns = defaults.projection.max_history_turns
+        for t in reversed(turns):
+            if max_turns is not None and len(selected_rev) >= max_turns:
+                break
+            t_tok = sum(estimate_tokens(str(ev["content"])) for ev in t)
+            if hist_tokens + t_tok > settings.max_history_tokens:
+                break
+            selected_rev.append(t)
+            hist_tokens += t_tok
+
+        packed_rows = [ev for t in reversed(selected_rev) for ev in t]
+        window_start_id = int(packed_rows[0]["id"]) if packed_rows else (
+            int(all_dialogue[-1]["id"]) + 1 if all_dialogue else 0
+        )
+        dropped_row = conn.execute(
+            """
+            SELECT COUNT(*) FROM events
+            WHERE session_id = ?
+              AND role = 'user'
+              AND sleep_status = 'pending'
+              AND id < ?
+            """,
+            (session_id, window_start_id),
+        ).fetchone()
+        dropped_pending = int(dropped_row[0]) if dropped_row is not None else 0
+
+        l0_rows = conn.execute(
+            """
+            SELECT * FROM nodes
+            WHERE status = 'active' AND l0_status = 'pinned'
+            ORDER BY created_at ASC, node_id ASC
+            """
+        ).fetchall()
+        l0_nodes = [_row_to_node(r) for r in l0_rows]
+        from ai_memory.llm.prompts import build_solver_system_prompt
+
+        _, l0_tokens_used = build_solver_system_prompt(l0_nodes)
+        _, _, est_sleep_min = _estimate_sleep_minutes_from_conn(conn, defaults)
+        fill_pct = round(100.0 * hist_tokens / settings.max_history_tokens, 1)
+        is_overflow = dropped_pending > 0
+        overflow_warning = (
+            f"Контекст переполнен, возможно частичное забывание фактов до сна. "
+            f"Сон займёт ~{est_sleep_min:.1f} мин"
+            if is_overflow
+            else None
+        )
+        context_status = {
+            "history_tokens_used": hist_tokens,
+            "history_token_budget": settings.max_history_tokens,
+            "fill_percent": fill_pct,
+            "l0_tokens_used": l0_tokens_used,
+            "max_l0_tokens": settings.max_l0_tokens,
+            "l0_budget_exceeded": l0_tokens_used > settings.max_l0_tokens,
+            "is_overflow": is_overflow,
+            "dropped_pending_turns": dropped_pending,
+            "estimated_sleep_minutes": est_sleep_min,
+            "overflow_warning": overflow_warning,
+        }
+        return True, messages, context_status
+    except (StorageError, ValidationError, UnsupportedSchemaVersionError):
+        raise
+    except sqlite3.Error as exc:
+        raise StorageError(
+            f"Failed reading messages for session {session_id!r}: {exc}"
+        ) from exc
+    finally:
+        conn.close()
+
+
+def read_ui_trace_fallback_readonly(
+    db_path: Path, assistant_event_id: int
+) -> dict[str, Any] | None:
+    """Read-only fallback TurnTrace from persisted L2 metadata_json + tool events."""
+    conn = open_readonly_connection(db_path)
+    try:
+        ver = get_schema_version(conn)
+        if ver > CURRENT_SCHEMA_VERSION:
+            raise UnsupportedSchemaVersionError(ver, CURRENT_SCHEMA_VERSION)
+
+        ev_row = conn.execute(
+            """
+            SELECT id, session_id, event_seq, role, created_at, metadata_json
+            FROM events
+            WHERE id = ? AND role = 'assistant'
+            """,
+            (assistant_event_id,),
+        ).fetchone()
+        if ev_row is None:
+            return None
+
+        session_id = str(ev_row["session_id"])
+        event_seq = int(ev_row["event_seq"])
+        try:
+            meta = json.loads(str(ev_row["metadata_json"] or "{}"))
+        except json.JSONDecodeError:
+            meta = {}
+        shown_n1_n2 = (
+            [str(x) for x in meta.get("shown_n1_n2_ids", []) if isinstance(x, str)]
+            if isinstance(meta, dict)
+            else []
+        )
+        shown_beacons = (
+            [str(x) for x in meta.get("shown_beacon_ids", []) if isinstance(x, str)]
+            if isinstance(meta, dict)
+            else []
+        )
+
+        # Find user event & expand_node tool calls from the same turn
+        user_row = conn.execute(
+            """
+            SELECT id FROM events
+            WHERE session_id = ? AND event_seq = ? AND role = 'user' AND id < ?
+            ORDER BY id DESC LIMIT 1
+            """,
+            (session_id, event_seq, assistant_event_id),
+        ).fetchone()
+        user_event_id = int(user_row["id"]) if user_row is not None else None
+
+        act_rows = conn.execute(
+            """
+            SELECT node_id FROM node_activations
+            WHERE event_id = ? AND activation_kind = 'expand_node'
+            ORDER BY activation_id ASC
+            """,
+            (assistant_event_id,),
+        ).fetchall()
+        expanded_ids = [str(r["node_id"]) for r in act_rows]
+
+        all_nids = list(dict.fromkeys([*shown_n1_n2, *shown_beacons, *expanded_ids]))
+        node_summaries: dict[str, dict[str, Any]] = {}
+        if all_nids:
+            ph = ",".join("?" for _ in all_nids)
+            for nr in conn.execute(
+                f"SELECT node_id, title, trust_tier, node_type, status FROM nodes WHERE node_id IN ({ph})",
+                all_nids,
+            ).fetchall():
+                node_summaries[str(nr["node_id"])] = {
+                    "node_id": str(nr["node_id"]),
+                    "title": str(nr["title"]),
+                    "trust_tier": str(nr["trust_tier"]),
+                    "node_type": str(nr["node_type"]),
+                    "status": str(nr["status"]),
+                }
+
+        return {
+            "session_id": session_id,
+            "event_seq": event_seq,
+            "user_event_id": user_event_id,
+            "assistant_event_id": assistant_event_id,
+            "created_at": str(ev_row["created_at"]),
+            "fts_query": None,
+            "gate_score": None,
+            "gate_passed": None,
+            "gate_reason": "persisted_metadata_only",
+            "candidate_hits": [],
+            "shown_n1_n2_ids": shown_n1_n2,
+            "shown_beacon_ids": shown_beacons,
+            "pending_fallback_event_ids": [],
+            "expanded_node_ids": expanded_ids,
+            "context_status": None,
+            "warnings": [],
+            "timings_ms": {},
+            "node_summaries": node_summaries,
+        }
+    except (StorageError, ValidationError, UnsupportedSchemaVersionError):
+        raise
+    except sqlite3.Error as exc:
+        raise StorageError(
+            f"Failed reading fallback trace for event {assistant_event_id}: {exc}"
+        ) from exc
+    finally:
+        conn.close()
+
+
+def read_ui_sleep_plan_readonly(
+    db_path: Path,
+    defaults: MemoryConfig,
+    *,
+    max_batches: int | None = None,
+) -> dict[str, Any]:
+    """Strictly read-only dry-run sleep plan (`PRAGMA query_only=ON`)."""
+    effective_max = (
+        defaults.sleep.max_batches_per_call if max_batches is None else max_batches
+    )
+    if isinstance(effective_max, bool) or effective_max < 1:
+        raise ValidationError("max_batches must be a positive integer")
+
+    conn = open_readonly_connection(db_path)
+    try:
+        ver = get_schema_version(conn)
+        if ver > CURRENT_SCHEMA_VERSION:
+            raise UnsupportedSchemaVersionError(ver, CURRENT_SCHEMA_VERSION)
+
+        rows = conn.execute(
+            "SELECT * FROM events WHERE sleep_status = 'pending' ORDER BY id ASC"
+        ).fetchall()
+        pending_events = [_row_to_event(r) for r in rows]
+
+        # Group into logical turns & pack identically to SleepPipeline
+        turns: list[list[Event]] = []
+        cur_turn: list[Event] = []
+        for ev in pending_events:
+            if ev.role == "user" and cur_turn:
+                turns.append(cur_turn)
+                cur_turn = [ev]
+            else:
+                cur_turn.append(ev)
+        if cur_turn:
+            turns.append(cur_turn)
+
+        batches_count = 0
+        cur_e = 0
+        cur_t = 0
+        for turn in turns:
+            t_e = len(turn)
+            t_t = sum(estimate_tokens(ev.content) for ev in turn)
+            if cur_e > 0 and (
+                cur_e + t_e > defaults.sleep.batch_max_events
+                or cur_t + t_t > defaults.sleep.batch_max_tokens
+            ):
+                batches_count += 1
+                cur_e = t_e
+                cur_t = t_t
+            else:
+                cur_e += t_e
+                cur_t += t_t
+        if cur_e > 0:
+            batches_count += 1
+
+        pending_count, pending_tokens, est_min = _estimate_sleep_minutes_from_conn(
+            conn, defaults
+        )
+        running_row = conn.execute(
+            "SELECT COUNT(*) FROM sleep_runs WHERE status = 'running'"
+        ).fetchone()
+        running_count = int(running_row[0]) if running_row is not None else 0
+
+        return {
+            "pending_events": pending_count,
+            "estimated_tokens": pending_tokens,
+            "total_batches": batches_count,
+            "planned_batches": min(batches_count, effective_max),
+            "max_batches": effective_max,
+            "estimated_sleep_minutes": est_min,
+            "running_sleep_runs": running_count,
+        }
+    except (StorageError, ValidationError, UnsupportedSchemaVersionError):
+        raise
+    except sqlite3.Error as exc:
+        raise StorageError(f"Failed reading sleep plan from {db_path}: {exc}") from exc
     finally:
         conn.close()
 
@@ -865,6 +1359,15 @@ class SQLiteStore:
             raise StorageError(f"Failed to ensure session {session_id!r}: {exc}") from exc
         assert row is not None
         return _row_to_session(row)
+
+    def list_sessions(self, limit: int = 50) -> list[dict[str, Any]]:
+        """List dialogue sessions ordered by latest activity."""
+        if isinstance(limit, bool) or limit < 1:
+            raise ValidationError("limit must be a positive integer")
+        try:
+            return _list_sessions_from_conn(self.conn, limit=limit)
+        except sqlite3.Error as exc:
+            raise StorageError(f"Failed listing sessions: {exc}") from exc
 
     def append_event(
         self,
