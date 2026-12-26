@@ -27,6 +27,10 @@
         </a>
         <nav class="main-nav" aria-label="Разделы">
           <button type="button" class="nav-tab is-active" data-view="chat" aria-current="page">Чат</button>
+          <button type="button" class="nav-tab" data-view="review">
+            <span>Ревизия</span>
+            <span id="nav-conflicts-badge" class="nav-badge" hidden aria-label="Открытых конфликтов">0</span>
+          </button>
           <button type="button" class="nav-tab" data-view="backup-import">Импорт и бэкапы</button>
           <button type="button" class="nav-tab" data-view="settings">Настройки</button>
         </nav>
@@ -271,6 +275,185 @@
           </div>
           <div id="trace-body" class="trace-body"></div>
         </aside>
+      </div>
+    </section>
+
+    <section id="view-review" class="view-section view-review" hidden aria-labelledby="review-page-title">
+      <div class="page-head">
+        <h1 id="review-page-title" class="page-title">Ревизия памяти</h1>
+        <div class="segmented" role="tablist" aria-label="Разделы ревизии">
+          <button type="button" class="segmented-btn is-active" role="tab" aria-selected="true" data-review-subtab="l0">L0 и узлы</button>
+          <button type="button" class="segmented-btn" role="tab" aria-selected="false" data-review-subtab="conflicts">
+            <span>Конфликты</span>
+            <span id="review-conflicts-tab-badge" class="tab-count-badge" hidden>0</span>
+          </button>
+          <button type="button" class="segmented-btn" role="tab" aria-selected="false" data-review-subtab="history">История и откаты</button>
+        </div>
+      </div>
+
+      <div id="review-uninitialized" class="empty-state" hidden>
+        <p class="empty-state-title">Профиль ещё не инициализирован</p>
+        <p class="empty-state-desc">Создайте базу памяти кнопкой выше, чтобы просматривать узлы L0/L1, разбирать конфликты и управлять снимками.</p>
+      </div>
+
+      <div id="review-panels-wrap" class="review-panels-wrap">
+        <!-- Subtab 1: L0 & Nodes registry (2 complementary cards) -->
+        <div data-review-panel="l0" class="review-panel-stack">
+          <article class="card" aria-labelledby="review-l0-title">
+            <div class="card-head">
+              <div class="card-head-title-group">
+                <h2 id="review-l0-title" class="card-title">Закреплённые факты L0</h2>
+                <button
+                  type="button"
+                  class="help-btn"
+                  popovertarget="l0-help-popover"
+                  aria-label="Справка о слое L0"
+                  title="О слое L0"
+                >?</button>
+                <div id="l0-help-popover" popover="auto" class="popover-panel help-popover">
+                  <div class="popover-head">
+                    <span class="popover-title">Слой L0 (pinned)</span>
+                    <button type="button" class="popover-close" popovertarget="l0-help-popover" popovertargetaction="hide" aria-label="Закрыть">×</button>
+                  </div>
+                  <p class="popover-copy">Все закреплённые узлы L0 всегда передаются модели целиком на уровне <strong>N1</strong> в начале контекста и никогда не сжимаются автоматически. Порог в токенах носит предупредительный характер.</p>
+                </div>
+              </div>
+              <span id="review-l0-budget" class="review-budget-metric">0 / 800 ток.</span>
+            </div>
+
+            <div id="review-l0-warn" class="inline-notice notice-warn" hidden role="status">
+              <svg class="icon" viewBox="0 0 20 20" width="16" height="16" fill="none" aria-hidden="true">
+                <path d="M10 3.2L17.2 16H2.8L10 3.2Z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/>
+                <path d="M10 8V11.3M10 13.8V14" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+              </svg>
+              <span id="review-l0-warn-text"></span>
+            </div>
+
+            <ul id="review-l0-pinned-list" class="review-list"></ul>
+          </article>
+
+          <article id="review-l0-candidates-card" class="card" hidden aria-labelledby="review-l0-candidates-title">
+            <div class="card-head">
+              <h2 id="review-l0-candidates-title" class="card-title">Кандидаты в L0</h2>
+              <span class="card-unit-hint">Предложены при консолидации</span>
+            </div>
+            <ul id="review-l0-candidates-list" class="review-list"></ul>
+          </article>
+
+          <article class="card" aria-labelledby="review-nodes-title">
+            <div class="card-head">
+              <h2 id="review-nodes-title" class="card-title">Реестр узлов L1</h2>
+              <span id="review-nodes-count" class="card-unit-hint">0 шт.</span>
+            </div>
+
+            <search class="review-search-bar" aria-label="Фильтр и поиск узлов L1">
+              <label for="review-nodes-q" class="sr-only">Поиск узлов</label>
+              <input
+                id="review-nodes-q"
+                type="search"
+                class="review-search-input"
+                placeholder="Поиск по заголовку, тексту, триггерам…"
+                autocomplete="off"
+              >
+              <label for="review-nodes-status" class="sr-only">Статус узла</label>
+              <select id="review-nodes-status" class="select-compact">
+                <option value="active_non_l0">Активные (вне L0)</option>
+                <option value="active">Все активные</option>
+                <option value="archived">Архивные</option>
+                <option value="merged">Слитые</option>
+                <option value="reconsidered">Пересмотренные</option>
+                <option value="all">Все статусы</option>
+              </select>
+              <label for="review-nodes-tier" class="sr-only">Ранг доверия</label>
+              <select id="review-nodes-tier" class="select-compact">
+                <option value="">Все ранги</option>
+                <option value="U">Ранг U</option>
+                <option value="T">Ранг T</option>
+                <option value="A">Ранг A</option>
+              </select>
+            </search>
+
+            <ul id="review-nodes-list" class="review-list"></ul>
+
+            <div id="review-nodes-pager" class="review-pager" hidden>
+              <span id="review-nodes-page-info" class="review-row-meta"></span>
+              <div class="review-row-actions">
+                <button id="review-nodes-prev" type="button" class="btn btn-secondary btn-sm">Назад</button>
+                <button id="review-nodes-next" type="button" class="btn btn-secondary btn-sm">Далее</button>
+              </div>
+            </div>
+          </article>
+        </div>
+
+        <!-- Subtab 2: Conflicts -->
+        <div data-review-panel="conflicts" class="review-panel-stack" hidden>
+          <article class="card" aria-labelledby="review-conflicts-title">
+            <div class="card-head">
+              <h2 id="review-conflicts-title" class="card-title">Конфликты Кольца доверия и слияний</h2>
+              <div class="segmented" role="tablist" aria-label="Фильтр конфликтов">
+                <button type="button" class="segmented-btn is-active" role="tab" aria-selected="true" data-conflict-filter="open">Открытые</button>
+                <button type="button" class="segmented-btn" role="tab" aria-selected="false" data-conflict-filter="resolved">Одобренные</button>
+                <button type="button" class="segmented-btn" role="tab" aria-selected="false" data-conflict-filter="dismissed">Отклонённые</button>
+                <button type="button" class="segmented-btn" role="tab" aria-selected="false" data-conflict-filter="all">Все</button>
+              </div>
+            </div>
+
+            <div id="review-conflicts-list" class="conflict-list"></div>
+          </article>
+        </div>
+
+        <!-- Subtab 3: History, Diff & Rollback (2 complementary side-by-side cards) -->
+        <div data-review-panel="history" class="review-history-grid" hidden>
+          <article class="card" aria-labelledby="review-history-title">
+            <div class="card-head">
+              <h2 id="review-history-title" class="card-title">История консолидаций</h2>
+              <span id="review-history-head-meta" class="card-unit-hint"></span>
+            </div>
+
+            <p id="review-history-empty" class="review-empty" hidden>Циклы консолидации (sleep) ещё не запускались.</p>
+
+            <div
+              id="review-history-table-wrap"
+              class="table-wrapper"
+              tabindex="0"
+              role="region"
+              aria-labelledby="review-history-title"
+            >
+              <table class="history-table">
+                <thead>
+                  <tr>
+                    <th scope="col">#</th>
+                    <th scope="col">Статус</th>
+                    <th scope="col" class="num-col">События / опер.</th>
+                    <th scope="col">Снимок</th>
+                    <th scope="col" class="actions-col">Действия</th>
+                  </tr>
+                </thead>
+                <tbody id="review-history-tbody"></tbody>
+              </table>
+            </div>
+
+            <details id="review-git-snapshots-details" class="inline-details inline-details-quiet history-footer-details" hidden>
+              <summary class="inline-details-summary">
+                <span class="inline-details-title">Все снимки Git (базовые, чекпоинты, откаты)</span>
+              </summary>
+              <div class="inline-details-body">
+                <ul id="review-git-snapshots-list" class="snapshot-commit-list"></ul>
+              </div>
+            </details>
+          </article>
+
+          <article class="card" aria-labelledby="review-diff-title">
+            <div class="card-head">
+              <h2 id="review-diff-title" class="card-title">Изменения L1</h2>
+              <div class="review-diff-head-right">
+                <span id="review-diff-range" class="card-unit-hint"></span>
+                <button id="review-diff-latest-btn" type="button" class="table-link-btn" hidden>Последний diff</button>
+              </div>
+            </div>
+            <div id="review-diff-body" class="diff-body"></div>
+          </article>
+        </div>
       </div>
     </section>
 
@@ -964,7 +1147,33 @@
     </form>
   </dialog>
 
-  <div id="status-toast" class="status-toast" role="status" aria-live="polite" hidden>
+  <dialog id="rollback-dialog" class="modal-dialog modal-dialog-wide" aria-labelledby="rollback-dialog-title">
+    <h1 id="rollback-dialog-title" class="dialog-title">План отката L1 (неразрушающий)</h1>
+    <div id="rollback-plan-summary" class="rollback-plan-box" aria-live="polite">Расчёт плана…</div>
+    <div id="rollback-plan-warnings" class="verify-messages" hidden role="status"></div>
+    <div class="checkbox-row">
+      <input id="rollback-requeue-chk" type="checkbox" checked>
+      <label for="rollback-requeue-chk">Вернуть события откатываемых снов в очередь (pending)</label>
+    </div>
+    <div class="dialog-actions">
+      <button id="rollback-cancel-btn" type="button" class="btn btn-secondary" autofocus>Отмена</button>
+      <button id="rollback-execute-btn" type="button" class="btn btn-danger" disabled>Выполнить откат</button>
+    </div>
+  </dialog>
+
+  <dialog id="node-drawer-dialog" class="node-drawer-dialog" closedby="any" aria-labelledby="node-drawer-title">
+    <div class="node-drawer-head">
+      <div class="node-drawer-head-copy">
+        <h2 id="node-drawer-title" class="node-drawer-title">Карточка узла</h2>
+        <span id="node-drawer-meta" class="node-drawer-meta"></span>
+      </div>
+      <button id="node-drawer-close" type="button" class="icon-clear-btn" aria-label="Закрыть карточку узла" title="Закрыть">×</button>
+    </div>
+    <div id="node-drawer-actions" class="node-drawer-actions"></div>
+    <div id="node-drawer-body" class="node-drawer-body"></div>
+  </dialog>
+
+  <div id="status-toast" class="status-toast" popover="manual" role="status" aria-live="polite">
     <span id="status-toast-icon" class="toast-dot" aria-hidden="true"></span>
     <span id="status-toast-text"></span>
   </div>

@@ -78,13 +78,14 @@ structured_mode = "json_schema"
 
 ---
 
-## Справочник 13 команд CLI (`ai-memory`)
+## Справочник 14 команд CLI (`ai-memory`)
 
 Общие флаги для всех команд (можно указывать до или после подкоманды):
 `--data-dir <dir>` (или переменная окружения `AI_MEMORY_DATA_DIR`), `--config <path.toml|json>`, `--json`.
 
 | Команда | Назначение и основные флаги |
 | --- | --- |
+| `ui` | Локальный Web UI поверх стандартной библиотеки Python (`--host 127.0.0.1`, `--port 8765`, `--no-browser`, `--config`, `--data-dir`). |
 | `init` | Идемпотентная инициализация профиля (`memory.db`, `profile.json`, `snapshots/`). |
 | `chat` | Интерактивный REPL (`/sleep`, `/trace`, `/status`, `/exit`) или одиночный ход (`--message`, `--session`, `--trace`, `--no-memory`, `--projection`). |
 | `sleep` | Офлайн-консолидация (`--max-batches N`, `--force-forgetting` / `--maintenance`, `--recompress compact_k3\|default_k3\|detailed_k3`, `--dry-run`). |
@@ -98,6 +99,39 @@ structured_mode = "json_schema"
 | `config` | Динамические рантайм-настройки в `kv_state`: `show`, `set <key> <value>` (`max_history_tokens`, `max_l0_tokens`, `total_dynamic_token_budget`, `max_pending_fallback_tokens`, `projection_mode`, `compression_profile`). |
 | `profile` | Портативность профилей: `export <dest> [--overwrite] [--bundle]`, `attach <src> --data-dir <dir> [--force]`, `verify`. |
 | `bench` | Прогон 15 приёмочных сценариев `S01–S15`: `--mode deterministic\|live`, `--scenario S01,S15`, `--report <file.json>`, плюс переопределения `--base-url`, `--model`, `--read-timeout`, `--structured-mode`. |
+
+---
+
+## Локальный Web UI (`ai-memory ui`) и безопасность
+
+Локальный веб-интерфейс работает поверх встроенного Python `ThreadingHTTPServer` без `node_modules`, сборщиков и новых runtime-зависимостей (подробнее: [`docs/ui-roadmap.md`](docs/ui-roadmap.md)).
+
+### Запуск
+
+```bash
+# С профилем и конфигом <data_dir>/ai-memory.toml по умолчанию:
+ai-memory ui --data-dir ./my_profile
+
+# Или с явным конфигом и без автооткрытия браузера:
+ai-memory ui --config ./ai-memory.toml --port 8765 --no-browser
+```
+
+**Запуск в один клик на Windows:**
+- Запустите [`start-ui.cmd`](start-ui.cmd) (профиль по умолчанию `.\my_profile`, порт `8765`; можно передать путь к другой папке профиля первым аргументом). Скрипт проверяет `HEAD /api/v1/status`, при необходимости мягко запускает `lms server start` (если `lms` в `PATH`), поднимает `ai-memory ui` в свёрнутом окне на панели задач и открывает интерфейс в отдельном окне приложения (`--app=...` через Edge/Chrome).
+- Для создания ярлыка `ai-memory.lnk` на Рабочем столе (и опционально в меню «Пуск» с флагом `-StartMenu`) выполните [`scripts/create-shortcut.ps1`](scripts/create-shortcut.ps1).
+
+В интерфейсе доступны 4 раздела:
+1. **Чат** — сайдбар сессий, лента диалога, верхняя полоса состояния контекста (`История`, мягкий порог `L0`, очередь сна), фоновый `sleep` с `<progress>` и кооперативной остановкой между батчами, раскрываемый инспектор `TurnTrace`.
+2. **Ревизия** — управление закреплёнными фактами `L0` и кандидатами (с мягким порогом без автосжатия), поиск и фильтрация узлов `L1` (включая архив), универсальная карточка узла (`node_drawer`), разбор конфликтов Кольца доверия и слияний (`resolve` / `dismiss`), история `sleep_runs`, структурированный/сырой `diff` и двухшаговый неразрушающий `rollback` (`plan` → `execute` с автоматическим `manual-checkpoint-before-rollback`).
+3. **Импорт и бэкапы** — потоковый импорт `.md` / Google Docs / `.json` с обязательным read-only предпросмотром (`dry-run`), проверка целостности (`verify`), скачивание `.db` / `.zip` и восстановление (`attach --force`).
+4. **Настройки** — раздельное управление файлом `ai-memory.toml` (профили `Solver` / `Archivist`, проверка `GET /v1/models`) и живыми рантайм-лимитами в `memory.db` (`kv_state`).
+
+### Модель безопасности локального сервера
+
+- **Только loopback:** сервер принимает только `127.0.0.1`, `localhost` или `::1` — попытка привязки к внешнему интерфейсу (`0.0.0.0`) отклоняется на старте.
+- **Защита от DNS rebinding и CSRF:** строгий allowlist заголовка `Host`, отсутствие CORS, случайный 256-бит токен процесса `X-AI-Memory-Token` и проверка `Origin` / `Sec-Fetch-Site` на всех мутирующих запросах (`POST`/`PUT`/`PATCH`/`DELETE`), строгий `Content-Security-Policy` без inline-скриптов/стилей.
+- **Гигиена секретов и приватности:** `api_key` никогда не отдаётся в `GET /api/v1/config` в открытом виде, не отправляется на изменённый `base_url` при проверке подключения и редактируется в текстах ошибок фоновых задач. По умолчанию используется локальный LM Studio; при указании внешнего `https://` интерфейс явно предупреждает о передаче данных диалогов за пределы устройства.
+- **Портативность бэкапов:** `ai-memory.toml` и `ai-memory.toml.bak` никогда не включаются в `.zip`-бэкап (`profile export --bundle`) и никогда не затираются при восстановлении (`profile attach --force`). Смена `data_dir` через Web API заблокирована (только через `--data-dir` / `--config` при запуске).
 
 ---
 

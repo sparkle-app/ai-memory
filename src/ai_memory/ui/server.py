@@ -56,6 +56,23 @@ from ai_memory.ui.handlers.profile_import import (
     precheck_profile_attach,
     prepare_profile_export,
 )
+from ai_memory.ui.handlers.review import (
+    handle_conflict_dismiss,
+    handle_conflict_resolve,
+    handle_conflicts_list,
+    handle_diff_get,
+    handle_history_get,
+    handle_l0_dismiss,
+    handle_l0_get,
+    handle_l0_pin,
+    handle_l0_unpin,
+    handle_node_get,
+    handle_node_protect,
+    handle_node_restore,
+    handle_nodes_list,
+    handle_rollback_execute,
+    handle_rollback_plan,
+)
 from ai_memory.ui.handlers.system import (
     handle_get_config,
     handle_llm_probe,
@@ -807,6 +824,94 @@ class _UIRequestHandler(BaseHTTPRequestHandler):
             if method == "POST" and path == "/api/v1/sleep/start":
                 body = self._read_json_body()
                 self._send_json(202, handle_sleep_start(ctx, body))
+                return
+
+            # Stage U4: Review (L0, nodes, conflicts, history, diff, 2-step rollback)
+            if method in ("GET", "HEAD") and path == "/api/v1/l0":
+                self._send_json(200, handle_l0_get(ctx), head_only=head_only)
+                return
+            if method == "POST" and path.startswith("/api/v1/l0/"):
+                rest = path[len("/api/v1/l0/") :]
+                for suffix, handler_fn in (
+                    ("/pin", handle_l0_pin),
+                    ("/unpin", handle_l0_unpin),
+                    ("/dismiss", handle_l0_dismiss),
+                ):
+                    if rest.endswith(suffix):
+                        raw_nid = rest[: -len(suffix)]
+                        if raw_nid and "/" not in raw_nid:
+                            node_id = unquote(raw_nid)
+                            body = self._read_json_body()
+                            self._send_json(200, handler_fn(ctx, node_id, body))
+                            return
+
+            if method in ("GET", "HEAD") and path == "/api/v1/nodes":
+                query = parse_qs(parsed.query, keep_blank_values=True)
+                self._send_json(
+                    200, handle_nodes_list(ctx, query), head_only=head_only
+                )
+                return
+            if method in ("GET", "HEAD") and path.startswith("/api/v1/nodes/"):
+                raw_nid = path[len("/api/v1/nodes/") :]
+                if raw_nid and "/" not in raw_nid:
+                    node_id = unquote(raw_nid)
+                    self._send_json(
+                        200, handle_node_get(ctx, node_id), head_only=head_only
+                    )
+                    return
+            if method == "POST" and path.startswith("/api/v1/nodes/"):
+                rest = path[len("/api/v1/nodes/") :]
+                for suffix, handler_fn in (
+                    ("/restore", handle_node_restore),
+                    ("/protect", handle_node_protect),
+                ):
+                    if rest.endswith(suffix):
+                        raw_nid = rest[: -len(suffix)]
+                        if raw_nid and "/" not in raw_nid:
+                            node_id = unquote(raw_nid)
+                            body = self._read_json_body()
+                            self._send_json(200, handler_fn(ctx, node_id, body))
+                            return
+
+            if method in ("GET", "HEAD") and path == "/api/v1/conflicts":
+                query = parse_qs(parsed.query, keep_blank_values=True)
+                self._send_json(
+                    200, handle_conflicts_list(ctx, query), head_only=head_only
+                )
+                return
+            if method == "POST" and path.startswith("/api/v1/conflicts/"):
+                rest = path[len("/api/v1/conflicts/") :]
+                for suffix, handler_fn in (
+                    ("/resolve", handle_conflict_resolve),
+                    ("/dismiss", handle_conflict_dismiss),
+                ):
+                    if rest.endswith(suffix):
+                        raw_cid = rest[: -len(suffix)]
+                        if raw_cid and "/" not in raw_cid:
+                            conflict_id = unquote(raw_cid)
+                            body = self._read_json_body()
+                            self._send_json(200, handler_fn(ctx, conflict_id, body))
+                            return
+
+            if method in ("GET", "HEAD") and path == "/api/v1/history":
+                query = parse_qs(parsed.query, keep_blank_values=True)
+                self._send_json(
+                    200, handle_history_get(ctx, query), head_only=head_only
+                )
+                return
+            if method in ("GET", "HEAD") and path == "/api/v1/diff":
+                query = parse_qs(parsed.query, keep_blank_values=True)
+                self._send_json(
+                    200, handle_diff_get(ctx, query), head_only=head_only
+                )
+                return
+            if method == "POST" and path == "/api/v1/rollback/plan":
+                body = self._read_json_body()
+                self._send_json(200, handle_rollback_plan(ctx, body))
+                return
+            if method == "POST" and path == "/api/v1/rollback/execute":
+                body = self._read_json_body()
+                self._send_json(200, handle_rollback_execute(ctx, body))
                 return
 
             if path.startswith("/api/"):

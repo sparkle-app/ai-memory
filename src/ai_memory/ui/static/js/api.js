@@ -351,3 +351,119 @@ export function startSleep({
   }
   return apiRequest("POST", "/api/v1/sleep/start", payload);
 }
+
+// ---------------------------------------------------------------------------
+// Stage U4: Review (L0, Nodes, Conflicts, History, Diff, 2-step Rollback)
+// ---------------------------------------------------------------------------
+
+export function getL0State({ signal } = {}) {
+  return apiRequest("GET", "/api/v1/l0", undefined, { signal });
+}
+
+export function pinNodeL0(nodeId, { reason = null } = {}) {
+  const payload = reason ? { reason } : {};
+  return apiRequest("POST", `/api/v1/l0/${encodeURIComponent(nodeId)}/pin`, payload);
+}
+
+export function unpinNodeL0(nodeId, { dismiss = false } = {}) {
+  return apiRequest("POST", `/api/v1/l0/${encodeURIComponent(nodeId)}/unpin`, {
+    dismiss: Boolean(dismiss),
+  });
+}
+
+export function dismissL0Candidate(nodeId) {
+  return apiRequest("POST", `/api/v1/l0/${encodeURIComponent(nodeId)}/dismiss`, {});
+}
+
+export function listNodes({
+  status = "active",
+  tier = "",
+  l0Status = "",
+  q = "",
+  limit = 50,
+  offset = 0,
+  signal,
+} = {}) {
+  const qs = new URLSearchParams();
+  if (status) qs.set("status", status);
+  if (tier) qs.set("tier", tier);
+  if (l0Status) qs.set("l0_status", l0Status);
+  if (q) qs.set("q", q);
+  qs.set("limit", String(limit));
+  qs.set("offset", String(offset));
+  return apiRequest("GET", `/api/v1/nodes?${qs.toString()}`, undefined, { signal });
+}
+
+export function getNodeDetail(nodeId, { signal } = {}) {
+  return apiRequest("GET", `/api/v1/nodes/${encodeURIComponent(nodeId)}`, undefined, {
+    signal,
+  });
+}
+
+export function restoreNode(nodeId) {
+  return apiRequest("POST", `/api/v1/nodes/${encodeURIComponent(nodeId)}/restore`, {});
+}
+
+export function setNodeProtected(nodeId, isProtected) {
+  return apiRequest("POST", `/api/v1/nodes/${encodeURIComponent(nodeId)}/protect`, {
+    protected: Boolean(isProtected),
+  });
+}
+
+export function listConflicts({ status = "open", signal } = {}) {
+  return apiRequest(
+    "GET",
+    `/api/v1/conflicts?status=${encodeURIComponent(status)}`,
+    undefined,
+    { signal }
+  );
+}
+
+export function resolveConflict(conflictId, { note = null } = {}) {
+  const payload = note ? { note } : {};
+  return apiRequest(
+    "POST",
+    `/api/v1/conflicts/${encodeURIComponent(conflictId)}/resolve`,
+    payload
+  );
+}
+
+export function dismissConflict(conflictId, { note = null } = {}) {
+  const payload = note ? { note } : {};
+  return apiRequest(
+    "POST",
+    `/api/v1/conflicts/${encodeURIComponent(conflictId)}/dismiss`,
+    payload
+  );
+}
+
+export function getHistory({ limit = 30, signal } = {}) {
+  return apiRequest(
+    "GET",
+    `/api/v1/history?limit=${encodeURIComponent(limit)}`,
+    undefined,
+    { signal }
+  );
+}
+
+export function getDiff({ fromRef = null, toRef = null, raw = false, signal } = {}) {
+  const qs = new URLSearchParams();
+  if (fromRef) qs.set("from", fromRef);
+  if (toRef) qs.set("to", toRef);
+  qs.set("raw", raw ? "1" : "0");
+  return apiRequest("GET", `/api/v1/diff?${qs.toString()}`, undefined, { signal });
+}
+
+export function planRollback({ ref, requeueEvents = true }) {
+  return apiRequest("POST", "/api/v1/rollback/plan", {
+    ref,
+    requeue_events: Boolean(requeueEvents),
+  });
+}
+
+export function executeRollback({ targetSha, requeueEvents = true }) {
+  return apiRequest("POST", "/api/v1/rollback/execute", {
+    target_sha: targetSha,
+    requeue_events: Boolean(requeueEvents),
+  });
+}

@@ -256,6 +256,17 @@ class StoragePort(Protocol):
 
     def list_l0_candidates(self) -> list[Node]: ...
 
+    def list_nodes(
+        self,
+        *,
+        status: str = "active",
+        trust_tier: str | None = None,
+        l0_status: str | None = None,
+        query: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> tuple[int, list[Node]]: ...
+
     def get_runtime_settings(self, defaults: MemoryConfig) -> RuntimeSettings: ...
 
     def list_runtime_setting_overrides(self) -> set[str]: ...

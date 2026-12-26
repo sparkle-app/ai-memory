@@ -825,6 +825,584 @@ def read_ui_sleep_plan_readonly(
         conn.close()
 
 
+_ALLOWED_LIST_NODE_STATUSES: frozenset[str] = frozenset(
+    {"active", "archived", "merged", "reconsidered", "all"}
+)
+_ALLOWED_LIST_NODE_TIERS: frozenset[str] = frozenset({"U", "T", "A"})
+_ALLOWED_LIST_NODE_L0: frozenset[str] = frozenset(
+    {"none", "candidate", "pinned", "dismissed", "non_l0"}
+)
+_ALLOWED_CONFLICT_STATUSES: frozenset[str] = frozenset(
+    {"open", "resolved", "dismissed", "all"}
+)
+
+
+def _fold_search_text(text: str) -> str:
+    return text.casefold().replace("ё", "е")
+
+
+def _list_nodes_from_conn(
+    conn: sqlite3.Connection,
+    *,
+    status: str = "active",
+    trust_tier: str | None = None,
+    l0_status: str | None = None,
+    query: str | None = None,
+    limit: int = 50,
+    offset: int = 0,
+) -> tuple[int, list[Node]]:
+    if status not in _ALLOWED_LIST_NODE_STATUSES:
+        raise ValidationError(
+            f"status must be one of {sorted(_ALLOWED_LIST_NODE_STATUSES)}, got {status!r}"
+        )
+    if trust_tier is not None and trust_tier not in _ALLOWED_LIST_NODE_TIERS:
+        raise ValidationError(
+            f"trust_tier must be one of {sorted(_ALLOWED_LIST_NODE_TIERS)}, got {trust_tier!r}"
+        )
+    if l0_status is not None and l0_status not in _ALLOWED_LIST_NODE_L0:
+        raise ValidationError(
+            f"l0_status must be one of {sorted(_ALLOWED_LIST_NODE_L0)}, got {l0_status!r}"
+        )
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+        raise ValidationError("limit must be a positive integer")
+    if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+        raise ValidationError("offset must be a non-negative integer")
+
+    clauses: list[str] = []
+    params: list[Any] = []
+    if status != "all":
+        clauses.append("status = ?")
+        params.append(status)
+    if trust_tier is not None:
+        clauses.append("trust_tier = ?")
+        params.append(trust_tier)
+    if l0_status == "non_l0":
+        clauses.append("l0_status NOT IN ('pinned', 'candidate')")
+    elif l0_status is not None:
+        clauses.append("l0_status = ?")
+        params.append(l0_status)
+
+    where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    order_sql = """
+        ORDER BY
+            CASE WHEN l0_status = 'pinned' THEN 0 ELSE 1 END ASC,
+            CASE WHEN status = 'active' THEN 0 WHEN status = 'archived' THEN 1 WHEN status = 'reconsidered' THEN 2 ELSE 3 END ASC,
+            decay_score DESC,
+            updated_at DESC,
+            node_id ASC
+    """
+
+    q_clean = query.strip() if isinstance(query, str) else ""
+    if not q_clean:
+        total = int(
+            conn.execute(f"SELECT COUNT(*) FROM nodes {where_sql}", params).fetchone()[0]
+        )
+        rows = conn.execute(
+            f"SELECT * FROM nodes {where_sql} {order_sql} LIMIT ? OFFSET ?",
+            [*params, limit, offset],
+        ).fetchall()
+        return total, [_row_to_node(r) for r in rows]
+
+    # Case-insensitive + yo->ye Cyrillic-safe search across node fields and triggers
+    rows = conn.execute(f"SELECT * FROM nodes {where_sql} {order_sql}", params).fetchall()
+    if not rows:
+        return 0, []
+
+    nodes = [_row_to_node(r) for r in rows]
+    nids = [n.node_id for n in nodes]
+    triggers_by_node: dict[str, list[str]] = {}
+    for start in range(0, len(nids), 400):
+        chunk = nids[start : start + 400]
+        ph = ",".join("?" for _ in chunk)
+        for tr in conn.execute(
+            f"SELECT node_id, raw_phrase, normalized_phrase FROM triggers WHERE node_id IN ({ph})",
+            chunk,
+        ).fetchall():
+            triggers_by_node.setdefault(str(tr["node_id"]), []).append(
+                f"{tr['raw_phrase']} {tr['normalized_phrase']}"
+            )
+
+    terms = [t for t in _fold_search_text(q_clean).split() if t]
+    matched: list[Node] = []
+    for n in nodes:
+        haystack = _fold_search_text(
+            " ".join(
+                [
+                    n.node_id,
+                    n.title,
+                    n.beacon,
+                    n.n2_summary,
+                    n.n1_full,
+                    n.rationale or "",
+                    n.cluster_id or "",
+                    " ".join(triggers_by_node.get(n.node_id, ())),
+                ]
+            )
+        )
+        if all(t in haystack for t in terms):
+            matched.append(n)
+
+    return len(matched), matched[offset : offset + limit]
+
+
+def read_ui_l0_readonly(
+    db_path: Path, defaults: MemoryConfig
+) -> dict[str, Any]:
+    """Strictly read-only L0 pinned + candidates + soft budget (`PRAGMA query_only=ON`)."""
+    from ai_memory.llm.prompts import build_solver_system_prompt
+
+    conn = open_readonly_connection(db_path)
+    try:
+        ver = get_schema_version(conn)
+        if ver > CURRENT_SCHEMA_VERSION:
+            raise UnsupportedSchemaVersionError(ver, CURRENT_SCHEMA_VERSION)
+        settings, _ = _read_runtime_settings_from_conn(conn, defaults)
+        pinned = [
+            _row_to_node(r)
+            for r in conn.execute(
+                """
+                SELECT * FROM nodes
+                WHERE status = 'active' AND l0_status = 'pinned'
+                ORDER BY created_at ASC, node_id ASC
+                """
+            ).fetchall()
+        ]
+        candidates = [
+            _row_to_node(r)
+            for r in conn.execute(
+                """
+                SELECT * FROM nodes
+                WHERE status = 'active' AND l0_status = 'candidate'
+                ORDER BY updated_at DESC, node_id ASC
+                """
+            ).fetchall()
+        ]
+        _, l0_tokens_used = build_solver_system_prompt(pinned)
+        return {
+            "pinned": pinned,
+            "candidates": candidates,
+            "l0_tokens_used": l0_tokens_used,
+            "max_l0_tokens": settings.max_l0_tokens,
+            "l0_budget_exceeded": l0_tokens_used > settings.max_l0_tokens,
+        }
+    except (StorageError, ValidationError, UnsupportedSchemaVersionError):
+        raise
+    except sqlite3.Error as exc:
+        raise StorageError(f"Failed reading L0 state from {db_path}: {exc}") from exc
+    finally:
+        conn.close()
+
+
+def read_ui_nodes_list_readonly(
+    db_path: Path,
+    *,
+    status: str = "active",
+    trust_tier: str | None = None,
+    l0_status: str | None = None,
+    query: str | None = None,
+    limit: int = 50,
+    offset: int = 0,
+) -> tuple[int, list[Node]]:
+    """Strictly read-only paginated node listing with Cyrillic-safe search."""
+    conn = open_readonly_connection(db_path)
+    try:
+        ver = get_schema_version(conn)
+        if ver > CURRENT_SCHEMA_VERSION:
+            raise UnsupportedSchemaVersionError(ver, CURRENT_SCHEMA_VERSION)
+        return _list_nodes_from_conn(
+            conn,
+            status=status,
+            trust_tier=trust_tier,
+            l0_status=l0_status,
+            query=query,
+            limit=limit,
+            offset=offset,
+        )
+    except (StorageError, ValidationError, UnsupportedSchemaVersionError):
+        raise
+    except sqlite3.Error as exc:
+        raise StorageError(f"Failed listing nodes from {db_path}: {exc}") from exc
+    finally:
+        conn.close()
+
+
+def read_ui_node_detail_readonly(
+    db_path: Path, node_id: str
+) -> dict[str, Any] | None:
+    """Strictly read-only full node card (triggers, sources, edges, neighbor summaries, activations)."""
+    conn = open_readonly_connection(db_path)
+    try:
+        ver = get_schema_version(conn)
+        if ver > CURRENT_SCHEMA_VERSION:
+            raise UnsupportedSchemaVersionError(ver, CURRENT_SCHEMA_VERSION)
+
+        row = conn.execute(
+            "SELECT * FROM nodes WHERE node_id = ?", (node_id,)
+        ).fetchone()
+        if row is None:
+            return None
+        node = _row_to_node(row)
+
+        triggers = [
+            _row_to_trigger(r)
+            for r in conn.execute(
+                "SELECT * FROM triggers WHERE node_id = ? ORDER BY weight DESC, normalized_phrase ASC",
+                (node_id,),
+            ).fetchall()
+        ]
+        source_rows = conn.execute(
+            """
+            SELECT ns.node_id, ns.event_id, ns.evidence_quote, ns.added_at,
+                   e.role AS ev_role, e.created_at AS ev_created_at,
+                   e.session_id AS ev_session_id, e.content AS ev_content
+            FROM node_sources ns
+            LEFT JOIN events e ON e.id = ns.event_id
+            WHERE ns.node_id = ?
+            ORDER BY ns.event_id ASC
+            """,
+            (node_id,),
+        ).fetchall()
+        sources = [
+            {
+                "event_id": int(sr["event_id"]),
+                "evidence_quote": sr["evidence_quote"],
+                "added_at": str(sr["added_at"]),
+                "event_role": sr["ev_role"],
+                "event_created_at": sr["ev_created_at"],
+                "event_session_id": sr["ev_session_id"],
+                "event_content_preview": (
+                    str(sr["ev_content"])[:220] if sr["ev_content"] is not None else None
+                ),
+            }
+            for sr in source_rows
+        ]
+        outgoing_edges = [
+            _row_to_edge(r)
+            for r in conn.execute(
+                "SELECT * FROM edges WHERE src_id = ? ORDER BY status ASC, relation_type ASC, dst_id ASC",
+                (node_id,),
+            ).fetchall()
+        ]
+        incoming_edges = [
+            _row_to_edge(r)
+            for r in conn.execute(
+                "SELECT * FROM edges WHERE dst_id = ? ORDER BY status ASC, relation_type ASC, src_id ASC",
+                (node_id,),
+            ).fetchall()
+        ]
+        neighbor_ids = list(
+            dict.fromkeys(
+                [
+                    *(e.dst_id for e in outgoing_edges),
+                    *(e.src_id for e in incoming_edges),
+                    *(
+                        [node.merged_into_node_id]
+                        if node.merged_into_node_id
+                        else []
+                    ),
+                ]
+            )
+        )
+        neighbor_nodes: dict[str, dict[str, Any]] = {}
+        if neighbor_ids:
+            ph = ",".join("?" for _ in neighbor_ids)
+            for nr in conn.execute(
+                f"SELECT node_id, title, trust_tier, node_type, status, l0_status FROM nodes WHERE node_id IN ({ph})",
+                neighbor_ids,
+            ).fetchall():
+                neighbor_nodes[str(nr["node_id"])] = {
+                    "node_id": str(nr["node_id"]),
+                    "title": str(nr["title"]),
+                    "trust_tier": str(nr["trust_tier"]),
+                    "node_type": str(nr["node_type"]),
+                    "status": str(nr["status"]),
+                    "l0_status": str(nr["l0_status"]),
+                }
+
+        activations = [
+            _row_to_node_activation(r)
+            for r in conn.execute(
+                """
+                SELECT * FROM node_activations
+                WHERE node_id = ?
+                ORDER BY event_seq DESC, activation_id DESC
+                LIMIT 50
+                """,
+                (node_id,),
+            ).fetchall()
+        ]
+
+        return {
+            "node": node,
+            "triggers": triggers,
+            "sources": sources,
+            "outgoing_edges": outgoing_edges,
+            "incoming_edges": incoming_edges,
+            "neighbor_nodes": neighbor_nodes,
+            "activations": activations,
+        }
+    except (StorageError, ValidationError, UnsupportedSchemaVersionError):
+        raise
+    except sqlite3.Error as exc:
+        raise StorageError(f"Failed reading node {node_id!r} from {db_path}: {exc}") from exc
+    finally:
+        conn.close()
+
+
+def read_ui_conflicts_readonly(
+    db_path: Path, *, status: str = "open"
+) -> list[dict[str, Any]]:
+    """Strictly read-only conflicts list enriched with node_a/node_b summaries."""
+    if status not in _ALLOWED_CONFLICT_STATUSES:
+        raise ValidationError(
+            f"status must be one of {sorted(_ALLOWED_CONFLICT_STATUSES)}, got {status!r}"
+        )
+    conn = open_readonly_connection(db_path)
+    try:
+        ver = get_schema_version(conn)
+        if ver > CURRENT_SCHEMA_VERSION:
+            raise UnsupportedSchemaVersionError(ver, CURRENT_SCHEMA_VERSION)
+
+        if status == "all":
+            rows = conn.execute(
+                """
+                SELECT * FROM conflicts
+                ORDER BY
+                    CASE WHEN status = 'open' THEN 0 ELSE 1 END ASC,
+                    created_at DESC,
+                    conflict_id ASC
+                """
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """
+                SELECT * FROM conflicts
+                WHERE status = ?
+                ORDER BY created_at DESC, conflict_id ASC
+                """,
+                (status,),
+            ).fetchall()
+
+        conflicts = [_row_to_conflict(r) for r in rows]
+        nids = list(
+            dict.fromkeys(
+                [
+                    *(c.node_a_id for c in conflicts),
+                    *(c.node_b_id for c in conflicts if c.node_b_id),
+                ]
+            )
+        )
+        summaries: dict[str, dict[str, Any]] = {}
+        if nids:
+            for start in range(0, len(nids), 400):
+                chunk = nids[start : start + 400]
+                ph = ",".join("?" for _ in chunk)
+                for nr in conn.execute(
+                    f"SELECT node_id, title, trust_tier, node_type, status, l0_status FROM nodes WHERE node_id IN ({ph})",
+                    chunk,
+                ).fetchall():
+                    summaries[str(nr["node_id"])] = {
+                        "node_id": str(nr["node_id"]),
+                        "title": str(nr["title"]),
+                        "trust_tier": str(nr["trust_tier"]),
+                        "node_type": str(nr["node_type"]),
+                        "status": str(nr["status"]),
+                        "l0_status": str(nr["l0_status"]),
+                    }
+
+        out: list[dict[str, Any]] = []
+        for c in conflicts:
+            parsed_payload: Any = None
+            if c.proposed_payload_json:
+                try:
+                    parsed_payload = json.loads(c.proposed_payload_json)
+                except json.JSONDecodeError:
+                    parsed_payload = None
+            out.append(
+                {
+                    "conflict": c,
+                    "node_a": summaries.get(c.node_a_id),
+                    "node_b": summaries.get(c.node_b_id) if c.node_b_id else None,
+                    "proposed_payload": parsed_payload,
+                }
+            )
+        return out
+    except (StorageError, ValidationError, UnsupportedSchemaVersionError):
+        raise
+    except sqlite3.Error as exc:
+        raise StorageError(f"Failed listing conflicts from {db_path}: {exc}") from exc
+    finally:
+        conn.close()
+
+
+def read_ui_history_readonly(
+    db_path: Path, *, limit: int = 30
+) -> dict[str, Any]:
+    """Strictly read-only sleep_runs history + snapshot_base_sleep_run_id."""
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+        raise ValidationError("limit must be a positive integer")
+    conn = open_readonly_connection(db_path)
+    try:
+        ver = get_schema_version(conn)
+        if ver > CURRENT_SCHEMA_VERSION:
+            raise UnsupportedSchemaVersionError(ver, CURRENT_SCHEMA_VERSION)
+        base_row = conn.execute(
+            "SELECT value FROM kv_state WHERE key = 'snapshot_base_sleep_run_id'"
+        ).fetchone()
+        base_run_id = int(base_row["value"]) if base_row is not None else 0
+        running_count = int(
+            conn.execute(
+                "SELECT COUNT(*) FROM sleep_runs WHERE status = 'running'"
+            ).fetchone()[0]
+        )
+        rows = conn.execute(
+            "SELECT * FROM sleep_runs ORDER BY sleep_run_id DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+        return {
+            "snapshot_base_sleep_run_id": base_run_id,
+            "running_sleep_runs": running_count,
+            "runs": [_row_to_sleep_run(r) for r in rows],
+        }
+    except (StorageError, ValidationError, UnsupportedSchemaVersionError):
+        raise
+    except sqlite3.Error as exc:
+        raise StorageError(f"Failed reading sleep history from {db_path}: {exc}") from exc
+    finally:
+        conn.close()
+
+
+def read_ui_node_summaries_readonly(
+    db_path: Path, node_ids: Sequence[str]
+) -> dict[str, dict[str, Any]]:
+    """Strictly read-only node title/tier/status lookup for UI Diff/Trace enrichment."""
+    unique_ids = list(dict.fromkeys(str(n) for n in node_ids if n))
+    if not unique_ids:
+        return {}
+    conn = open_readonly_connection(db_path)
+    try:
+        ver = get_schema_version(conn)
+        if ver > CURRENT_SCHEMA_VERSION:
+            raise UnsupportedSchemaVersionError(ver, CURRENT_SCHEMA_VERSION)
+        summaries: dict[str, dict[str, Any]] = {}
+        for start in range(0, len(unique_ids), 400):
+            chunk = unique_ids[start : start + 400]
+            ph = ",".join("?" for _ in chunk)
+            for nr in conn.execute(
+                f"SELECT node_id, title, trust_tier, node_type, status, l0_status FROM nodes WHERE node_id IN ({ph})",
+                chunk,
+            ).fetchall():
+                summaries[str(nr["node_id"])] = {
+                    "node_id": str(nr["node_id"]),
+                    "title": str(nr["title"]),
+                    "trust_tier": str(nr["trust_tier"]),
+                    "node_type": str(nr["node_type"]),
+                    "status": str(nr["status"]),
+                    "l0_status": str(nr["l0_status"]),
+                }
+        return summaries
+    except (StorageError, ValidationError, UnsupportedSchemaVersionError):
+        raise
+    except sqlite3.Error as exc:
+        raise StorageError(f"Failed reading node summaries from {db_path}: {exc}") from exc
+    finally:
+        conn.close()
+
+
+class ReadOnlyRollbackPlanAdapter:
+    """Strictly read-only subset of StoragePort consumed by `pipelines.recovery.plan_rollback`."""
+
+    def __init__(self, db_path: Path) -> None:
+        self._db_path = db_path
+        self._conn: sqlite3.Connection | None = None
+
+    def __enter__(self) -> ReadOnlyRollbackPlanAdapter:
+        conn = open_readonly_connection(self._db_path)
+        try:
+            ver = get_schema_version(conn)
+            if ver > CURRENT_SCHEMA_VERSION:
+                conn.close()
+                raise UnsupportedSchemaVersionError(ver, CURRENT_SCHEMA_VERSION)
+        except Exception:
+            conn.close()
+            raise
+        self._conn = conn
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        if self._conn is not None:
+            self._conn.close()
+            self._conn = None
+
+    @property
+    def conn(self) -> sqlite3.Connection:
+        assert self._conn is not None
+        return self._conn
+
+    def count_running_sleep_runs(self) -> int:
+        return int(
+            self.conn.execute(
+                "SELECT COUNT(*) FROM sleep_runs WHERE status = 'running'"
+            ).fetchone()[0]
+        )
+
+    def get_snapshot_base_sleep_run_id(self) -> int:
+        row = self.conn.execute(
+            "SELECT value FROM kv_state WHERE key = 'snapshot_base_sleep_run_id'"
+        ).fetchone()
+        return int(row["value"]) if row is not None else 0
+
+    def list_sleep_runs(self, limit: int | None = None) -> list[SleepRun]:
+        if limit is None:
+            rows = self.conn.execute(
+                "SELECT * FROM sleep_runs ORDER BY sleep_run_id DESC"
+            ).fetchall()
+        else:
+            rows = self.conn.execute(
+                "SELECT * FROM sleep_runs ORDER BY sleep_run_id DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        return [_row_to_sleep_run(r) for r in rows]
+
+    def get_active_sleep_runs_above(self, base_run_id: int) -> list[SleepRun]:
+        rows = self.conn.execute(
+            """
+            SELECT * FROM sleep_runs
+            WHERE sleep_run_id > ? AND status IN ('committed', 'no_op')
+            ORDER BY sleep_run_id ASC
+            """,
+            (base_run_id,),
+        ).fetchall()
+        return [_row_to_sleep_run(r) for r in rows]
+
+    def get_rolled_back_sleep_runs_above(self, base_run_id: int) -> list[SleepRun]:
+        rows = self.conn.execute(
+            """
+            SELECT * FROM sleep_runs
+            WHERE sleep_run_id > ? AND status = 'rolled_back'
+            ORDER BY sleep_run_id ASC
+            """,
+            (base_run_id,),
+        ).fetchall()
+        return [_row_to_sleep_run(r) for r in rows]
+
+    def count_processed_events_for_runs(self, run_ids: Sequence[int]) -> int:
+        if not run_ids:
+            return 0
+        ph = ",".join("?" for _ in run_ids)
+        row = self.conn.execute(
+            f"""
+            SELECT COUNT(*) FROM events
+            WHERE sleep_run_id IN ({ph}) AND sleep_status = 'processed'
+            """,
+            list(run_ids),
+        ).fetchone()
+        return int(row[0]) if row is not None else 0
+
+    def export_l1_snapshot(self) -> L1SnapshotState:
+        return _export_l1_snapshot_from_conn(self.conn)
+
+
 def _row_to_session(row: sqlite3.Row) -> SessionRecord:
     return SessionRecord(
         session_id=row["session_id"],
@@ -1368,6 +1946,32 @@ class SQLiteStore:
             return _list_sessions_from_conn(self.conn, limit=limit)
         except sqlite3.Error as exc:
             raise StorageError(f"Failed listing sessions: {exc}") from exc
+
+    def list_nodes(
+        self,
+        *,
+        status: str = "active",
+        trust_tier: str | None = None,
+        l0_status: str | None = None,
+        query: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> tuple[int, list[Node]]:
+        """List L1 nodes with optional status/tier/l0 filters and Cyrillic-safe substring search."""
+        try:
+            return _list_nodes_from_conn(
+                self.conn,
+                status=status,
+                trust_tier=trust_tier,
+                l0_status=l0_status,
+                query=query,
+                limit=limit,
+                offset=offset,
+            )
+        except (StorageError, ValidationError):
+            raise
+        except sqlite3.Error as exc:
+            raise StorageError(f"Failed listing nodes: {exc}") from exc
 
     def append_event(
         self,

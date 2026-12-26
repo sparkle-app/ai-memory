@@ -1,10 +1,12 @@
 /**
- * Application shell for ai-memory local Web UI (Stages U1-U3: navigation, theme, status, job polling).
+ * Application shell for ai-memory local Web UI (Stages U1-U4: navigation, theme, status, job polling, NodeDrawer).
  */
 
 import { getActiveJobs, getConfig, getJob, getStatus, initProfile } from "./api.js";
+import { NodeDrawer } from "./components/node_drawer.js";
 import { BackupImportView } from "./views/backup_import.js";
 import { ChatView } from "./views/chat.js";
+import { ReviewView } from "./views/review.js";
 import { SettingsView } from "./views/settings.js";
 
 const THEME_STORAGE_KEY = "ai-memory-color-scheme";
@@ -16,6 +18,7 @@ const THEME_LABELS = {
 
 const VIEW_TITLES = {
   chat: "ai-memory — Чат",
+  review: "ai-memory — Ревизия памяти",
   "backup-import": "ai-memory — Импорт и бэкапы",
   settings: "ai-memory — Настройки",
 };
@@ -31,6 +34,19 @@ function pathBasename(fullPath) {
   return parts.length ? parts[parts.length - 1] : fullPath;
 }
 
+function hideToast() {
+  const toast = document.getElementById("status-toast");
+  if (!toast) return;
+  toast.classList.remove("is-fallback-open");
+  if (typeof toast.hidePopover === "function") {
+    try {
+      toast.hidePopover();
+    } catch (_) {
+      // Already closed
+    }
+  }
+}
+
 function showToast(message, kind = "ok") {
   const toast = document.getElementById("status-toast");
   const textEl = document.getElementById("status-toast-text");
@@ -38,13 +54,27 @@ function showToast(message, kind = "ok") {
   if (kind === "error") toast.classList.add("is-error");
   if (kind === "warn") toast.classList.add("is-warn");
   textEl.textContent = message;
-  toast.hidden = false;
+
+  if (typeof toast.showPopover === "function") {
+    try {
+      toast.hidePopover();
+    } catch (_) {
+      // Not open yet
+    }
+    try {
+      toast.showPopover();
+    } catch (_) {
+      toast.classList.add("is-fallback-open");
+    }
+  } else {
+    toast.classList.add("is-fallback-open");
+  }
 
   if (toastTimer !== null) {
     window.clearTimeout(toastTimer);
   }
   toastTimer = window.setTimeout(() => {
-    toast.hidden = true;
+    hideToast();
     toastTimer = null;
   }, 4500);
 }
@@ -157,15 +187,19 @@ function renderHeaderStatus(statusPayload, activeView = "chat") {
   }
 
   initBanner.hidden = true;
-  pill.classList.add("is-ok");
   const c = statusPayload.counts || {};
+  const openConfs = Number(c.open_conflicts ?? 0);
+  if (openConfs > 0) {
+    pill.classList.add("is-warn");
+    pill.title = `Открытых конфликтов: ${openConfs}`;
+  } else {
+    pill.classList.add("is-ok");
+    pill.title = "";
+  }
   const parts = [`Узлов: ${c.nodes_active ?? 0}`];
   // Pending sleep queue is already displayed in the Chat topbar — avoid repeating it on Chat.
   if (activeView !== "chat") {
     parts.push(`Ожидают сна: ${c.pending_events ?? 0}`);
-  }
-  if ((c.open_conflicts ?? 0) > 0) {
-    parts.push(`Конфликтов: ${c.open_conflicts}`);
   }
   textEl.textContent = parts.join(" · ");
 }
@@ -199,6 +233,8 @@ async function bootstrap() {
   let settingsView = null;
   let backupImportView = null;
   let chatView = null;
+  let reviewView = null;
+  let nodeDrawer = null;
   let activeView = resolveViewFromHash();
   let lastStatusPayload = null;
   let lastActiveJob = null;
@@ -248,6 +284,8 @@ async function bootstrap() {
       backupImportView.ensureVerifyLoaded();
     } else if (next === "chat" && chatView) {
       chatView.ensureLoaded();
+    } else if (next === "review" && reviewView) {
+      reviewView.ensureLoaded();
     }
   };
 
@@ -256,6 +294,7 @@ async function bootstrap() {
     renderHeaderStatus(statusPayload, activeView);
     backupImportView.syncStatus(statusPayload);
     chatView.syncStatus(statusPayload);
+    reviewView.syncStatus(statusPayload);
   };
 
   const refreshStatus = async () => {
@@ -336,11 +375,21 @@ async function bootstrap() {
           "warn"
         );
       }
-      if (curJob && curJob.kind === "sleep" && backupImportView.verifyLoaded) {
-        try {
-          await backupImportView.refreshVerify({ notify: false });
-        } catch (_) {
-          // Best-effort verify sync
+      if (curJob && curJob.kind === "sleep") {
+        reviewView.invalidateAll();
+        if (activeView === "review") {
+          try {
+            await reviewView.ensureLoaded();
+          } catch (_) {
+            // Best-effort review refresh
+          }
+        }
+        if (backupImportView.verifyLoaded) {
+          try {
+            await backupImportView.refreshVerify({ notify: false });
+          } catch (_) {
+            // Best-effort verify sync
+          }
         }
       }
     };
@@ -359,6 +408,7 @@ async function bootstrap() {
   };
 
   const handleProfileReplaced = async () => {
+    nodeDrawer.close();
     const [statusPayload, configPayload] = await Promise.all([
       getStatus(),
       getConfig(),
@@ -368,6 +418,10 @@ async function bootstrap() {
       configPayload.initialized,
       configPayload.runtime_settings
     );
+    reviewView.resetForProfileChange();
+    if (activeView === "review") {
+      await reviewView.ensureLoaded();
+    }
     await chatView.resetForProfileChange();
   };
 
@@ -391,6 +445,8 @@ async function bootstrap() {
       await backupImportView.ensureVerifyLoaded();
     } else if (activeView === "chat") {
       await chatView.ensureLoaded();
+    } else if (activeView === "review") {
+      await reviewView.ensureLoaded();
     }
   };
 
@@ -412,12 +468,29 @@ async function bootstrap() {
     }
   };
 
+  nodeDrawer = new NodeDrawer({
+    onToast: showToast,
+    onNodeMutated: async () => {
+      reviewView.invalidateAll();
+      chatView.invalidateContext();
+      await refreshStatus();
+      if (activeView === "review") {
+        await reviewView.ensureLoaded();
+      }
+    },
+  });
+
+  const openNodeInspector = (nodeId) => {
+    nodeDrawer.open(nodeId);
+  };
+
   settingsView = new SettingsView({
     onToast: showToast,
     onRefreshStatus: refreshStatus,
     onReloadFileConfig: reloadFileConfig,
     onRuntimeSettingsChanged: () => {
       chatView.invalidateContext();
+      reviewView.invalidateAll();
     },
   });
 
@@ -435,6 +508,16 @@ async function bootstrap() {
     onToast: showToast,
     onJobStarted: startPollingJob,
     onRefreshStatus: refreshStatus,
+    onOpenNode: openNodeInspector,
+  });
+
+  reviewView = new ReviewView({
+    onToast: showToast,
+    onRefreshStatus: refreshStatus,
+    onOpenNode: openNodeInspector,
+    onMemoryMutated: () => {
+      chatView.invalidateContext();
+    },
   });
 
   for (const tab of document.querySelectorAll(".nav-tab[data-view]")) {

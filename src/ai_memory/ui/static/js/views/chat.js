@@ -141,10 +141,11 @@ function setFieldErr(inputEl, errId, msg) {
 }
 
 export class ChatView {
-  constructor({ onToast, onJobStarted, onRefreshStatus }) {
+  constructor({ onToast, onJobStarted, onRefreshStatus, onOpenNode = null }) {
     this.onToast = onToast;
     this.onJobStarted = onJobStarted;
     this.onRefreshStatus = onRefreshStatus;
+    this.onOpenNode = onOpenNode;
 
     this.profileInitialized = false;
     this.pendingEventsCount = 0;
@@ -156,6 +157,8 @@ export class ChatView {
     this.sessionsLoaded = false;
     this.messagesDirty = false;
     this.contextDirty = false;
+    this._messagesEpoch = 0;
+    this._contextEpoch = 0;
     this.activeSessionId = null;
     this.draftSessionId = null;
     this.messages = [];
@@ -259,6 +262,7 @@ export class ChatView {
       };
     }
     if (prevMaxL0 !== this.maxL0Tokens) {
+      this._contextEpoch += 1;
       this.contextDirty = true;
     }
 
@@ -298,10 +302,12 @@ export class ChatView {
 
   invalidateSessions() {
     this.sessionsLoaded = false;
+    this._messagesEpoch += 1;
     this.messagesDirty = true;
   }
 
   invalidateContext() {
+    this._contextEpoch += 1;
     this.contextDirty = true;
   }
 
@@ -310,6 +316,8 @@ export class ChatView {
     this._messagesSeq += 1;
     this._traceSeq += 1;
     this._planSeq += 1;
+    this._messagesEpoch += 1;
+    this._contextEpoch += 1;
     this.sessionsLoaded = false;
     this.messagesDirty = false;
     this.contextDirty = false;
@@ -413,13 +421,19 @@ export class ChatView {
   async loadSessionMessages(sessionId) {
     if (!this.profileInitialized || !sessionId) return;
     const seq = ++this._messagesSeq;
+    const startMsgEpoch = this._messagesEpoch;
+    const startCtxEpoch = this._contextEpoch;
     try {
       const payload = await getSessionMessages(sessionId, { limit: 200 });
       if (seq !== this._messagesSeq || this.activeSessionId !== sessionId) return;
       this.messages = Array.isArray(payload.messages) ? payload.messages : [];
       this.contextStatus = payload.context_status || null;
-      this.messagesDirty = false;
-      this.contextDirty = false;
+      if (startMsgEpoch === this._messagesEpoch) {
+        this.messagesDirty = false;
+      }
+      if (startCtxEpoch === this._contextEpoch) {
+        this.contextDirty = false;
+      }
       this._renderMessages();
       this._renderContextStrip();
       this._scrollMessagesToBottom();
@@ -1144,11 +1158,23 @@ export class ChatView {
 
         const top = document.createElement("div");
         top.className = "trace-hit-top";
-        const nameSpan = document.createElement("span");
-        nameSpan.className = "trace-node-name";
-        nameSpan.textContent = nodeDisplayLabel(item.node_id);
-        nameSpan.title = item.node_id;
-        top.append(nameSpan);
+        if (typeof this.onOpenNode === "function") {
+          const nameBtn = document.createElement("button");
+          nameBtn.type = "button";
+          nameBtn.className = "trace-node-name node-link-btn";
+          nameBtn.textContent = nodeDisplayLabel(item.node_id);
+          nameBtn.title = `Открыть карточку узла (${item.node_id})`;
+          nameBtn.addEventListener("click", () => {
+            this.onOpenNode(item.node_id);
+          });
+          top.append(nameBtn);
+        } else {
+          const nameSpan = document.createElement("span");
+          nameSpan.className = "trace-node-name";
+          nameSpan.textContent = nodeDisplayLabel(item.node_id);
+          nameSpan.title = item.node_id;
+          top.append(nameSpan);
+        }
 
         if (item.score !== null) {
           const scoreSpan = document.createElement("span");
