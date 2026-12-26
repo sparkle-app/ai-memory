@@ -77,6 +77,10 @@ class SnapshotError(AIMemoryError):
     """Git snapshot, ref validation, or rollback error."""
 
 
+class InvalidSnapshotRefError(SnapshotError):
+    """Git ref failed allowlist validation or does not resolve to a commit."""
+
+
 class LLMError(AIMemoryError):
     """Base exception for LLM adapter failures."""
 

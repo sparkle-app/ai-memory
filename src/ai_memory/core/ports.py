@@ -2,15 +2,17 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any, Protocol, runtime_checkable
 
-from ai_memory.config import MemoryConfig
+from ai_memory.config import CompressionConfig, ForgettingConfig, MemoryConfig
 from ai_memory.core.models import (
     ActivationKind,
     AnalyzedText,
     CandidateHit,
     ChatTurnResponse,
+    Conflict,
+    ConflictCandidate,
     Event,
     FtsNodeRow,
     L1SnapshotState,
@@ -20,6 +22,8 @@ from ai_memory.core.models import (
     PendingEventHit,
     Role,
     RuntimeSettings,
+    SleepRun,
+    SleepRunStatus,
     SleepStatus,
     SnapshotDiff,
     SnapshotInfo,
@@ -94,7 +98,13 @@ class SnapshotStore(Protocol):
         state: L1SnapshotState,
     ) -> SnapshotInfo: ...
 
-    def diff(self, from_ref: str, to_ref: str) -> SnapshotDiff: ...
+    def diff(
+        self,
+        from_ref: str,
+        to_ref: str,
+        *,
+        working_state: L1SnapshotState | None = None,
+    ) -> SnapshotDiff: ...
 
     def read_snapshot(self, ref: str) -> L1SnapshotState: ...
 
@@ -107,11 +117,17 @@ class SnapshotStore(Protocol):
 
     def history(self, limit: int = 20) -> list[SnapshotInfo]: ...
 
+    def get_head_ref(self) -> str: ...
+
+    def get_root_ref(self) -> str: ...
+
     def resolve_ref(self, ref: str) -> str: ...
 
     def ref_exists(self, ref: str) -> bool: ...
 
     def is_strict_ancestor(self, ancestor_sha: str, descendant_sha: str) -> bool: ...
+
+    def is_ancestor_or_equal(self, ancestor_sha: str, descendant_sha: str) -> bool: ...
 
     def read_head_meta(self) -> tuple[str, dict[str, Any]] | None: ...
 
@@ -195,6 +211,112 @@ class StoragePort(Protocol):
     def get_runtime_settings(self, defaults: MemoryConfig) -> RuntimeSettings: ...
 
     def set_runtime_setting(self, key: str, value: int | str) -> int | str: ...
+
+    def get_event_seq(self) -> int: ...
+
+    def get_sleep_cycle_count(self) -> int: ...
+
+    def get_snapshot_base_sleep_run_id(self) -> int: ...
+
+    def create_sleep_run(
+        self,
+        *,
+        pre_snapshot_ref: str | None,
+        report_payload: dict[str, Any] | None = None,
+    ) -> SleepRun: ...
+
+    def get_sleep_run(self, sleep_run_id: int) -> SleepRun | None: ...
+
+    def list_sleep_runs(self, limit: int | None = None) -> list[SleepRun]: ...
+
+    def get_running_sleep_runs(self) -> list[SleepRun]: ...
+
+    def get_active_sleep_runs_above(self, base_run_id: int) -> list[SleepRun]: ...
+
+    def get_rolled_back_sleep_runs_above(self, base_run_id: int) -> list[SleepRun]: ...
+
+    def count_processed_events_for_runs(self, run_ids: Sequence[int]) -> int: ...
+
+    def finalize_sleep_run(
+        self,
+        sleep_run_id: int,
+        *,
+        status: SleepRunStatus,
+        post_snapshot_ref: str | None = None,
+        error_message: str | None = None,
+        report_patch: dict[str, Any] | None = None,
+    ) -> None: ...
+
+    def set_l0_candidate(self, node_id: str, reason: str) -> Node: ...
+
+    def pin_node_l0(
+        self, node_id: str, *, session_id: str = "manual_l0", reason: str | None = None
+    ) -> Node: ...
+
+    def unpin_node_l0(self, node_id: str, *, dismiss: bool = False) -> Node: ...
+
+    def dismiss_l0_candidate(self, node_id: str) -> Node: ...
+
+    def set_node_eviction_protected(self, node_id: str, protected: bool) -> Node: ...
+
+    def restore_archived_node(
+        self, node_id: str, *, forgetting_cfg: ForgettingConfig | None = None
+    ) -> Node: ...
+
+    def list_conflicts(self, status: str | None = "open") -> list[Conflict]: ...
+
+    def get_conflict(self, conflict_id: str) -> Conflict | None: ...
+
+    def resolve_conflict(
+        self,
+        conflict_id: str,
+        *,
+        note: str | None = None,
+        compression_cfg: CompressionConfig | None = None,
+        forgetting_cfg: ForgettingConfig | None = None,
+    ) -> Conflict: ...
+
+    def dismiss_conflict(
+        self, conflict_id: str, *, note: str | None = None
+    ) -> Conflict: ...
+
+    def export_l1_snapshot(self) -> L1SnapshotState: ...
+
+    def restore_l1_snapshot(
+        self,
+        state: L1SnapshotState,
+        *,
+        forgetting_cfg: ForgettingConfig | None = None,
+        rolled_back_run_ids: Sequence[int] = (),
+        requeue_events: bool = True,
+        batch_requeue_event_ids: Sequence[int] | None = None,
+        restore_sleep_cycle_count: int | None = None,
+    ) -> tuple[int, int]: ...
+
+    def apply_l1_mutations_atomic(
+        self,
+        *,
+        sleep_run_id: int,
+        batch_event_ids: Sequence[int],
+        phase0_used_items: Sequence[Mapping[str, Any]] = (),
+        add_nodes: Sequence[Mapping[str, Any]] = (),
+        update_nodes: Sequence[Mapping[str, Any]] = (),
+        supersede_nodes: Sequence[Mapping[str, Any]] = (),
+        reconsider_rejected: Sequence[Mapping[str, Any]] = (),
+        add_edges: Sequence[Mapping[str, Any]] = (),
+        deprecate_edges: Sequence[Mapping[str, Any]] = (),
+        archive_nodes: Sequence[Mapping[str, Any]] = (),
+        propose_l0_candidates: Sequence[Mapping[str, Any]] = (),
+        distinct_marks: Sequence[Mapping[str, Any]] = (),
+        merge_nodes_ops: Sequence[Mapping[str, Any]] = (),
+        compress_by_id: Mapping[str, Mapping[str, Any]] | None = None,
+        conflicts: Sequence[ConflictCandidate] = (),
+        run_forgetting: bool = False,
+        forgetting_cfg: ForgettingConfig | None = None,
+        series_created_node_ids: Sequence[str] = (),
+        series_l1_changed_before: bool = False,
+        report_extra: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]: ...
 
     def record_activation(
         self,

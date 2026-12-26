@@ -6,7 +6,9 @@ import hashlib
 import json
 import os
 import sqlite3
-from collections.abc import Iterator, Sequence
+import uuid
+from collections import defaultdict
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
@@ -14,16 +16,29 @@ from typing import Any
 
 from ai_memory.config import (
     RUNTIME_INT_SETTING_MINS,
+    CompressionConfig,
+    ForgettingConfig,
     MemoryConfig,
     validate_runtime_setting,
 )
+from ai_memory.core.forgetting import (
+    compute_bridge_node_ids,
+    compute_node_freshness,
+    evaluate_forgetting,
+)
 from ai_memory.core.models import (
     ROLE_TO_TRUST_TIER,
+    TRUST_RANK,
     ActivationKind,
+    Conflict,
+    ConflictCandidate,
+    DistinctPair,
     Edge,
     Event,
     FtsNodeRow,
+    L1SnapshotState,
     Node,
+    NodeActivation,
     NodeCreateInput,
     NodeSource,
     NodeWithNeighbors,
@@ -31,11 +46,14 @@ from ai_memory.core.models import (
     Role,
     RuntimeSettings,
     SessionRecord,
+    SleepRun,
+    SleepRunStatus,
     SleepStatus,
     Trigger,
 )
 from ai_memory.core.ports import TextAnalyzer
 from ai_memory.errors import (
+    ConflictStateError,
     EntityNotFoundError,
     StorageError,
     UnsupportedSchemaVersionError,
@@ -204,6 +222,92 @@ def _row_to_edge(row: sqlite3.Row) -> Edge:
         created_at=row["created_at"],
         updated_at=row["updated_at"],
     )
+
+
+def _row_to_distinct_pair(row: sqlite3.Row) -> DistinctPair:
+    return DistinctPair(
+        node_a=row["node_a"],
+        node_b=row["node_b"],
+        reason=row["reason"],
+        created_at=row["created_at"],
+    )
+
+
+def _row_to_node_activation(row: sqlite3.Row) -> NodeActivation:
+    return NodeActivation(
+        activation_id=int(row["activation_id"]),
+        node_id=row["node_id"],
+        event_seq=int(row["event_seq"]),
+        event_id=int(row["event_id"]) if row["event_id"] is not None else None,
+        activation_kind=row["activation_kind"],
+        created_at=row["created_at"],
+    )
+
+
+def _row_to_conflict(row: sqlite3.Row) -> Conflict:
+    return Conflict(
+        conflict_id=row["conflict_id"],
+        node_a_id=row["node_a_id"],
+        node_b_id=row["node_b_id"],
+        source_event_id=(
+            int(row["source_event_id"]) if row["source_event_id"] is not None else None
+        ),
+        conflict_type=row["conflict_type"],
+        fingerprint=row["fingerprint"],
+        status=row["status"],
+        description=row["description"],
+        proposed_payload_json=row["proposed_payload_json"],
+        resolution_note=row["resolution_note"],
+        created_at=row["created_at"],
+        updated_at=row["updated_at"],
+    )
+
+
+def _row_to_sleep_run(row: sqlite3.Row) -> SleepRun:
+    return SleepRun(
+        sleep_run_id=int(row["sleep_run_id"]),
+        started_at=row["started_at"],
+        finished_at=row["finished_at"],
+        status=row["status"],
+        events_processed_count=int(row["events_processed_count"]),
+        ops_applied_count=int(row["ops_applied_count"]),
+        ops_rejected_count=int(row["ops_rejected_count"]),
+        pre_snapshot_ref=row["pre_snapshot_ref"],
+        post_snapshot_ref=row["post_snapshot_ref"],
+        report_json=row["report_json"],
+        error_message=row["error_message"],
+    )
+
+
+def _null_safe_max(a: int | None, b: int | None) -> int | None:
+    if a is None:
+        return b
+    if b is None:
+        return a
+    return a if a >= b else b
+
+
+def _new_node_id() -> str:
+    return f"n_{uuid.uuid4().hex[:12]}"
+
+
+def _new_conflict_id() -> str:
+    return f"c_{uuid.uuid4().hex[:12]}"
+
+
+def _deterministic_compression_fallback(
+    title: str, n1_full: str, *, beacon_max_words: int = 5
+) -> tuple[str, str]:
+    """Deterministic fallback for n2_summary & beacon on manual resolve_conflict (§3.4)."""
+    clean_n1 = " ".join(n1_full.split())
+    n2_summary = clean_n1[:240].strip() if clean_n1 else title.strip()
+    if len(clean_n1) > 240:
+        n2_summary = n2_summary.rstrip(".,;: ") + "..."
+    title_words = title.strip().split()
+    if not title_words:
+        title_words = n2_summary.split()
+    beacon = " ".join(title_words[: max(2, beacon_max_words)])
+    return n2_summary or title.strip(), beacon or "fact"
 
 
 class SQLiteStore:
@@ -1101,3 +1205,2496 @@ class SQLiteStore:
             raise StorageError(
                 f"Failed to record activation for {node_id!r}: {exc}"
             ) from exc
+
+    # ------------------------------------------------------------------
+    # Stage 2: sleep_runs audit helpers
+    # ------------------------------------------------------------------
+
+    def create_sleep_run(
+        self,
+        *,
+        pre_snapshot_ref: str | None,
+        report_payload: dict[str, Any] | None = None,
+    ) -> SleepRun:
+        now = _utc_now_iso()
+        report_data = dict(report_payload or {})
+        report_data.setdefault("l1_committed", False)
+        report_str = _canonical_json(report_data)
+        try:
+            with self.write_transaction() as conn:
+                cur = conn.execute(
+                    """
+                    INSERT INTO sleep_runs (
+                        started_at, status, pre_snapshot_ref, report_json
+                    ) VALUES (?, 'running', ?, ?)
+                    """,
+                    (now, pre_snapshot_ref, report_str),
+                )
+                run_id = int(cur.lastrowid)
+                row = conn.execute(
+                    "SELECT * FROM sleep_runs WHERE sleep_run_id = ?", (run_id,)
+                ).fetchone()
+                assert row is not None
+                return _row_to_sleep_run(row)
+        except sqlite3.Error as exc:
+            raise StorageError(f"Failed to create sleep_run: {exc}") from exc
+
+    def get_sleep_run(self, sleep_run_id: int) -> SleepRun | None:
+        row = self.conn.execute(
+            "SELECT * FROM sleep_runs WHERE sleep_run_id = ?", (sleep_run_id,)
+        ).fetchone()
+        return _row_to_sleep_run(row) if row is not None else None
+
+    def list_sleep_runs(self, limit: int | None = None) -> list[SleepRun]:
+        if limit is not None:
+            rows = self.conn.execute(
+                "SELECT * FROM sleep_runs ORDER BY sleep_run_id DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        else:
+            rows = self.conn.execute(
+                "SELECT * FROM sleep_runs ORDER BY sleep_run_id ASC"
+            ).fetchall()
+        return [_row_to_sleep_run(r) for r in rows]
+
+    def get_running_sleep_runs(self) -> list[SleepRun]:
+        rows = self.conn.execute(
+            "SELECT * FROM sleep_runs WHERE status = 'running' ORDER BY sleep_run_id ASC"
+        ).fetchall()
+        return [_row_to_sleep_run(r) for r in rows]
+
+    def get_active_sleep_runs_above(self, base_run_id: int) -> list[SleepRun]:
+        rows = self.conn.execute(
+            """
+            SELECT * FROM sleep_runs
+            WHERE status IN ('committed', 'no_op')
+              AND sleep_run_id > ?
+            ORDER BY sleep_run_id ASC
+            """,
+            (base_run_id,),
+        ).fetchall()
+        return [_row_to_sleep_run(r) for r in rows]
+
+    def get_rolled_back_sleep_runs_above(self, base_run_id: int) -> list[SleepRun]:
+        rows = self.conn.execute(
+            """
+            SELECT * FROM sleep_runs
+            WHERE status = 'rolled_back'
+              AND sleep_run_id > ?
+              AND post_snapshot_ref IS NOT NULL
+            ORDER BY sleep_run_id ASC
+            """,
+            (base_run_id,),
+        ).fetchall()
+        return [_row_to_sleep_run(r) for r in rows]
+
+    def count_processed_events_for_runs(self, run_ids: Sequence[int]) -> int:
+        if not run_ids:
+            return 0
+        placeholders = ",".join("?" for _ in run_ids)
+        row = self.conn.execute(
+            f"""
+            SELECT COUNT(*) AS cnt FROM events
+            WHERE sleep_run_id IN ({placeholders})
+              AND sleep_status = 'processed'
+            """,
+            list(run_ids),
+        ).fetchone()
+        return int(row["cnt"]) if row is not None else 0
+
+    def finalize_sleep_run(
+        self,
+        sleep_run_id: int,
+        *,
+        status: SleepRunStatus,
+        post_snapshot_ref: str | None = None,
+        error_message: str | None = None,
+        report_patch: dict[str, Any] | None = None,
+    ) -> None:
+        now = _utc_now_iso()
+        try:
+            with self.write_transaction() as conn:
+                existing = conn.execute(
+                    "SELECT report_json FROM sleep_runs WHERE sleep_run_id = ?",
+                    (sleep_run_id,),
+                ).fetchone()
+                if existing is None:
+                    raise EntityNotFoundError(f"sleep_run {sleep_run_id} not found")
+                report_str = existing["report_json"]
+                if report_patch:
+                    base = json.loads(report_str) if report_str else {}
+                    if not isinstance(base, dict):
+                        base = {}
+                    base.update(report_patch)
+                    report_str = _canonical_json(base)
+
+                conn.execute(
+                    """
+                    UPDATE sleep_runs
+                    SET status = ?,
+                        post_snapshot_ref = COALESCE(?, post_snapshot_ref),
+                        error_message = COALESCE(?, error_message),
+                        report_json = ?,
+                        finished_at = ?
+                    WHERE sleep_run_id = ?
+                    """,
+                    (status, post_snapshot_ref, error_message, report_str, now, sleep_run_id),
+                )
+        except sqlite3.Error as exc:
+            raise StorageError(
+                f"Failed to finalize sleep_run {sleep_run_id}: {exc}"
+            ) from exc
+
+    # ------------------------------------------------------------------
+    # Stage 2: L1 Snapshot export & atomic restore (§2.5)
+    # ------------------------------------------------------------------
+
+    def export_l1_snapshot(self) -> L1SnapshotState:
+        """Read canonical sorted snapshot of the 7 versioned L1/L0 tables."""
+        nodes = tuple(
+            _row_to_node(r)
+            for r in self.conn.execute("SELECT * FROM nodes ORDER BY node_id ASC").fetchall()
+        )
+        node_sources = tuple(
+            _row_to_node_source(r)
+            for r in self.conn.execute(
+                "SELECT * FROM node_sources ORDER BY node_id ASC, event_id ASC"
+            ).fetchall()
+        )
+        triggers = tuple(
+            _row_to_trigger(r)
+            for r in self.conn.execute(
+                "SELECT * FROM triggers ORDER BY node_id ASC, normalized_phrase ASC"
+            ).fetchall()
+        )
+        edges = tuple(
+            _row_to_edge(r)
+            for r in self.conn.execute(
+                "SELECT * FROM edges ORDER BY src_id ASC, dst_id ASC, relation_type ASC"
+            ).fetchall()
+        )
+        distinct_pairs = tuple(
+            _row_to_distinct_pair(r)
+            for r in self.conn.execute(
+                "SELECT * FROM distinct_pairs ORDER BY node_a ASC, node_b ASC"
+            ).fetchall()
+        )
+        node_activations = tuple(
+            _row_to_node_activation(r)
+            for r in self.conn.execute(
+                """
+                SELECT * FROM node_activations
+                ORDER BY node_id ASC, event_seq ASC,
+                         (event_id IS NOT NULL) ASC, COALESCE(event_id, 0) ASC,
+                         activation_kind ASC, created_at ASC
+                """
+            ).fetchall()
+        )
+        conflicts = tuple(
+            _row_to_conflict(r)
+            for r in self.conn.execute(
+                "SELECT * FROM conflicts ORDER BY fingerprint ASC"
+            ).fetchall()
+        )
+        return L1SnapshotState(
+            nodes=nodes,
+            node_sources=node_sources,
+            triggers=triggers,
+            edges=edges,
+            distinct_pairs=distinct_pairs,
+            node_activations=node_activations,
+            conflicts=conflicts,
+        )
+
+    def _recompute_all_decay_scores_in_tx(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        forgetting_cfg: ForgettingConfig,
+    ) -> None:
+        """Recompute derived nodes.decay_score (freshness_mult) without touching updated_at."""
+        seq_row = conn.execute(
+            "SELECT value FROM kv_state WHERE key = 'event_seq'"
+        ).fetchone()
+        s_now = int(seq_row["value"]) if seq_row is not None else 0
+
+        active_nodes = [
+            _row_to_node(r)
+            for r in conn.execute("SELECT * FROM nodes WHERE status = 'active'").fetchall()
+        ]
+        if not active_nodes:
+            return
+        active_edges = [
+            _row_to_edge(r)
+            for r in conn.execute("SELECT * FROM edges WHERE status = 'active'").fetchall()
+        ]
+        acts_by_node: dict[str, list[NodeActivation]] = defaultdict(list)
+        for r in conn.execute("SELECT * FROM node_activations").fetchall():
+            act = _row_to_node_activation(r)
+            acts_by_node[act.node_id].append(act)
+
+        report = evaluate_forgetting(
+            active_nodes,
+            active_edges,
+            acts_by_node,
+            s_now=s_now,
+            cfg=forgetting_cfg,
+        )
+        conn.executemany(
+            "UPDATE nodes SET decay_score = ? WHERE node_id = ?",
+            [(score, nid) for nid, score in report.freshness_by_node.items()],
+        )
+
+    def restore_l1_snapshot(
+        self,
+        state: L1SnapshotState,
+        *,
+        forgetting_cfg: ForgettingConfig | None = None,
+        rolled_back_run_ids: Sequence[int] = (),
+        requeue_events: bool = True,
+        batch_requeue_event_ids: Sequence[int] | None = None,
+        restore_sleep_cycle_count: int | None = None,
+    ) -> tuple[int, int]:
+        """Atomically restore 7 L1 tables, rebuild nodes_fts & decay_score, update sleep_runs/events.
+
+        Never touches L2 event payloads, never moves skipped events to pending,
+        and never decrements kv_state.event_seq (§2.5 п. 2).
+        """
+        cfg = forgetting_cfg or ForgettingConfig()
+        now = _utc_now_iso()
+        try:
+            with self.write_transaction() as conn:
+                # Defer FK verification to COMMIT (allows merged_into_node_id self-references)
+                conn.execute("PRAGMA defer_foreign_keys = ON")
+
+                # Clear L1 tables (child-first) + derived nodes_fts; L2 untouched!
+                for tbl in (
+                    "conflicts",
+                    "node_activations",
+                    "distinct_pairs",
+                    "edges",
+                    "triggers",
+                    "node_sources",
+                    "nodes_fts",
+                    "nodes",
+                ):
+                    conn.execute(f"DELETE FROM {tbl}")
+
+                for n in state.nodes:
+                    conn.execute(
+                        """
+                        INSERT INTO nodes (
+                            node_id, node_type, title, beacon, n2_summary, n1_full,
+                            extra_levels_json, compression_profile, rationale,
+                            trust_tier, epistemic_status, status, merged_into_node_id,
+                            l0_status, l0_candidate_reason, l0_pinned_event_id,
+                            is_eviction_protected, cluster_id, activation_count,
+                            decay_score, created_event_seq, last_activated_event_seq,
+                            sleep_cycles_survived, created_at, updated_at
+                        ) VALUES (
+                            ?, ?, ?, ?, ?, ?,
+                            ?, ?, ?,
+                            ?, ?, ?, ?,
+                            ?, ?, ?,
+                            ?, ?, ?,
+                            1.0, ?, ?,
+                            ?, ?, ?
+                        )
+                        """,
+                        (
+                            n.node_id,
+                            n.node_type,
+                            n.title,
+                            n.beacon,
+                            n.n2_summary,
+                            n.n1_full,
+                            n.extra_levels_json,
+                            n.compression_profile,
+                            n.rationale,
+                            n.trust_tier,
+                            n.epistemic_status,
+                            n.status,
+                            n.merged_into_node_id,
+                            n.l0_status,
+                            n.l0_candidate_reason,
+                            n.l0_pinned_event_id,
+                            1 if n.is_eviction_protected else 0,
+                            n.cluster_id,
+                            n.activation_count,
+                            n.created_event_seq,
+                            n.last_activated_event_seq,
+                            n.sleep_cycles_survived,
+                            n.created_at,
+                            n.updated_at,
+                        ),
+                    )
+
+                for s in state.node_sources:
+                    conn.execute(
+                        """
+                        INSERT INTO node_sources (node_id, event_id, evidence_quote, added_at)
+                        VALUES (?, ?, ?, ?)
+                        """,
+                        (s.node_id, s.event_id, s.evidence_quote, s.added_at),
+                    )
+
+                for t in state.triggers:
+                    conn.execute(
+                        """
+                        INSERT INTO triggers (
+                            node_id, raw_phrase, normalized_phrase, lemmatized_phrase,
+                            trigger_kind, weight, created_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            t.node_id,
+                            t.raw_phrase,
+                            t.normalized_phrase,
+                            t.lemmatized_phrase,
+                            t.trigger_kind,
+                            t.weight,
+                            t.created_at,
+                        ),
+                    )
+
+                for e in state.edges:
+                    conn.execute(
+                        """
+                        INSERT INTO edges (
+                            src_id, dst_id, relation_type, prior_weight,
+                            co_activation_count, transition_count, trust_tier,
+                            source_event_id, evidence_quote, status,
+                            last_co_activated_seq, created_at, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            e.src_id,
+                            e.dst_id,
+                            e.relation_type,
+                            e.prior_weight,
+                            e.co_activation_count,
+                            e.transition_count,
+                            e.trust_tier,
+                            e.source_event_id,
+                            e.evidence_quote,
+                            e.status,
+                            e.last_co_activated_seq,
+                            e.created_at,
+                            e.updated_at,
+                        ),
+                    )
+
+                for dp in state.distinct_pairs:
+                    conn.execute(
+                        """
+                        INSERT INTO distinct_pairs (node_a, node_b, reason, created_at)
+                        VALUES (?, ?, ?, ?)
+                        """,
+                        (dp.node_a, dp.node_b, dp.reason, dp.created_at),
+                    )
+
+                for a in state.node_activations:
+                    conn.execute(
+                        """
+                        INSERT INTO node_activations (
+                            node_id, event_seq, event_id, activation_kind, created_at
+                        ) VALUES (?, ?, ?, ?, ?)
+                        """,
+                        (a.node_id, a.event_seq, a.event_id, a.activation_kind, a.created_at),
+                    )
+
+                for c in state.conflicts:
+                    conn.execute(
+                        """
+                        INSERT INTO conflicts (
+                            conflict_id, node_a_id, node_b_id, source_event_id,
+                            conflict_type, fingerprint, status, description,
+                            proposed_payload_json, resolution_note, created_at, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            c.conflict_id,
+                            c.node_a_id,
+                            c.node_b_id,
+                            c.source_event_id,
+                            c.conflict_type,
+                            c.fingerprint,
+                            c.status,
+                            c.description,
+                            c.proposed_payload_json,
+                            c.resolution_note,
+                            c.created_at,
+                            c.updated_at,
+                        ),
+                    )
+
+                # Rebuild derived nodes_fts for active nodes + recompute decay_score cache
+                active_rows = conn.execute(
+                    "SELECT node_id FROM nodes WHERE status = 'active' ORDER BY id ASC"
+                ).fetchall()
+                for row in active_rows:
+                    self._sync_node_fts(conn, str(row["node_id"]))
+                rebuilt_fts = len(active_rows)
+
+                self._recompute_all_decay_scores_in_tx(conn, forgetting_cfg=cfg)
+
+                # Mark rolled_back sleep_runs (never delete L2 audit rows!)
+                requeued_count = 0
+                if rolled_back_run_ids:
+                    ph = ",".join("?" for _ in rolled_back_run_ids)
+                    conn.execute(
+                        f"""
+                        UPDATE sleep_runs
+                        SET status = 'rolled_back'
+                        WHERE sleep_run_id IN ({ph})
+                          AND status IN ('committed', 'no_op')
+                        """,
+                        list(rolled_back_run_ids),
+                    )
+                    if requeue_events:
+                        cur = conn.execute(
+                            f"""
+                            UPDATE events
+                            SET sleep_status = 'pending',
+                                sleep_run_id = NULL,
+                                processed_at = NULL
+                            WHERE sleep_run_id IN ({ph})
+                              AND sleep_status = 'processed'
+                            """,
+                            list(rolled_back_run_ids),
+                        )
+                        requeued_count += int(cur.rowcount)
+
+                if batch_requeue_event_ids:
+                    ph_b = ",".join("?" for _ in batch_requeue_event_ids)
+                    cur_b = conn.execute(
+                        f"""
+                        UPDATE events
+                        SET sleep_status = 'pending',
+                            sleep_run_id = NULL,
+                            processed_at = NULL
+                        WHERE id IN ({ph_b})
+                          AND sleep_status = 'processed'
+                        """,
+                        list(batch_requeue_event_ids),
+                    )
+                    requeued_count += int(cur_b.rowcount)
+
+                if restore_sleep_cycle_count is not None:
+                    conn.execute(
+                        "UPDATE kv_state SET value = ?, updated_at = ? WHERE key = 'sleep_cycle_count'",
+                        (str(restore_sleep_cycle_count), now),
+                    )
+
+                return rebuilt_fts, requeued_count
+        except sqlite3.Error as exc:
+            raise StorageError(f"Failed to restore L1 snapshot: {exc}") from exc
+
+    # ------------------------------------------------------------------
+    # Stage 2: Manual L0 / node / conflict mutations (under caller's .lock)
+    # ------------------------------------------------------------------
+
+    def set_l0_candidate(self, node_id: str, reason: str) -> Node:
+        if not isinstance(reason, str) or not reason.strip():
+            raise ValidationError("reason must be a non-empty string")
+        now = _utc_now_iso()
+        try:
+            with self.write_transaction() as conn:
+                row = conn.execute(
+                    "SELECT * FROM nodes WHERE node_id = ?", (node_id,)
+                ).fetchone()
+                if row is None:
+                    raise EntityNotFoundError(f"Node not found: {node_id!r}")
+                if row["status"] != "active":
+                    raise ConflictStateError(f"Node {node_id!r} is not active")
+                if row["l0_status"] in ("pinned", "dismissed"):
+                    return _row_to_node(row)
+                conn.execute(
+                    """
+                    UPDATE nodes
+                    SET l0_status = 'candidate',
+                        l0_candidate_reason = ?,
+                        updated_at = ?
+                    WHERE node_id = ?
+                    """,
+                    (reason.strip(), now, node_id),
+                )
+                updated = conn.execute(
+                    "SELECT * FROM nodes WHERE node_id = ?", (node_id,)
+                ).fetchone()
+                assert updated is not None
+                return _row_to_node(updated)
+        except sqlite3.Error as exc:
+            raise StorageError(f"Failed to set L0 candidate on {node_id!r}: {exc}") from exc
+
+    def pin_node_l0(
+        self,
+        node_id: str,
+        *,
+        session_id: str = "manual_l0",
+        reason: str | None = None,
+    ) -> Node:
+        """Manually pin an active U/T/A node into L0, recording user l0_pin_action in L2 (§2.5)."""
+        now = _utc_now_iso()
+        try:
+            with self.write_transaction() as conn:
+                row = conn.execute(
+                    "SELECT * FROM nodes WHERE node_id = ?", (node_id,)
+                ).fetchone()
+                if row is None:
+                    raise EntityNotFoundError(f"Node not found: {node_id!r}")
+                if row["status"] != "active":
+                    raise ConflictStateError(
+                        f"Cannot pin inactive node {node_id!r} (status={row['status']})"
+                    )
+
+                seq_row = conn.execute(
+                    "SELECT value FROM kv_state WHERE key = 'event_seq'"
+                ).fetchone()
+                s_now = int(seq_row["value"]) if seq_row is not None else 0
+
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO sessions (
+                        session_id, title, source, created_at, updated_at, metadata_json
+                    ) VALUES (?, 'Manual L0 Actions', 'manual_l0', ?, ?, '{}')
+                    """,
+                    (session_id, now, now),
+                )
+                content = f"l0_pin_action:{node_id}" + (
+                    f" ({reason.strip()})" if reason and reason.strip() else ""
+                )
+                meta_json = _canonical_json({"action": "l0_pin_action", "node_id": node_id})
+                cur = conn.execute(
+                    """
+                    INSERT INTO events (
+                        session_id, event_seq, role, trust_tier, content,
+                        tool_name, tool_call_id, source, external_id,
+                        content_hash, sleep_status, sleep_run_id,
+                        processed_at, created_at, metadata_json
+                    ) VALUES (
+                        ?, ?, 'user', 'U', ?,
+                        NULL, NULL, 'l0_pin_action', NULL,
+                        ?, 'skipped', NULL,
+                        NULL, ?, ?
+                    )
+                    """,
+                    (session_id, s_now, content, _content_hash("user", content), now, meta_json),
+                )
+                pin_event_id = int(cur.lastrowid)
+                # Deliberately NOT indexed in events_fts (sleep_status == 'skipped')!
+
+                conn.execute(
+                    """
+                    UPDATE nodes
+                    SET l0_status = 'pinned',
+                        l0_pinned_event_id = ?,
+                        l0_candidate_reason = NULL,
+                        updated_at = ?
+                    WHERE node_id = ?
+                    """,
+                    (pin_event_id, now, node_id),
+                )
+
+                # Deduped user_pinned activation at s_now (does NOT increment activation_count!)
+                dup = conn.execute(
+                    """
+                    SELECT 1 FROM node_activations
+                    WHERE node_id = ? AND event_seq = ? AND activation_kind = 'user_pinned'
+                    LIMIT 1
+                    """,
+                    (node_id, s_now),
+                ).fetchone()
+                if dup is None:
+                    conn.execute(
+                        """
+                        INSERT INTO node_activations (
+                            node_id, event_seq, event_id, activation_kind, created_at
+                        ) VALUES (?, ?, ?, 'user_pinned', ?)
+                        """,
+                        (node_id, s_now, pin_event_id, now),
+                    )
+
+                updated = conn.execute(
+                    "SELECT * FROM nodes WHERE node_id = ?", (node_id,)
+                ).fetchone()
+                assert updated is not None
+                return _row_to_node(updated)
+        except sqlite3.Error as exc:
+            raise StorageError(f"Failed to pin node {node_id!r} to L0: {exc}") from exc
+
+    def unpin_node_l0(self, node_id: str, *, dismiss: bool = False) -> Node:
+        now = _utc_now_iso()
+        new_status = "dismissed" if dismiss else "none"
+        try:
+            with self.write_transaction() as conn:
+                row = conn.execute(
+                    "SELECT * FROM nodes WHERE node_id = ?", (node_id,)
+                ).fetchone()
+                if row is None:
+                    raise EntityNotFoundError(f"Node not found: {node_id!r}")
+                conn.execute(
+                    """
+                    UPDATE nodes
+                    SET l0_status = ?,
+                        l0_pinned_event_id = NULL,
+                        l0_candidate_reason = NULL,
+                        updated_at = ?
+                    WHERE node_id = ?
+                    """,
+                    (new_status, now, node_id),
+                )
+                updated = conn.execute(
+                    "SELECT * FROM nodes WHERE node_id = ?", (node_id,)
+                ).fetchone()
+                assert updated is not None
+                return _row_to_node(updated)
+        except sqlite3.Error as exc:
+            raise StorageError(f"Failed to unpin node {node_id!r}: {exc}") from exc
+
+    def dismiss_l0_candidate(self, node_id: str) -> Node:
+        now = _utc_now_iso()
+        try:
+            with self.write_transaction() as conn:
+                row = conn.execute(
+                    "SELECT * FROM nodes WHERE node_id = ?", (node_id,)
+                ).fetchone()
+                if row is None:
+                    raise EntityNotFoundError(f"Node not found: {node_id!r}")
+                if row["l0_status"] == "pinned":
+                    raise ConflictStateError(
+                        f"Node {node_id!r} is pinned in L0; use unpin_node_l0(..., dismiss=True)"
+                    )
+                conn.execute(
+                    """
+                    UPDATE nodes
+                    SET l0_status = 'dismissed',
+                        l0_candidate_reason = NULL,
+                        updated_at = ?
+                    WHERE node_id = ?
+                    """,
+                    (now, node_id),
+                )
+                updated = conn.execute(
+                    "SELECT * FROM nodes WHERE node_id = ?", (node_id,)
+                ).fetchone()
+                assert updated is not None
+                return _row_to_node(updated)
+        except sqlite3.Error as exc:
+            raise StorageError(f"Failed to dismiss L0 candidate {node_id!r}: {exc}") from exc
+
+    def set_node_eviction_protected(self, node_id: str, protected: bool) -> Node:
+        now = _utc_now_iso()
+        try:
+            with self.write_transaction() as conn:
+                row = conn.execute(
+                    "SELECT * FROM nodes WHERE node_id = ?", (node_id,)
+                ).fetchone()
+                if row is None:
+                    raise EntityNotFoundError(f"Node not found: {node_id!r}")
+                conn.execute(
+                    "UPDATE nodes SET is_eviction_protected = ?, updated_at = ? WHERE node_id = ?",
+                    (1 if protected else 0, now, node_id),
+                )
+                updated = conn.execute(
+                    "SELECT * FROM nodes WHERE node_id = ?", (node_id,)
+                ).fetchone()
+                assert updated is not None
+                return _row_to_node(updated)
+        except sqlite3.Error as exc:
+            raise StorageError(f"Failed to update protection for {node_id!r}: {exc}") from exc
+
+    def restore_archived_node(
+        self,
+        node_id: str,
+        *,
+        forgetting_cfg: ForgettingConfig | None = None,
+    ) -> Node:
+        """Restore archived -> active, re-index FTS5, log manual_restore, recompute decay_score (§5.3)."""
+        cfg = forgetting_cfg or ForgettingConfig()
+        now = _utc_now_iso()
+        try:
+            with self.write_transaction() as conn:
+                row = conn.execute(
+                    "SELECT * FROM nodes WHERE node_id = ?", (node_id,)
+                ).fetchone()
+                if row is None:
+                    raise EntityNotFoundError(f"Node not found: {node_id!r}")
+                if row["status"] != "archived":
+                    raise ConflictStateError(
+                        f"Only archived nodes can be restored; {node_id!r} has status={row['status']!r}"
+                    )
+
+                seq_row = conn.execute(
+                    "SELECT value FROM kv_state WHERE key = 'event_seq'"
+                ).fetchone()
+                s_now = int(seq_row["value"]) if seq_row is not None else 0
+
+                conn.execute(
+                    """
+                    UPDATE nodes
+                    SET status = 'active',
+                        sleep_cycles_survived = 0,
+                        updated_at = ?
+                    WHERE node_id = ?
+                    """,
+                    (now, node_id),
+                )
+                self._sync_node_fts(conn, node_id)
+
+                # Deduped manual_restore at s_now without inflating activation_count!
+                dup = conn.execute(
+                    """
+                    SELECT 1 FROM node_activations
+                    WHERE node_id = ? AND event_seq = ? AND activation_kind = 'manual_restore'
+                    LIMIT 1
+                    """,
+                    (node_id, s_now),
+                ).fetchone()
+                if dup is None:
+                    conn.execute(
+                        """
+                        INSERT INTO node_activations (
+                            node_id, event_seq, event_id, activation_kind, created_at
+                        ) VALUES (?, ?, NULL, 'manual_restore', ?)
+                        """,
+                        (node_id, s_now, now),
+                    )
+
+                # Recompute nodes.decay_score immediately in the same transaction
+                restored_row = conn.execute(
+                    "SELECT * FROM nodes WHERE node_id = ?", (node_id,)
+                ).fetchone()
+                assert restored_row is not None
+                restored_node = _row_to_node(restored_row)
+                active_nodes = [
+                    _row_to_node(r)
+                    for r in conn.execute("SELECT * FROM nodes WHERE status = 'active'").fetchall()
+                ]
+                active_edges = [
+                    _row_to_edge(r)
+                    for r in conn.execute("SELECT * FROM edges WHERE status = 'active'").fetchall()
+                ]
+                bridges = compute_bridge_node_ids(active_nodes, active_edges)
+                acts = [
+                    _row_to_node_activation(r)
+                    for r in conn.execute(
+                        "SELECT * FROM node_activations WHERE node_id = ?", (node_id,)
+                    ).fetchall()
+                ]
+                _, freshness = compute_node_freshness(
+                    restored_node,
+                    acts,
+                    s_now=s_now,
+                    is_bridge=(node_id in bridges),
+                    cfg=cfg,
+                )
+                conn.execute(
+                    "UPDATE nodes SET decay_score = ? WHERE node_id = ?",
+                    (freshness, node_id),
+                )
+                final_row = conn.execute(
+                    "SELECT * FROM nodes WHERE node_id = ?", (node_id,)
+                ).fetchone()
+                assert final_row is not None
+                return _row_to_node(final_row)
+        except sqlite3.Error as exc:
+            raise StorageError(f"Failed to restore archived node {node_id!r}: {exc}") from exc
+
+    # ------------------------------------------------------------------
+    # Stage 2: Conflicts & atomic merge/upsert primitives (§3.4, §3.5)
+    # ------------------------------------------------------------------
+
+    def list_conflicts(self, status: str | None = "open") -> list[Conflict]:
+        if status is not None:
+            rows = self.conn.execute(
+                "SELECT * FROM conflicts WHERE status = ? ORDER BY created_at ASC, conflict_id ASC",
+                (status,),
+            ).fetchall()
+        else:
+            rows = self.conn.execute(
+                "SELECT * FROM conflicts ORDER BY created_at ASC, conflict_id ASC"
+            ).fetchall()
+        return [_row_to_conflict(r) for r in rows]
+
+    def get_conflict(self, conflict_id: str) -> Conflict | None:
+        row = self.conn.execute(
+            "SELECT * FROM conflicts WHERE conflict_id = ?", (conflict_id,)
+        ).fetchone()
+        return _row_to_conflict(row) if row is not None else None
+
+    def dismiss_conflict(
+        self, conflict_id: str, *, note: str | None = None
+    ) -> Conflict:
+        """Dismiss an open conflict; for ambiguous_merge atomically records distinct_pairs (§3.5)."""
+        now = _utc_now_iso()
+        try:
+            with self.write_transaction() as conn:
+                row = conn.execute(
+                    "SELECT * FROM conflicts WHERE conflict_id = ?", (conflict_id,)
+                ).fetchone()
+                if row is None:
+                    raise EntityNotFoundError(f"Conflict not found: {conflict_id!r}")
+                if row["status"] != "open":
+                    raise ConflictStateError(
+                        f"Conflict {conflict_id!r} is already {row['status']!r}"
+                    )
+
+                conn.execute(
+                    """
+                    UPDATE conflicts
+                    SET status = 'dismissed',
+                        resolution_note = ?,
+                        updated_at = ?
+                    WHERE conflict_id = ?
+                    """,
+                    (note, now, conflict_id),
+                )
+                if row["conflict_type"] == "ambiguous_merge" and row["node_b_id"] is not None:
+                    a_id = str(row["node_a_id"])
+                    b_id = str(row["node_b_id"])
+                    ca, cb = (a_id, b_id) if a_id < b_id else (b_id, a_id)
+                    reason = (
+                        note.strip()
+                        if isinstance(note, str) and note.strip()
+                        else f"dismissed ambiguous_merge conflict {conflict_id}"
+                    )
+                    conn.execute(
+                        """
+                        INSERT OR IGNORE INTO distinct_pairs (node_a, node_b, reason, created_at)
+                        VALUES (?, ?, ?, ?)
+                        """,
+                        (ca, cb, reason, now),
+                    )
+                updated = conn.execute(
+                    "SELECT * FROM conflicts WHERE conflict_id = ?", (conflict_id,)
+                ).fetchone()
+                assert updated is not None
+                return _row_to_conflict(updated)
+        except sqlite3.Error as exc:
+            raise StorageError(f"Failed to dismiss conflict {conflict_id!r}: {exc}") from exc
+
+    def _upsert_edge_in_tx(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        src_id: str,
+        dst_id: str,
+        relation_type: str,
+        prior_weight: float,
+        trust_tier: str,
+        source_event_id: int | None,
+        evidence_quote: str | None,
+        now: str,
+        force_reactivate: bool = False,
+    ) -> bool:
+        """Deterministic edge upsert preserving counters and monotonic Trust Ring (H2.4).
+
+        Returns True iff the edges table was actually inserted or updated.
+        """
+        existing = conn.execute(
+            "SELECT * FROM edges WHERE src_id = ? AND dst_id = ? AND relation_type = ?",
+            (src_id, dst_id, relation_type),
+        ).fetchone()
+        if existing is None:
+            conn.execute(
+                """
+                INSERT INTO edges (
+                    src_id, dst_id, relation_type, prior_weight,
+                    co_activation_count, transition_count, trust_tier,
+                    source_event_id, evidence_quote, status,
+                    last_co_activated_seq, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, 0, 0, ?, ?, ?, 'active', NULL, ?, ?)
+                """,
+                (
+                    src_id,
+                    dst_id,
+                    relation_type,
+                    prior_weight,
+                    trust_tier,
+                    source_event_id,
+                    evidence_quote,
+                    now,
+                    now,
+                ),
+            )
+            return True
+
+        ex_rank = TRUST_RANK[existing["trust_tier"]]
+        op_rank = TRUST_RANK[trust_tier]  # type: ignore[index]
+        if existing["status"] == "deprecated":
+            if op_rank < ex_rank and not force_reactivate:
+                raise StorageError(
+                    f"Cannot reactivate deprecated edge ({src_id}, {dst_id}, {relation_type}) "
+                    f"of tier {existing['trust_tier']} with lower tier {trust_tier}"
+                )
+            new_tier = existing["trust_tier"] if ex_rank >= op_rank else trust_tier
+            conn.execute(
+                """
+                UPDATE edges
+                SET status = 'active',
+                    trust_tier = ?,
+                    prior_weight = ?,
+                    source_event_id = COALESCE(?, source_event_id),
+                    evidence_quote = COALESCE(NULLIF(?, ''), evidence_quote),
+                    updated_at = ?
+                WHERE src_id = ? AND dst_id = ? AND relation_type = ?
+                """,
+                (
+                    new_tier,
+                    prior_weight,
+                    source_event_id,
+                    evidence_quote,
+                    now,
+                    src_id,
+                    dst_id,
+                    relation_type,
+                ),
+            )
+            return True
+
+        # existing["status"] == "active"
+        if op_rank < ex_rank:
+            return False  # Safe no-op: never downgrade or overwrite higher-rank edge
+        if op_rank == ex_rank:
+            new_weight = max(float(existing["prior_weight"]), float(prior_weight))
+            new_src_eid = (
+                existing["source_event_id"]
+                if existing["source_event_id"] is not None
+                else source_event_id
+            )
+            new_quote = (
+                existing["evidence_quote"]
+                if existing["evidence_quote"]
+                else evidence_quote
+            )
+            changed = (
+                new_weight != float(existing["prior_weight"])
+                or new_src_eid != existing["source_event_id"]
+                or new_quote != existing["evidence_quote"]
+            )
+            if changed:
+                conn.execute(
+                    """
+                    UPDATE edges
+                    SET prior_weight = ?,
+                        source_event_id = ?,
+                        evidence_quote = ?,
+                        updated_at = ?
+                    WHERE src_id = ? AND dst_id = ? AND relation_type = ?
+                    """,
+                    (
+                        new_weight,
+                        new_src_eid,
+                        new_quote,
+                        now,
+                        src_id,
+                        dst_id,
+                        relation_type,
+                    ),
+                )
+            return changed
+
+        # Strictly higher rank promotes trust_tier while preserving counters & created_at
+        conn.execute(
+            """
+            UPDATE edges
+            SET trust_tier = ?,
+                prior_weight = ?,
+                source_event_id = ?,
+                evidence_quote = ?,
+                updated_at = ?
+            WHERE src_id = ? AND dst_id = ? AND relation_type = ?
+            """,
+            (
+                trust_tier,
+                prior_weight,
+                source_event_id,
+                evidence_quote,
+                now,
+                src_id,
+                dst_id,
+                relation_type,
+            ),
+        )
+        return True
+
+    def _execute_merge_nodes_in_tx(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        keep_id: str,
+        drop_id: str,
+        merged_title: str | None,
+        merged_n1_full: str | None,
+        merged_rationale: str | None,
+        add_triggers: Sequence[str],
+        sources: Sequence[Mapping[str, Any]],
+        texts_frozen: bool,
+        now: str,
+        allow_l0_merge: bool = False,
+        exclude_conflict_id: str | None = None,
+    ) -> None:
+        """Execute merge_nodes(keep_id, drop_id) enforcing ALL §3.4 п. 9 invariants."""
+        keep_row = conn.execute(
+            "SELECT * FROM nodes WHERE node_id = ?", (keep_id,)
+        ).fetchone()
+        drop_row = conn.execute(
+            "SELECT * FROM nodes WHERE node_id = ?", (drop_id,)
+        ).fetchone()
+        if keep_row is None or drop_row is None:
+            raise EntityNotFoundError(f"merge_nodes missing node ({keep_id!r}, {drop_id!r})")
+        if keep_row["status"] != "active" or drop_row["status"] != "active":
+            raise ConflictStateError(
+                f"Both keep_id={keep_id!r} and drop_id={drop_id!r} must be active"
+            )
+
+        # (a) Transfer triggers & node_sources
+        drop_trigs = conn.execute(
+            "SELECT * FROM triggers WHERE node_id = ?", (drop_id,)
+        ).fetchall()
+        for tr in drop_trigs:
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO triggers (
+                    node_id, raw_phrase, normalized_phrase, lemmatized_phrase,
+                    trigger_kind, weight, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    keep_id,
+                    tr["raw_phrase"],
+                    tr["normalized_phrase"],
+                    tr["lemmatized_phrase"],
+                    tr["trigger_kind"],
+                    tr["weight"],
+                    tr["created_at"],
+                ),
+            )
+        for raw_phrase in add_triggers:
+            norm = self._analyzer.normalize_phrase(raw_phrase)
+            lem = self._analyzer.lemmatize_phrase(raw_phrase)
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO triggers (
+                    node_id, raw_phrase, normalized_phrase, lemmatized_phrase,
+                    trigger_kind, weight, created_at
+                ) VALUES (?, ?, ?, ?, 'alias', 1.0, ?)
+                """,
+                (keep_id, raw_phrase, norm, lem, now),
+            )
+
+        drop_srcs = conn.execute(
+            "SELECT * FROM node_sources WHERE node_id = ?", (drop_id,)
+        ).fetchall()
+        for src in drop_srcs:
+            conn.execute(
+                """
+                INSERT INTO node_sources (node_id, event_id, evidence_quote, added_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(node_id, event_id) DO UPDATE SET
+                    evidence_quote = COALESCE(NULLIF(node_sources.evidence_quote, ''), excluded.evidence_quote)
+                """,
+                (keep_id, src["event_id"], src["evidence_quote"], src["added_at"]),
+            )
+        for src in sources:
+            conn.execute(
+                """
+                INSERT INTO node_sources (node_id, event_id, evidence_quote, added_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(node_id, event_id) DO UPDATE SET
+                    evidence_quote = COALESCE(NULLIF(node_sources.evidence_quote, ''), excluded.evidence_quote)
+                """,
+                (keep_id, int(src["event_id"]), src.get("quote"), now),
+            )
+
+        # (b) Transfer & deduplicate node_activations, recompute activation_count, keep created_event_seq
+        keep_acts = conn.execute(
+            "SELECT * FROM node_activations WHERE node_id = ?", (keep_id,)
+        ).fetchall()
+        drop_acts = conn.execute(
+            "SELECT * FROM node_activations WHERE node_id = ?", (drop_id,)
+        ).fetchall()
+
+        conscious_by_seq: dict[int, sqlite3.Row] = {}
+        single_kind_by_key: dict[tuple[int, str], sqlite3.Row] = {}
+        other_acts: list[sqlite3.Row] = []
+
+        for act in (*keep_acts, *drop_acts):
+            kind = str(act["activation_kind"])
+            seq = int(act["event_seq"])
+            if kind in _CONSCIOUS_ACTIVATION_KINDS:
+                prev = conscious_by_seq.get(seq)
+                # Priority: expand_node > used_in_answer
+                if prev is None or (
+                    prev["activation_kind"] != "expand_node" and kind == "expand_node"
+                ):
+                    conscious_by_seq[seq] = act
+            elif kind in _SINGLE_PER_KIND_ACTIVATION_KINDS:
+                if (seq, kind) not in single_kind_by_key:
+                    single_kind_by_key[(seq, kind)] = act
+            else:
+                if act["node_id"] == keep_id:
+                    other_acts.append(act)
+
+        conn.execute(
+            "DELETE FROM node_activations WHERE node_id IN (?, ?)", (keep_id, drop_id)
+        )
+        for act in (
+            *conscious_by_seq.values(),
+            *single_kind_by_key.values(),
+            *other_acts,
+        ):
+            conn.execute(
+                """
+                INSERT INTO node_activations (
+                    node_id, event_seq, event_id, activation_kind, created_at
+                ) VALUES (?, ?, ?, ?, ?)
+                """,
+                (
+                    keep_id,
+                    int(act["event_seq"]),
+                    act["event_id"],
+                    act["activation_kind"],
+                    act["created_at"],
+                ),
+            )
+
+        recomputed_act_count = len(conscious_by_seq)
+        new_last_act_seq = _null_safe_max(
+            int(keep_row["last_activated_event_seq"]),
+            int(drop_row["last_activated_event_seq"]),
+        )
+        assert new_last_act_seq is not None
+
+        # (c) Transfer distinct_pairs (re-canonicalized INSERT OR IGNORE + DELETE drop_id rows, H3.2)
+        dp_rows = conn.execute(
+            "SELECT * FROM distinct_pairs WHERE node_a = ? OR node_b = ?",
+            (drop_id, drop_id),
+        ).fetchall()
+        for dp in dp_rows:
+            other = str(dp["node_b"]) if str(dp["node_a"]) == drop_id else str(dp["node_a"])
+            if other == keep_id:
+                continue
+            ca, cb = (keep_id, other) if keep_id < other else (other, keep_id)
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO distinct_pairs (node_a, node_b, reason, created_at)
+                VALUES (?, ?, ?, ?)
+                """,
+                (ca, cb, dp["reason"], dp["created_at"]),
+            )
+        conn.execute(
+            "DELETE FROM distinct_pairs WHERE node_a = ? OR node_b = ?",
+            (drop_id, drop_id),
+        )
+
+        # (d) Delete direct keep <-> drop edges in BOTH directions BEFORE re-pointing!
+        conn.execute(
+            """
+            DELETE FROM edges
+            WHERE (src_id = ? AND dst_id = ?) OR (src_id = ? AND dst_id = ?)
+            """,
+            (keep_id, drop_id, drop_id, keep_id),
+        )
+        drop_edges = conn.execute(
+            "SELECT * FROM edges WHERE src_id = ? OR dst_id = ?", (drop_id, drop_id)
+        ).fetchall()
+        conn.execute(
+            "DELETE FROM edges WHERE src_id = ? OR dst_id = ?", (drop_id, drop_id)
+        )
+        for de in drop_edges:
+            new_src = keep_id if str(de["src_id"]) == drop_id else str(de["src_id"])
+            new_dst = keep_id if str(de["dst_id"]) == drop_id else str(de["dst_id"])
+            if new_src == new_dst:
+                continue
+            rel = str(de["relation_type"])
+            existing_e = conn.execute(
+                "SELECT * FROM edges WHERE src_id = ? AND dst_id = ? AND relation_type = ?",
+                (new_src, new_dst, rel),
+            ).fetchone()
+            if existing_e is None:
+                conn.execute(
+                    """
+                    INSERT INTO edges (
+                        src_id, dst_id, relation_type, prior_weight,
+                        co_activation_count, transition_count, trust_tier,
+                        source_event_id, evidence_quote, status,
+                        last_co_activated_seq, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        new_src,
+                        new_dst,
+                        rel,
+                        float(de["prior_weight"]),
+                        int(de["co_activation_count"]),
+                        int(de["transition_count"]),
+                        de["trust_tier"],
+                        de["source_event_id"],
+                        de["evidence_quote"],
+                        de["status"],
+                        de["last_co_activated_seq"],
+                        de["created_at"],
+                        now,
+                    ),
+                )
+            else:
+                sum_co = int(existing_e["co_activation_count"]) + int(de["co_activation_count"])
+                sum_tr = int(existing_e["transition_count"]) + int(de["transition_count"])
+                max_pw = max(float(existing_e["prior_weight"]), float(de["prior_weight"]))
+                max_seq = _null_safe_max(
+                    existing_e["last_co_activated_seq"], de["last_co_activated_seq"]
+                )
+                ex_active = existing_e["status"] == "active"
+                de_active = de["status"] == "active"
+                if ex_active and not de_active:
+                    final_status = "active"
+                    final_tier = existing_e["trust_tier"]
+                    final_src_eid = existing_e["source_event_id"]
+                    final_quote = existing_e["evidence_quote"]
+                elif de_active and not ex_active:
+                    final_status = "active"
+                    final_tier = de["trust_tier"]
+                    final_src_eid = de["source_event_id"]
+                    final_quote = de["evidence_quote"]
+                else:
+                    final_status = "active" if ex_active else "deprecated"
+                    if TRUST_RANK[de["trust_tier"]] > TRUST_RANK[existing_e["trust_tier"]]:
+                        final_tier = de["trust_tier"]
+                        final_src_eid = de["source_event_id"]
+                        final_quote = de["evidence_quote"]
+                    else:
+                        final_tier = existing_e["trust_tier"]
+                        final_src_eid = existing_e["source_event_id"] or de["source_event_id"]
+                        final_quote = existing_e["evidence_quote"] or de["evidence_quote"]
+
+                conn.execute(
+                    """
+                    UPDATE edges
+                    SET prior_weight = ?,
+                        co_activation_count = ?,
+                        transition_count = ?,
+                        trust_tier = ?,
+                        source_event_id = ?,
+                        evidence_quote = ?,
+                        status = ?,
+                        last_co_activated_seq = ?,
+                        updated_at = ?
+                    WHERE src_id = ? AND dst_id = ? AND relation_type = ?
+                    """,
+                    (
+                        max_pw,
+                        sum_co,
+                        sum_tr,
+                        final_tier,
+                        final_src_eid,
+                        final_quote,
+                        final_status,
+                        max_seq,
+                        now,
+                        new_src,
+                        new_dst,
+                        rel,
+                    ),
+                )
+
+        # (e) Update keep_id & mark drop_id as merged (with L0 rules!)
+        keep_tier = (
+            keep_row["trust_tier"]
+            if TRUST_RANK[keep_row["trust_tier"]] >= TRUST_RANK[drop_row["trust_tier"]]
+            else drop_row["trust_tier"]
+        )
+        keep_l0_status = keep_row["l0_status"]
+        keep_l0_event_id = keep_row["l0_pinned_event_id"]
+        keep_l0_reason = keep_row["l0_candidate_reason"]
+        if allow_l0_merge and drop_row["l0_status"] == "pinned" and keep_l0_status != "pinned":
+            keep_l0_status = "pinned"
+            keep_l0_event_id = drop_row["l0_pinned_event_id"]
+            keep_l0_reason = None
+
+        final_title = keep_row["title"]
+        final_n1 = keep_row["n1_full"]
+        final_rationale = keep_row["rationale"]
+        if not texts_frozen:
+            if merged_title is not None:
+                final_title = merged_title
+            if merged_n1_full is not None:
+                final_n1 = merged_n1_full
+            if merged_rationale is not None:
+                final_rationale = merged_rationale
+
+        conn.execute(
+            """
+            UPDATE nodes
+            SET title = ?,
+                n1_full = ?,
+                rationale = ?,
+                trust_tier = ?,
+                l0_status = ?,
+                l0_pinned_event_id = ?,
+                l0_candidate_reason = ?,
+                activation_count = ?,
+                last_activated_event_seq = ?,
+                updated_at = ?
+            WHERE node_id = ?
+            """,
+            (
+                final_title,
+                final_n1,
+                final_rationale,
+                keep_tier,
+                keep_l0_status,
+                keep_l0_event_id,
+                keep_l0_reason,
+                recomputed_act_count,
+                new_last_act_seq,
+                now,
+                keep_id,
+            ),
+        )
+
+        # Drop node: status='merged', merged_into_node_id=keep_id, clear L0 fields
+        conn.execute(
+            """
+            UPDATE nodes
+            SET status = 'merged',
+                merged_into_node_id = ?,
+                l0_status = 'none',
+                l0_candidate_reason = NULL,
+                l0_pinned_event_id = NULL,
+                updated_at = ?
+            WHERE node_id = ?
+            """,
+            (keep_id, now, drop_id),
+        )
+
+        # Auto-close remaining open conflicts on drop_id WITHOUT writing distinct_pairs!
+        close_note = f"auto_closed:merged_into:{keep_id}"
+        if exclude_conflict_id is not None:
+            conn.execute(
+                """
+                UPDATE conflicts
+                SET status = 'resolved',
+                    resolution_note = ?,
+                    updated_at = ?
+                WHERE status = 'open'
+                  AND conflict_id != ?
+                  AND (node_a_id = ? OR node_b_id = ?)
+                """,
+                (close_note, now, exclude_conflict_id, drop_id, drop_id),
+            )
+        else:
+            conn.execute(
+                """
+                UPDATE conflicts
+                SET status = 'resolved',
+                    resolution_note = ?,
+                    updated_at = ?
+                WHERE status = 'open'
+                  AND (node_a_id = ? OR node_b_id = ?)
+                """,
+                (close_note, now, drop_id, drop_id),
+            )
+
+        # (f) Remove drop_id from nodes_fts and re-index keep_id
+        self._sync_node_fts(conn, drop_id)
+        self._sync_node_fts(conn, keep_id)
+
+    def resolve_conflict(
+        self,
+        conflict_id: str,
+        *,
+        note: str | None = None,
+        compression_cfg: CompressionConfig | None = None,
+        forgetting_cfg: ForgettingConfig | None = None,
+    ) -> Conflict:
+        """Manually approve & apply a deferred BLOCK_BY_TRUST / AMBIGUOUS_MERGE conflict.
+
+        Verifies that ALL target nodes still have status='active' before mutating L1;
+        otherwise raises ConflictStateError with a hint to run `dismiss` (§3.4/3.5/7.3).
+        """
+        comp_cfg = compression_cfg or CompressionConfig()
+        now = _utc_now_iso()
+        try:
+            with self.write_transaction() as conn:
+                row = conn.execute(
+                    "SELECT * FROM conflicts WHERE conflict_id = ?", (conflict_id,)
+                ).fetchone()
+                if row is None:
+                    raise EntityNotFoundError(f"Conflict not found: {conflict_id!r}")
+                if row["status"] != "open":
+                    raise ConflictStateError(
+                        f"Conflict {conflict_id!r} is already {row['status']!r}"
+                    )
+
+                raw_payload = row["proposed_payload_json"]
+                if not raw_payload:
+                    # Simple contradiction conflict without executable mutation payload
+                    conn.execute(
+                        """
+                        UPDATE conflicts
+                        SET status = 'resolved', resolution_note = ?, updated_at = ?
+                        WHERE conflict_id = ?
+                        """,
+                        (note, now, conflict_id),
+                    )
+                    res_row = conn.execute(
+                        "SELECT * FROM conflicts WHERE conflict_id = ?", (conflict_id,)
+                    ).fetchone()
+                    assert res_row is not None
+                    return _row_to_conflict(res_row)
+
+                payload = json.loads(raw_payload)
+                op_type = payload.get("op_type")
+                op = payload.get("op", {})
+                q_draft = payload.get("quarantined_draft")
+                q_draft_id = q_draft.get("draft_id") if isinstance(q_draft, dict) else None
+
+                # Collect ALL target node IDs that MUST still be status == 'active'
+                target_ids: list[str] = [str(row["node_a_id"])]
+                if row["node_b_id"] is not None:
+                    target_ids.append(str(row["node_b_id"]))
+                for field_name in (
+                    "node_id",
+                    "old_node_id",
+                    "old_rejected_node_id",
+                    "keep_id",
+                    "drop_id",
+                    "src_id",
+                    "dst_id",
+                ):
+                    val = op.get(field_name)
+                    if isinstance(val, str) and val != q_draft_id:
+                        target_ids.append(val)
+
+                for nid in dict.fromkeys(target_ids):
+                    n_row = conn.execute(
+                        "SELECT status FROM nodes WHERE node_id = ?", (nid,)
+                    ).fetchone()
+                    if n_row is None or n_row["status"] != "active":
+                        st = n_row["status"] if n_row is not None else "missing"
+                        raise ConflictStateError(
+                            f"Target node {nid!r} is no longer active (status={st!r}); "
+                            f"run 'ai-memory conflicts dismiss {conflict_id}' instead."
+                        )
+
+                if op_type == "update_node":
+                    nid = str(op["node_id"])
+                    cur_node = conn.execute(
+                        "SELECT * FROM nodes WHERE node_id = ?", (nid,)
+                    ).fetchone()
+                    assert cur_node is not None
+                    eff_tier = op.get("effective_op_tier", cur_node["trust_tier"])
+                    new_tier = (
+                        cur_node["trust_tier"]
+                        if TRUST_RANK[cur_node["trust_tier"]] >= TRUST_RANK[eff_tier]
+                        else eff_tier
+                    )
+                    conn.execute(
+                        """
+                        UPDATE nodes
+                        SET title = COALESCE(?, title),
+                            n1_full = COALESCE(?, n1_full),
+                            rationale = COALESCE(?, rationale),
+                            epistemic_status = COALESCE(?, epistemic_status),
+                            cluster_id = COALESCE(?, cluster_id),
+                            trust_tier = ?,
+                            updated_at = ?
+                        WHERE node_id = ?
+                        """,
+                        (
+                            op.get("title"),
+                            op.get("n1_full"),
+                            op.get("rationale"),
+                            op.get("epistemic_status"),
+                            op.get("cluster_id"),
+                            new_tier,
+                            now,
+                            nid,
+                        ),
+                    )
+                    for trig_phrase in op.get("add_triggers", []):
+                        conn.execute(
+                            """
+                            INSERT OR IGNORE INTO triggers (
+                                node_id, raw_phrase, normalized_phrase, lemmatized_phrase,
+                                trigger_kind, weight, created_at
+                            ) VALUES (?, ?, ?, ?, 'alias', 1.0, ?)
+                            """,
+                            (
+                                nid,
+                                trig_phrase,
+                                self._analyzer.normalize_phrase(trig_phrase),
+                                self._analyzer.lemmatize_phrase(trig_phrase),
+                                now,
+                            ),
+                        )
+                    for src in op.get("sources", []):
+                        conn.execute(
+                            """
+                            INSERT INTO node_sources (
+                                node_id, event_id, evidence_quote, added_at
+                            ) VALUES (?, ?, ?, ?)
+                            ON CONFLICT(node_id, event_id) DO UPDATE SET
+                                evidence_quote = COALESCE(NULLIF(node_sources.evidence_quote, ''), excluded.evidence_quote)
+                            """,
+                            (nid, int(src["event_id"]), src.get("quote"), now),
+                        )
+                    self._sync_node_fts(conn, nid)
+
+                elif op_type in ("supersede_node", "reconsider_rejected"):
+                    if not isinstance(q_draft, dict):
+                        raise ConflictStateError(
+                            f"Conflict {conflict_id!r} missing quarantined_draft payload"
+                        )
+                    old_id = str(
+                        op["old_node_id"]
+                        if op_type == "supersede_node"
+                        else op["old_rejected_node_id"]
+                    )
+                    new_node_id = _new_node_id()
+                    title = str(q_draft["title"])
+                    n1_full = str(q_draft["n1_full"])
+                    n2_fb, beacon_fb = _deterministic_compression_fallback(
+                        title, n1_full, beacon_max_words=comp_cfg.beacon_max_words
+                    )
+                    created_seq = int(q_draft["created_event_seq"])
+                    l0_reason = payload.get("propose_l0_reason") or q_draft.get(
+                        "l0_candidate_reason"
+                    )
+                    l0_st = "candidate" if l0_reason else "none"
+                    conn.execute(
+                        """
+                        INSERT INTO nodes (
+                            node_id, node_type, title, beacon, n2_summary, n1_full,
+                            extra_levels_json, compression_profile, rationale,
+                            trust_tier, epistemic_status, status, merged_into_node_id,
+                            l0_status, l0_candidate_reason, l0_pinned_event_id,
+                            is_eviction_protected, cluster_id, activation_count,
+                            decay_score, created_event_seq, last_activated_event_seq,
+                            sleep_cycles_survived, created_at, updated_at
+                        ) VALUES (
+                            ?, ?, ?, ?, ?, ?,
+                            '{}', ?, ?,
+                            ?, ?, 'active', NULL,
+                            ?, ?, NULL,
+                            0, ?, 0,
+                            1.0, ?, ?,
+                            0, ?, ?
+                        )
+                        """,
+                        (
+                            new_node_id,
+                            q_draft["node_type"],
+                            title,
+                            beacon_fb,
+                            n2_fb,
+                            n1_full,
+                            comp_cfg.preset,
+                            q_draft.get("rationale"),
+                            q_draft["trust_tier"],
+                            q_draft.get("epistemic_status", "confirmed"),
+                            l0_st,
+                            l0_reason,
+                            q_draft.get("cluster_id"),
+                            created_seq,
+                            created_seq,
+                            now,
+                            now,
+                        ),
+                    )
+                    for src in q_draft.get("sources", []):
+                        conn.execute(
+                            """
+                            INSERT OR IGNORE INTO node_sources (
+                                node_id, event_id, evidence_quote, added_at
+                            ) VALUES (?, ?, ?, ?)
+                            """,
+                            (new_node_id, int(src["event_id"]), src.get("quote"), now),
+                        )
+                    for trig_phrase in q_draft.get("triggers", []):
+                        conn.execute(
+                            """
+                            INSERT OR IGNORE INTO triggers (
+                                node_id, raw_phrase, normalized_phrase, lemmatized_phrase,
+                                trigger_kind, weight, created_at
+                            ) VALUES (?, ?, ?, ?, 'alias', 1.0, ?)
+                            """,
+                            (
+                                new_node_id,
+                                trig_phrase,
+                                self._analyzer.normalize_phrase(trig_phrase),
+                                self._analyzer.lemmatize_phrase(trig_phrase),
+                                now,
+                            ),
+                        )
+                    self._sync_node_fts(conn, new_node_id)
+
+                    # Mark old node archived/reconsidered, clearing pinned/candidate (preserving dismissed!)
+                    old_row = conn.execute(
+                        "SELECT l0_status FROM nodes WHERE node_id = ?", (old_id,)
+                    ).fetchone()
+                    assert old_row is not None
+                    new_old_l0 = "dismissed" if old_row["l0_status"] == "dismissed" else "none"
+                    new_old_status = (
+                        "archived" if op_type == "supersede_node" else "reconsidered"
+                    )
+                    conn.execute(
+                        """
+                        UPDATE nodes
+                        SET status = ?,
+                            epistemic_status = 'superseded',
+                            l0_status = ?,
+                            l0_candidate_reason = NULL,
+                            l0_pinned_event_id = NULL,
+                            updated_at = ?
+                        WHERE node_id = ?
+                        """,
+                        (new_old_status, new_old_l0, now, old_id),
+                    )
+                    self._sync_node_fts(conn, old_id)
+
+                    op_sources = op.get("sources", [])
+                    self._upsert_edge_in_tx(
+                        conn,
+                        src_id=new_node_id,
+                        dst_id=old_id,
+                        relation_type="supersedes",
+                        prior_weight=0.5,
+                        trust_tier="U",
+                        source_event_id=int(op_sources[0]["event_id"]) if op_sources else None,
+                        evidence_quote=op_sources[0].get("quote") if op_sources else None,
+                        now=now,
+                        force_reactivate=True,
+                    )
+
+                    # Apply dependent edges attached to quarantined draft (skip if other end inactive)
+                    for dep_e in payload.get("dependent_edges", []):
+                        esrc = new_node_id if dep_e["src_id"] == q_draft_id else dep_e["src_id"]
+                        edst = new_node_id if dep_e["dst_id"] == q_draft_id else dep_e["dst_id"]
+                        other_end = edst if esrc == new_node_id else esrc
+                        other_row = conn.execute(
+                            "SELECT status FROM nodes WHERE node_id = ?", (other_end,)
+                        ).fetchone()
+                        if other_row is None or other_row["status"] != "active":
+                            continue
+                        self._upsert_edge_in_tx(
+                            conn,
+                            src_id=esrc,
+                            dst_id=edst,
+                            relation_type=dep_e["relation_type"],
+                            prior_weight=float(dep_e.get("prior_weight", 0.35)),
+                            trust_tier=dep_e.get("trust_tier", "U"),
+                            source_event_id=dep_e.get("source_event_id"),
+                            evidence_quote=dep_e.get("evidence_quote"),
+                            now=now,
+                            force_reactivate=True,
+                        )
+
+                elif op_type == "archive_node":
+                    nid = str(op["node_id"])
+                    cur_node = conn.execute(
+                        "SELECT l0_status FROM nodes WHERE node_id = ?", (nid,)
+                    ).fetchone()
+                    assert cur_node is not None
+                    new_l0 = "dismissed" if cur_node["l0_status"] == "dismissed" else "none"
+                    conn.execute(
+                        """
+                        UPDATE nodes
+                        SET status = 'archived',
+                            l0_status = ?,
+                            l0_candidate_reason = NULL,
+                            l0_pinned_event_id = NULL,
+                            updated_at = ?
+                        WHERE node_id = ?
+                        """,
+                        (new_l0, now, nid),
+                    )
+                    self._sync_node_fts(conn, nid)
+
+                elif op_type == "merge_nodes":
+                    self._execute_merge_nodes_in_tx(
+                        conn,
+                        keep_id=str(op["keep_id"]),
+                        drop_id=str(op["drop_id"]),
+                        merged_title=op.get("merged_title"),
+                        merged_n1_full=op.get("merged_n1_full"),
+                        merged_rationale=op.get("merged_rationale"),
+                        add_triggers=op.get("add_triggers", []),
+                        sources=op.get("sources", []),
+                        texts_frozen=False,  # Human explicitly approved the merge payload
+                        now=now,
+                        allow_l0_merge=True,
+                        exclude_conflict_id=conflict_id,
+                    )
+
+                elif op_type == "add_edge":
+                    self._upsert_edge_in_tx(
+                        conn,
+                        src_id=str(op["src_id"]),
+                        dst_id=str(op["dst_id"]),
+                        relation_type=str(op["relation_type"]),
+                        prior_weight=float(op.get("prior_weight", 0.35)),
+                        trust_tier="U",
+                        source_event_id=op.get("source_event_id"),
+                        evidence_quote=op.get("evidence_quote"),
+                        now=now,
+                        force_reactivate=True,
+                    )
+
+                elif op_type == "deprecate_edge":
+                    op_sources = op.get("sources", [])
+                    conn.execute(
+                        """
+                        UPDATE edges
+                        SET status = 'deprecated',
+                            trust_tier = 'U',
+                            source_event_id = COALESCE(?, source_event_id),
+                            evidence_quote = COALESCE(NULLIF(?, ''), evidence_quote),
+                            updated_at = ?
+                        WHERE src_id = ? AND dst_id = ? AND relation_type = ?
+                        """,
+                        (
+                            int(op_sources[0]["event_id"]) if op_sources else None,
+                            op_sources[0].get("quote") if op_sources else None,
+                            now,
+                            str(op["src_id"]),
+                            str(op["dst_id"]),
+                            str(op["relation_type"]),
+                        ),
+                    )
+
+                conn.execute(
+                    """
+                    UPDATE conflicts
+                    SET status = 'resolved',
+                        resolution_note = ?,
+                        updated_at = ?
+                    WHERE conflict_id = ?
+                    """,
+                    (note, now, conflict_id),
+                )
+                updated = conn.execute(
+                    "SELECT * FROM conflicts WHERE conflict_id = ?", (conflict_id,)
+                ).fetchone()
+                assert updated is not None
+                return _row_to_conflict(updated)
+        except sqlite3.Error as exc:
+            raise StorageError(f"Failed to resolve conflict {conflict_id!r}: {exc}") from exc
+
+    # ------------------------------------------------------------------
+    # Stage 2: Atomic Phase 4 L1 mutation engine (§6.2)
+    # ------------------------------------------------------------------
+
+    def apply_l1_mutations_atomic(
+        self,
+        *,
+        sleep_run_id: int,
+        batch_event_ids: Sequence[int],
+        phase0_used_items: Sequence[Mapping[str, Any]] = (),
+        add_nodes: Sequence[Mapping[str, Any]] = (),
+        update_nodes: Sequence[Mapping[str, Any]] = (),
+        supersede_nodes: Sequence[Mapping[str, Any]] = (),
+        reconsider_rejected: Sequence[Mapping[str, Any]] = (),
+        add_edges: Sequence[Mapping[str, Any]] = (),
+        deprecate_edges: Sequence[Mapping[str, Any]] = (),
+        archive_nodes: Sequence[Mapping[str, Any]] = (),
+        propose_l0_candidates: Sequence[Mapping[str, Any]] = (),
+        distinct_marks: Sequence[Mapping[str, Any]] = (),
+        merge_nodes_ops: Sequence[Mapping[str, Any]] = (),
+        compress_by_id: Mapping[str, Mapping[str, Any]] | None = None,
+        conflicts: Sequence[ConflictCandidate] = (),
+        run_forgetting: bool = False,
+        forgetting_cfg: ForgettingConfig | None = None,
+        series_created_node_ids: Sequence[str] = (),
+        series_l1_changed_before: bool = False,
+        report_extra: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Execute Phase 4 SQLite BEGIN IMMEDIATE commit keeping sleep_runs.status='running'."""
+        cfg = forgetting_cfg or ForgettingConfig()
+        compress_map = compress_by_id or {}
+        now = _utc_now_iso()
+        l1_changed = False
+        draft_to_real: dict[str, str] = {}
+        created_real_ids: list[str] = []
+        archived_u_nodes: tuple[str, ...] = ()
+        conflicts_added = 0
+
+        try:
+            with self.write_transaction() as conn:
+                # 1. Assign canonical n_<12hex> IDs for all non-quarantined drafts
+                for op in add_nodes:
+                    did = str(op["draft_id"])
+                    real_id = _new_node_id()
+                    draft_to_real[did] = real_id
+                    created_real_ids.append(real_id)
+
+                def _remap(nid: str) -> str:
+                    return draft_to_real.get(nid, nid)
+
+                # 2. Phase 0: record_used_in_answer (BEFORE dedup & forgetting)
+                by_turn_seq: dict[int, list[tuple[str, int]]] = defaultdict(list)
+                for item in phase0_used_items:
+                    by_turn_seq[int(item["event_seq"])].append(
+                        (str(item["node_id"]), int(item["assistant_event_id"]))
+                    )
+
+                for orig_seq, pairs in sorted(by_turn_seq.items()):
+                    online_rows = conn.execute(
+                        """
+                        SELECT DISTINCT node_id FROM node_activations
+                        WHERE event_seq = ?
+                          AND activation_kind IN ('expand_node', 'used_in_answer')
+                        """,
+                        (orig_seq,),
+                    ).fetchall()
+                    already_active = {str(r["node_id"]) for r in online_rows}
+                    newly_recorded: set[str] = set()
+
+                    for nid, asst_eid in pairs:
+                        if nid in already_active or nid in newly_recorded:
+                            continue
+                        n_exists = conn.execute(
+                            "SELECT 1 FROM nodes WHERE node_id = ? AND status = 'active'",
+                            (nid,),
+                        ).fetchone()
+                        if n_exists is None:
+                            continue
+                        conn.execute(
+                            """
+                            INSERT INTO node_activations (
+                                node_id, event_seq, event_id, activation_kind, created_at
+                            ) VALUES (?, ?, ?, 'used_in_answer', ?)
+                            """,
+                            (nid, orig_seq, asst_eid, now),
+                        )
+                        conn.execute(
+                            """
+                            UPDATE nodes
+                            SET activation_count = activation_count + 1,
+                                last_activated_event_seq = COALESCE(
+                                    MAX(last_activated_event_seq, ?),
+                                    last_activated_event_seq,
+                                    ?
+                                ),
+                                updated_at = ?
+                            WHERE node_id = ?
+                            """,
+                            (orig_seq, orig_seq, now, nid),
+                        )
+                        newly_recorded.add(nid)
+                        l1_changed = True
+
+                    # Update symmetric edges.co_activation_count strictly when >= 1 end is newly recorded!
+                    if newly_recorded:
+                        pool = sorted(already_active | newly_recorded)
+                        updated_edges: set[tuple[str, str, str]] = set()
+                        for i in range(len(pool)):
+                            for j in range(i + 1, len(pool)):
+                                u, v = pool[i], pool[j]
+                                if u not in newly_recorded and v not in newly_recorded:
+                                    continue
+                                edge_rows = conn.execute(
+                                    """
+                                    SELECT src_id, dst_id, relation_type, last_co_activated_seq
+                                    FROM edges
+                                    WHERE status = 'active'
+                                      AND ((src_id = ? AND dst_id = ?) OR (src_id = ? AND dst_id = ?))
+                                    """,
+                                    (u, v, v, u),
+                                ).fetchall()
+                                for er in edge_rows:
+                                    ek = (str(er["src_id"]), str(er["dst_id"]), str(er["relation_type"]))
+                                    if ek in updated_edges:
+                                        continue
+                                    updated_edges.add(ek)
+                                    new_co_seq = _null_safe_max(
+                                        er["last_co_activated_seq"], orig_seq
+                                    )
+                                    conn.execute(
+                                        """
+                                        UPDATE edges
+                                        SET co_activation_count = co_activation_count + 1,
+                                            last_co_activated_seq = ?,
+                                            updated_at = ?
+                                        WHERE src_id = ? AND dst_id = ? AND relation_type = ?
+                                        """,
+                                        (new_co_seq, now, ek[0], ek[1], ek[2]),
+                                    )
+
+                touched_fts_nodes: set[str] = set()
+
+                # 3. Phase 1: add_nodes (joined with CompressResult; created_event_seq = max(sources))
+                for op in add_nodes:
+                    did = str(op["draft_id"])
+                    real_id = draft_to_real[did]
+                    comp = compress_map.get(did)
+                    if comp is None:
+                        raise StorageError(f"Missing Phase 3 CompressResult for draft_id={did!r}")
+                    extra_json = _canonical_json(dict(comp.get("extra_levels") or {}))
+                    created_seq = int(op["created_event_seq"])
+                    conn.execute(
+                        """
+                        INSERT INTO nodes (
+                            node_id, node_type, title, beacon, n2_summary, n1_full,
+                            extra_levels_json, compression_profile, rationale,
+                            trust_tier, epistemic_status, status, merged_into_node_id,
+                            l0_status, l0_candidate_reason, l0_pinned_event_id,
+                            is_eviction_protected, cluster_id, activation_count,
+                            decay_score, created_event_seq, last_activated_event_seq,
+                            sleep_cycles_survived, created_at, updated_at
+                        ) VALUES (
+                            ?, ?, ?, ?, ?, ?,
+                            ?, ?, ?,
+                            ?, ?, 'active', NULL,
+                            ?, ?, NULL,
+                            0, ?, 0,
+                            1.0, ?, ?,
+                            0, ?, ?
+                        )
+                        """,
+                        (
+                            real_id,
+                            op["node_type"],
+                            op["title"],
+                            comp["beacon"],
+                            comp["n2_summary"],
+                            op["n1_full"],
+                            extra_json,
+                            comp.get("compression_profile", "default_k3"),
+                            op.get("rationale"),
+                            op["trust_tier"],
+                            op.get("epistemic_status", "confirmed"),
+                            op.get("l0_status", "none"),
+                            op.get("l0_candidate_reason"),
+                            op.get("cluster_id"),
+                            created_seq,
+                            created_seq,
+                            now,
+                            now,
+                        ),
+                    )
+                    for src in op["sources"]:
+                        conn.execute(
+                            """
+                            INSERT OR IGNORE INTO node_sources (
+                                node_id, event_id, evidence_quote, added_at
+                            ) VALUES (?, ?, ?, ?)
+                            """,
+                            (real_id, int(src["event_id"]), src.get("quote"), now),
+                        )
+                    for trig_phrase in op["triggers"]:
+                        conn.execute(
+                            """
+                            INSERT OR IGNORE INTO triggers (
+                                node_id, raw_phrase, normalized_phrase, lemmatized_phrase,
+                                trigger_kind, weight, created_at
+                            ) VALUES (?, ?, ?, ?, 'alias', 1.0, ?)
+                            """,
+                            (
+                                real_id,
+                                trig_phrase,
+                                self._analyzer.normalize_phrase(trig_phrase),
+                                self._analyzer.lemmatize_phrase(trig_phrase),
+                                now,
+                            ),
+                        )
+                    touched_fts_nodes.add(real_id)
+                    l1_changed = True
+
+                # 4. Phase 1: update_nodes
+                for op in update_nodes:
+                    nid = str(op["node_id"])
+                    conn.execute(
+                        """
+                        UPDATE nodes
+                        SET title = COALESCE(?, title),
+                            n1_full = COALESCE(?, n1_full),
+                            rationale = COALESCE(?, rationale),
+                            epistemic_status = COALESCE(?, epistemic_status),
+                            cluster_id = COALESCE(?, cluster_id),
+                            trust_tier = ?,
+                            updated_at = ?
+                        WHERE node_id = ?
+                        """,
+                        (
+                            op.get("title"),
+                            op.get("n1_full"),
+                            op.get("rationale"),
+                            op.get("epistemic_status"),
+                            op.get("cluster_id"),
+                            op["new_trust_tier"],
+                            now,
+                            nid,
+                        ),
+                    )
+                    for trig_phrase in op.get("add_triggers", []):
+                        conn.execute(
+                            """
+                            INSERT OR IGNORE INTO triggers (
+                                node_id, raw_phrase, normalized_phrase, lemmatized_phrase,
+                                trigger_kind, weight, created_at
+                            ) VALUES (?, ?, ?, ?, 'alias', 1.0, ?)
+                            """,
+                            (
+                                nid,
+                                trig_phrase,
+                                self._analyzer.normalize_phrase(trig_phrase),
+                                self._analyzer.lemmatize_phrase(trig_phrase),
+                                now,
+                            ),
+                        )
+                    for src in op.get("sources", []):
+                        conn.execute(
+                            """
+                            INSERT INTO node_sources (node_id, event_id, evidence_quote, added_at)
+                            VALUES (?, ?, ?, ?)
+                            ON CONFLICT(node_id, event_id) DO UPDATE SET
+                                evidence_quote = COALESCE(NULLIF(node_sources.evidence_quote, ''), excluded.evidence_quote)
+                            """,
+                            (nid, int(src["event_id"]), src.get("quote"), now),
+                        )
+                    touched_fts_nodes.add(nid)
+                    l1_changed = True
+
+                # 5. Phase 1: supersede_nodes & reconsider_rejected
+                for op_kind, ops_seq in (
+                    ("supersede_node", supersede_nodes),
+                    ("reconsider_rejected", reconsider_rejected),
+                ):
+                    for op in ops_seq:
+                        old_id = str(
+                            op["old_node_id"]
+                            if op_kind == "supersede_node"
+                            else op["old_rejected_node_id"]
+                        )
+                        new_id = _remap(str(op["new_node_draft_id"]))
+                        old_row = conn.execute(
+                            "SELECT l0_status FROM nodes WHERE node_id = ?", (old_id,)
+                        ).fetchone()
+                        assert old_row is not None
+                        new_old_l0 = "dismissed" if old_row["l0_status"] == "dismissed" else "none"
+                        new_old_status = (
+                            "archived" if op_kind == "supersede_node" else "reconsidered"
+                        )
+                        conn.execute(
+                            """
+                            UPDATE nodes
+                            SET status = ?,
+                                epistemic_status = 'superseded',
+                                l0_status = ?,
+                                l0_candidate_reason = NULL,
+                                l0_pinned_event_id = NULL,
+                                updated_at = ?
+                            WHERE node_id = ?
+                            """,
+                            (new_old_status, new_old_l0, now, old_id),
+                        )
+                        op_sources = op.get("sources", [])
+                        self._upsert_edge_in_tx(
+                            conn,
+                            src_id=new_id,
+                            dst_id=old_id,
+                            relation_type="supersedes",
+                            prior_weight=0.5,
+                            trust_tier=op["effective_op_tier"],
+                            source_event_id=int(op_sources[0]["event_id"]) if op_sources else None,
+                            evidence_quote=op_sources[0].get("quote") if op_sources else None,
+                            now=now,
+                        )
+                        touched_fts_nodes.add(old_id)
+                        l1_changed = True
+
+                # 6. Phase 1: add_edges (deterministic upsert)
+                for op in add_edges:
+                    if self._upsert_edge_in_tx(
+                        conn,
+                        src_id=_remap(str(op["src_id"])),
+                        dst_id=_remap(str(op["dst_id"])),
+                        relation_type=str(op["relation_type"]),
+                        prior_weight=float(op["prior_weight"]),
+                        trust_tier=str(op["trust_tier"]),
+                        source_event_id=op.get("source_event_id"),
+                        evidence_quote=op.get("evidence_quote"),
+                        now=now,
+                    ):
+                        l1_changed = True
+
+                # 7. Phase 1: deprecate_edges (monotonic trust_tier)
+                for op in deprecate_edges:
+                    op_sources = op.get("sources", [])
+                    conn.execute(
+                        """
+                        UPDATE edges
+                        SET status = 'deprecated',
+                            trust_tier = ?,
+                            source_event_id = COALESCE(?, source_event_id),
+                            evidence_quote = COALESCE(NULLIF(?, ''), evidence_quote),
+                            updated_at = ?
+                        WHERE src_id = ? AND dst_id = ? AND relation_type = ?
+                        """,
+                        (
+                            op["new_trust_tier"],
+                            int(op_sources[0]["event_id"]) if op_sources else None,
+                            op_sources[0].get("quote") if op_sources else None,
+                            now,
+                            str(op["src_id"]),
+                            str(op["dst_id"]),
+                            str(op["relation_type"]),
+                        ),
+                    )
+                    l1_changed = True
+
+                # 8. Phase 1: archive_nodes (LLM-initiated)
+                for op in archive_nodes:
+                    nid = str(op["node_id"])
+                    row = conn.execute(
+                        "SELECT l0_status FROM nodes WHERE node_id = ?", (nid,)
+                    ).fetchone()
+                    assert row is not None
+                    new_l0 = "dismissed" if row["l0_status"] == "dismissed" else "none"
+                    conn.execute(
+                        """
+                        UPDATE nodes
+                        SET status = 'archived',
+                            l0_status = ?,
+                            l0_candidate_reason = NULL,
+                            l0_pinned_event_id = NULL,
+                            updated_at = ?
+                        WHERE node_id = ?
+                        """,
+                        (new_l0, now, nid),
+                    )
+                    touched_fts_nodes.add(nid)
+                    l1_changed = True
+
+                # 9. Phase 1: propose_l0_candidates
+                for op in propose_l0_candidates:
+                    nid = _remap(str(op["node_id"]))
+                    row = conn.execute(
+                        "SELECT status, l0_status FROM nodes WHERE node_id = ?", (nid,)
+                    ).fetchone()
+                    if row is not None and row["status"] == "active" and row["l0_status"] == "none":
+                        conn.execute(
+                            """
+                            UPDATE nodes
+                            SET l0_status = 'candidate',
+                                l0_candidate_reason = ?,
+                                updated_at = ?
+                            WHERE node_id = ?
+                            """,
+                            (op["reason"], now, nid),
+                        )
+                        l1_changed = True
+
+                # 10. Phase 2: distinct_marks -> merge_nodes (strict order!)
+                for dm in distinct_marks:
+                    cur_dm = conn.execute(
+                        """
+                        INSERT OR IGNORE INTO distinct_pairs (node_a, node_b, reason, created_at)
+                        VALUES (?, ?, ?, ?)
+                        """,
+                        (dm["node_a"], dm["node_b"], dm["reason"], now),
+                    )
+                    if cur_dm.rowcount > 0:
+                        l1_changed = True
+
+                merged_into_raw: dict[str, str] = {}
+                for m_op in merge_nodes_ops:
+                    keep_id = str(m_op["keep_id"])
+                    drop_id = str(m_op["drop_id"])
+                    self._execute_merge_nodes_in_tx(
+                        conn,
+                        keep_id=keep_id,
+                        drop_id=drop_id,
+                        merged_title=m_op.get("merged_title"),
+                        merged_n1_full=m_op.get("merged_n1_full"),
+                        merged_rationale=m_op.get("merged_rationale"),
+                        add_triggers=m_op.get("add_triggers", []),
+                        sources=m_op.get("sources", []),
+                        texts_frozen=bool(m_op.get("texts_frozen", False)),
+                        now=now,
+                        allow_l0_merge=False,
+                    )
+                    merged_into_raw[drop_id] = keep_id
+                    touched_fts_nodes.discard(drop_id)
+                    touched_fts_nodes.add(keep_id)
+                    l1_changed = True
+
+                # Resolve chained merges (e.g. n_c -> n_b -> n_a) to their final keep_id
+                merged_into: dict[str, str] = {}
+                for d_id in merged_into_raw:
+                    cur_nid = d_id
+                    seen_chain: set[str] = {cur_nid}
+                    while cur_nid in merged_into_raw:
+                        nxt = merged_into_raw[cur_nid]
+                        if nxt in seen_chain:
+                            break
+                        seen_chain.add(nxt)
+                        cur_nid = nxt
+                    merged_into[d_id] = cur_nid
+
+                # 11. Phase 3: apply CompressResult to updated / merged / recompressed existing nodes
+                for cid_key, comp in compress_map.items():
+                    if cid_key in draft_to_real:
+                        continue  # Already inserted with CompressResult in step 3
+                    extra_json = _canonical_json(dict(comp.get("extra_levels") or {}))
+                    comp_profile = comp.get("compression_profile", "default_k3")
+                    cur = conn.execute(
+                        """
+                        UPDATE nodes
+                        SET n2_summary = ?,
+                            beacon = ?,
+                            extra_levels_json = ?,
+                            compression_profile = ?,
+                            updated_at = ?
+                        WHERE node_id = ?
+                          AND status = 'active'
+                          AND (
+                              n2_summary IS NOT ?
+                              OR beacon IS NOT ?
+                              OR extra_levels_json IS NOT ?
+                              OR compression_profile IS NOT ?
+                          )
+                        """,
+                        (
+                            comp["n2_summary"],
+                            comp["beacon"],
+                            extra_json,
+                            comp_profile,
+                            now,
+                            cid_key,
+                            comp["n2_summary"],
+                            comp["beacon"],
+                            extra_json,
+                            comp_profile,
+                        ),
+                    )
+                    if cur.rowcount > 0:
+                        touched_fts_nodes.add(cid_key)
+                        l1_changed = True
+
+                # 12. Record conflicts (remapping non-quarantined draft_ids in dependent_edges,
+                #     and auto-closing conflicts targeting any node_a_id / node_b_id merged in step 10)
+                for conf in conflicts:
+                    payload_copy = json.loads(json.dumps(conf.proposed_payload))
+                    for dep_e in payload_copy.get("dependent_edges", []):
+                        dep_e["src_id"] = _remap(str(dep_e["src_id"]))
+                        dep_e["dst_id"] = _remap(str(dep_e["dst_id"]))
+                    merged_target: str | None = None
+                    if conf.node_a_id in merged_into:
+                        merged_target = merged_into[conf.node_a_id]
+                    elif conf.node_b_id is not None and conf.node_b_id in merged_into:
+                        merged_target = merged_into[conf.node_b_id]
+                    conf_status = "resolved" if merged_target is not None else "open"
+                    res_note = (
+                        f"auto_closed:merged_into:{merged_target}"
+                        if merged_target is not None
+                        else None
+                    )
+                    cur_c = conn.execute(
+                        """
+                        INSERT OR IGNORE INTO conflicts (
+                            conflict_id, node_a_id, node_b_id, source_event_id,
+                            conflict_type, fingerprint, status, description,
+                            proposed_payload_json, resolution_note, created_at, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            _new_conflict_id(),
+                            conf.node_a_id,
+                            conf.node_b_id,
+                            conf.source_event_id,
+                            conf.conflict_type,
+                            conf.fingerprint,
+                            conf_status,
+                            conf.description,
+                            _canonical_json(payload_copy),
+                            res_note,
+                            now,
+                            now,
+                        ),
+                    )
+                    if cur_c.rowcount > 0:
+                        conflicts_added += 1
+                        l1_changed = True
+
+                # Sync touched nodes in nodes_fts before forgetting
+                for nid in sorted(touched_fts_nodes):
+                    self._sync_node_fts(conn, nid)
+
+                # 13. Mark strictly batch_event_ids as processed (3-column allowlist!)
+                events_marked = 0
+                if batch_event_ids:
+                    ph = ",".join("?" for _ in batch_event_ids)
+                    cur_ev = conn.execute(
+                        f"""
+                        UPDATE events
+                        SET sleep_status = 'processed',
+                            sleep_run_id = ?,
+                            processed_at = ?
+                        WHERE id IN ({ph})
+                          AND sleep_status = 'pending'
+                        """,
+                        [sleep_run_id, now, *batch_event_ids],
+                    )
+                    events_marked = int(cur_ev.rowcount)
+
+                # 14. Deterministic Forgetting (Model 3) & sleep_cycles_survived saturation
+                if run_forgetting:
+                    seq_row = conn.execute(
+                        "SELECT value FROM kv_state WHERE key = 'event_seq'"
+                    ).fetchone()
+                    s_now = int(seq_row["value"]) if seq_row is not None else 0
+                    active_nodes = [
+                        _row_to_node(r)
+                        for r in conn.execute("SELECT * FROM nodes WHERE status = 'active'").fetchall()
+                    ]
+                    active_edges = [
+                        _row_to_edge(r)
+                        for r in conn.execute("SELECT * FROM edges WHERE status = 'active'").fetchall()
+                    ]
+                    acts_by_node: dict[str, list[NodeActivation]] = defaultdict(list)
+                    for ar in conn.execute("SELECT * FROM node_activations").fetchall():
+                        act = _row_to_node_activation(ar)
+                        acts_by_node[act.node_id].append(act)
+
+                    fgt_report = evaluate_forgetting(
+                        active_nodes,
+                        active_edges,
+                        acts_by_node,
+                        s_now=s_now,
+                        cfg=cfg,
+                    )
+                    archived_u_nodes = fgt_report.evicted_u_node_ids
+
+                    for evict_id in fgt_report.evicted_node_ids:
+                        erow = conn.execute(
+                            "SELECT l0_status FROM nodes WHERE node_id = ?", (evict_id,)
+                        ).fetchone()
+                        if erow is None:
+                            continue
+                        new_l0 = "dismissed" if erow["l0_status"] == "dismissed" else "none"
+                        conn.execute(
+                            """
+                            UPDATE nodes
+                            SET status = 'archived',
+                                l0_status = ?,
+                                l0_candidate_reason = NULL,
+                                updated_at = ?
+                            WHERE node_id = ?
+                            """,
+                            (new_l0, now, evict_id),
+                        )
+                        self._sync_node_fts(conn, evict_id)
+                        l1_changed = True
+
+                    # Update freshness_mult cache without touching updated_at
+                    conn.executemany(
+                        "UPDATE nodes SET decay_score = ? WHERE node_id = ?",
+                        [
+                            (score, nid)
+                            for nid, score in fgt_report.freshness_by_node.items()
+                            if nid not in fgt_report.evicted_node_ids
+                        ],
+                    )
+
+                    # Saturate sleep_cycles_survived ONCE on final batch ONLY if series changed L1
+                    # and strictly for nodes NOT created during this series!
+                    if l1_changed or series_l1_changed_before:
+                        all_series_created = set(series_created_node_ids) | set(created_real_ids)
+                        if all_series_created:
+                            ph_sc = ",".join("?" for _ in all_series_created)
+                            cur_sat = conn.execute(
+                                f"""
+                                UPDATE nodes
+                                SET sleep_cycles_survived = sleep_cycles_survived + 1
+                                WHERE status = 'active'
+                                  AND sleep_cycles_survived < ?
+                                  AND node_id NOT IN ({ph_sc})
+                                """,
+                                [cfg.min_sleep_cycles, *sorted(all_series_created)],
+                            )
+                        else:
+                            cur_sat = conn.execute(
+                                """
+                                UPDATE nodes
+                                SET sleep_cycles_survived = sleep_cycles_survived + 1
+                                WHERE status = 'active'
+                                  AND sleep_cycles_survived < ?
+                                """,
+                                (cfg.min_sleep_cycles,),
+                            )
+                        if cur_sat.rowcount > 0:
+                            l1_changed = True
+
+                # 15. Increment kv_state.sleep_cycle_count only if L1 changed
+                cyc_row = conn.execute(
+                    "SELECT value FROM kv_state WHERE key = 'sleep_cycle_count'"
+                ).fetchone()
+                pre_sleep_cycle_count = int(cyc_row["value"]) if cyc_row is not None else 0
+                if l1_changed:
+                    conn.execute(
+                        "UPDATE kv_state SET value = ?, updated_at = ? WHERE key = 'sleep_cycle_count'",
+                        (str(pre_sleep_cycle_count + 1), now),
+                    )
+
+                # 16. Atomically mark report_json["l1_committed"] = True while status stays 'running'!
+                sr_row = conn.execute(
+                    "SELECT report_json FROM sleep_runs WHERE sleep_run_id = ?",
+                    (sleep_run_id,),
+                ).fetchone()
+                if sr_row is None:
+                    raise EntityNotFoundError(f"sleep_run {sleep_run_id} not found")
+                existing_report = json.loads(sr_row["report_json"]) if sr_row["report_json"] else {}
+                if not isinstance(existing_report, dict):
+                    existing_report = {}
+                existing_report.setdefault("pre_sleep_cycle_count", pre_sleep_cycle_count)
+                existing_report.update(
+                    {
+                        "l1_committed": True,
+                        "l1_changed": l1_changed,
+                        "batch_event_ids": list(batch_event_ids),
+                        "conflicts_added": conflicts_added,
+                        "archived_u_nodes": list(archived_u_nodes),
+                        "created_node_ids": created_real_ids,
+                    }
+                )
+                if report_extra:
+                    existing_report.update(report_extra)
+
+                ops_applied = (
+                    len(phase0_used_items)
+                    + len(add_nodes)
+                    + len(update_nodes)
+                    + len(supersede_nodes)
+                    + len(reconsider_rejected)
+                    + len(add_edges)
+                    + len(deprecate_edges)
+                    + len(archive_nodes)
+                    + len(propose_l0_candidates)
+                    + len(distinct_marks)
+                    + len(merge_nodes_ops)
+                )
+                conn.execute(
+                    """
+                    UPDATE sleep_runs
+                    SET events_processed_count = ?,
+                        ops_applied_count = ?,
+                        report_json = ?
+                    WHERE sleep_run_id = ?
+                    """,
+                    (events_marked, ops_applied, _canonical_json(existing_report), sleep_run_id),
+                )
+
+                return {
+                    "l1_changed": l1_changed,
+                    "events_marked": events_marked,
+                    "created_node_ids": created_real_ids,
+                    "draft_to_real": draft_to_real,
+                    "conflicts_added": conflicts_added,
+                    "archived_u_nodes": list(archived_u_nodes),
+                }
+        except sqlite3.Error as exc:
+            raise StorageError(f"Phase 4 atomic commit failed: {exc}") from exc

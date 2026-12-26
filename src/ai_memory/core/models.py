@@ -377,6 +377,7 @@ class SnapshotInfo:
     is_empty: bool
     label: str
     timestamp: str
+    committed: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -387,6 +388,15 @@ class SnapshotDiff:
     to_ref: str
     raw_diff: str
     changed_files: tuple[str, ...] = ()
+    is_empty: bool = False
+    nodes_added: tuple[str, ...] = ()
+    nodes_updated: tuple[tuple[str, tuple[str, ...]], ...] = ()
+    nodes_archived: tuple[str, ...] = ()
+    nodes_merged: tuple[str, ...] = ()
+    edges_changed: tuple[tuple[str, str, str], ...] = ()
+    triggers_added: tuple[tuple[str, str], ...] = ()
+    conflicts_added: tuple[str, ...] = ()
+    distinct_pairs_added: tuple[tuple[str, str], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -483,3 +493,107 @@ class StructuredResponse:
     raw_text: str
     think_stripped: bool = False
     usage: dict[str, int] = field(default_factory=dict)
+
+
+# ----------------------------------------------------------------------
+# Stage 2 domain models: Forgetting, Dedup, Validation, Recovery/Rollback
+# ----------------------------------------------------------------------
+
+ValidationOutcome = Literal["ALLOW", "REJECT_RETRY", "BLOCK_BY_TRUST", "AMBIGUOUS_MERGE"]
+
+
+@dataclass(frozen=True, slots=True)
+class ForgettingReport:
+    """Deterministic output of Model 3 (cluster-protected event-based ACT-R)."""
+
+    b_scores: dict[str, float]
+    freshness_by_node: dict[str, float]
+    bridge_node_ids: frozenset[str]
+    evicted_node_ids: tuple[str, ...]
+    evicted_u_node_ids: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class MergeCandidatePair:
+    """Candidate pair emitted by the 2-channel deduplication generator (§5.4)."""
+
+    node_a_id: str
+    node_b_id: str
+    pair_score: float
+    w_dup_a: float
+    exact_rare_trigger: bool
+    lemma_jaccard_b: float
+    matched_rare_triggers: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class ValidationErrorDetail:
+    """Structured feedback returned to Archivist LLM on REJECT_RETRY."""
+
+    op_type: str
+    op_index: int
+    field: str
+    error_code: str
+    hint: str
+
+
+@dataclass(frozen=True, slots=True)
+class ConflictCandidate:
+    """Validated BLOCK_BY_TRUST or AMBIGUOUS_MERGE conflict ready for Phase 4 persistence."""
+
+    conflict_type: ConflictType
+    node_a_id: str
+    node_b_id: str | None
+    source_event_id: int | None
+    fingerprint: str
+    description: str
+    proposed_payload: dict[str, Any]
+
+
+@dataclass(frozen=True, slots=True)
+class RecoveryAction:
+    """Outcome for one interrupted running sleep_run handled by recover_interrupted_sleep_runs."""
+
+    sleep_run_id: int
+    action: Literal["marked_failed_pre_commit", "rolled_forward_committed", "rolled_back_after_commit"]
+    snapshot_ref: str | None = None
+    requeued_events: int = 0
+    note: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class RecoveryReport:
+    """Summary of pre-flight crash recovery."""
+
+    actions: tuple[RecoveryAction, ...] = ()
+
+    @property
+    def had_interrupted_runs(self) -> bool:
+        return len(self.actions) > 0
+
+
+@dataclass(frozen=True, slots=True)
+class RollbackPlan:
+    """Deterministic dry-run plan computed before executing rollback (§2.5 п. 1)."""
+
+    target_ref: str
+    target_sha: str
+    matched_rule: Literal[1, 2, 3, 4]
+    sleep_run_ids_to_rollback: tuple[int, ...]
+    events_to_requeue_count: int
+    has_manual_changes: bool
+    warnings: tuple[str, ...] = ()
+    requires_confirmation: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class RollbackResult:
+    """Result of executing a non-destructive L1 rollback."""
+
+    plan: RollbackPlan
+    checkpoint_ref: str | None
+    rollback_commit_ref: str
+    rolled_back_run_ids: tuple[int, ...]
+    requeued_events_count: int
+    rebuilt_fts_count: int
+
