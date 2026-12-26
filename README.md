@@ -1,0 +1,128 @@
+# ai-memory
+
+Локальная активная графовая память (`L0` / `L1` / `L2`) для локальных ИИ-агентов поверх Python `3.12+`, встроенного SQLite (`WAL`, `FTS5`, `JSON1`), локального `git` и OpenAI-совместимого API (LM Studio).
+
+Подробная спецификация архитектуры: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md). План реализации MVP: [`docs/ROADMAP_MVP.md`](docs/ROADMAP_MVP.md).
+
+---
+
+## Ключевые свойства MVP
+
+- **Три слоя памяти:**
+  - `L2` — неизменяемый append-only журнал событий (`events` + лемматизированный `events_fts` с триггерами запрета `DELETE`/`UPDATE` полезной нагрузки).
+  - `L1` — активный граф знаний (`nodes`, `node_sources`, `triggers`, `edges`, `distinct_pairs`, `node_activations`, `conflicts`) с версионированием в локальном Git (`snapshots/*.jsonl`) и неразрушающим откатом `rollback`.
+  - `L0` — управляемые пользователем закреплённые правила/факты (`l0_status = 'pinned'`), всегда подаваемые целиком на уровне `N1` без автоматического сжатия и без права перезаписи во сне.
+- **Кольцо доверия (`U > T > A`) и детерминированный `Tier2Validator`:** модель не может тихо переписать пользовательский факт (`U`) или отклонённый вариант (`rejected_option`) выводом ассистента (`A`) — такие попытки маршрутизируются в `conflicts` с карантином черновиков.
+- **Онлайн-контур с сохранением Prefix/KV-cache:** статический префикс `[System + L0]` → чистая растущая история (`max_history_tokens = 64000`) → динамический хвост (`<recalled_memory>` + read-only `<recent_unconsolidated_events>` + `<user_message>`), `Zero-Inject Gate`, волны активации и единственный инструмент `expand_node(node_id)`.
+- **Офлайн-консолидация (`SleepPipeline`, Phase 0–4):** изолированные фазы со строгими плоскими JSON Schema (без `oneOf` и без `tools`), двухканальная дедупликация, звездообразное сжатие `N1 → {N2, beacon}`, событийное забывание Модели 3 (ACT-R с `cluster_retention_floor = 15`) и 2-фазный crash-safe коммит в SQLite + Git.
+- **Минимальные зависимости:** только pure Python (`pymorphy3`, `simplemma`, `httpx`; dev: `pytest`), без векторных БД и `/v1/embeddings`.
+
+---
+
+## Установка
+
+Требования: **Python `>= 3.12`**, установленный локальный **`git`**.
+
+```bash
+python -m venv .venv
+# Windows (PowerShell):
+.\.venv\Scripts\Activate.ps1
+# Linux / macOS:
+# source .venv/bin/activate
+
+pip install -e ".[dev]"
+```
+
+Проверка установки:
+
+```bash
+ai-memory --help
+pytest -v
+ai-memory bench --mode deterministic
+```
+
+---
+
+## Подключение локального LM Studio
+
+Создайте локальный конфиг, например `ai-memory.toml` (храните его вне Git, если используете собственный токен):
+
+```toml
+data_dir = "./my_profile"
+
+[solver_llm]
+base_url = "http://127.0.0.1:1235/v1"
+model = "qwen/qwen4-35b-a3b"
+api_key = "lm-studio"
+temperature = 0.2
+connect_timeout_sec = 10.0
+read_timeout_sec = 360.0
+structured_mode = "json_schema"
+
+[archivist_llm]
+base_url = "http://127.0.0.1:1235/v1"
+model = "qwen/qwen4-35b-a3b"
+api_key = "lm-studio"
+temperature = 0.0
+connect_timeout_sec = 10.0
+read_timeout_sec = 360.0
+structured_mode = "json_schema"
+```
+
+Рекомендации по настройке LM Studio для thinking-моделей (`Qwen4-35B-A3B` и аналоги):
+- **Base URL:** используйте `http://127.0.0.1:<port>/v1` (избегает задержек резолва IPv6 `localhost` на Windows).
+- **Context Length (`n_ctx`):** от `16384` и выше (`24586+` комфортно для длинных диалогов и батчей сна).
+- **Thinking / Reasoning Budget:** оставьте `reasoning_effort` не заданным в конфиге, если бюджет рассуждений задан на сервере LM Studio; поле `max_tokens` по умолчанию не ограничивается (`None`), чтобы не обрезать JSON после `<think>` (при отключённом *Limit Response Length* в LM Studio можно задать защитный предел вроде `max_tokens = 6144` в `ai-memory.toml`, чтобы редкий цикл повторов при `temperature = 0.0` не висел до таймаута).
+- **Таймаут (`read_timeout_sec`):** при частичном GPU-оффлоаде и включённом thinking ставьте `180–360` сек.
+- **Серверы без `json_schema` `strict: true`:** переключите `structured_mode = "json_object_fallback"` (адаптер автоматически вшивает схему в system-промпт и деградирует с `json_object` на `text` при HTTP 400 от LM Studio).
+
+---
+
+## Справочник 13 команд CLI (`ai-memory`)
+
+Общие флаги для всех команд (можно указывать до или после подкоманды):
+`--data-dir <dir>` (или переменная окружения `AI_MEMORY_DATA_DIR`), `--config <path.toml|json>`, `--json`.
+
+| Команда | Назначение и основные флаги |
+| --- | --- |
+| `init` | Идемпотентная инициализация профиля (`memory.db`, `profile.json`, `snapshots/`). |
+| `chat` | Интерактивный REPL (`/sleep`, `/trace`, `/status`, `/exit`) или одиночный ход (`--message`, `--session`, `--trace`, `--no-memory`, `--projection`). |
+| `sleep` | Офлайн-консолидация (`--max-batches N`, `--force-forgetting` / `--maintenance`, `--recompress compact_k3\|default_k3\|detailed_k3`, `--dry-run`). |
+| `diff` | Структурированный diff L1 (`[from_ref] [to_ref\|WORKING] [--raw]`). |
+| `history` | История `sleep_runs` с проверкой доступности коммитов в локальном Git (`--limit N`). |
+| `rollback` | Неразрушающий откат L1 с ленивым `manual-checkpoint-before-rollback` (`<ref> [--no-requeue] [--yes]`). |
+| `import` | Идемпотентный импорт `.md` / Google Docs / `simple_json` / `chatgpt_json` (`<file> [--format auto\|md\|simple_json\|chatgpt_json] [--dry-run] [--no-sleep] [--seq-mode turns\|session] [--speaker-map NAME=ROLE]`). |
+| `l0` | Управление закреплённым `L0`: `list`, `candidates`, `pin <id> [--reason]`, `unpin <id> [--dismiss]`, `dismiss <id>`. |
+| `conflicts` | Разбор конфликтов Кольца доверия и слияний: `list [--status open\|resolved\|dismissed\|all]`, `show <id>`, `resolve <id> [--note]`, `dismiss <id> [--note]`. |
+| `node` | Инспекция и управление узлом: `show <id>`, `restore <id>`, `protect <id> --on\|--off`. |
+| `config` | Динамические рантайм-настройки в `kv_state`: `show`, `set <key> <value>` (`max_history_tokens`, `max_l0_tokens`, `total_dynamic_token_budget`, `max_pending_fallback_tokens`, `projection_mode`, `compression_profile`). |
+| `profile` | Портативность профилей: `export <dest> [--overwrite] [--bundle]`, `attach <src> --data-dir <dir> [--force]`, `verify`. |
+| `bench` | Прогон 15 приёмочных сценариев `S01–S15`: `--mode deterministic\|live`, `--scenario S01,S15`, `--report <file.json>`, плюс переопределения `--base-url`, `--model`, `--read-timeout`, `--structured-mode`. |
+
+---
+
+## Быстрый старт и бенчмарк
+
+```bash
+# 1. Инициализация нового профиля
+ai-memory init --data-dir ./demo_profile
+
+# 2. Одиночный ход диалога и офлайн-сон
+ai-memory chat --config ai-memory.toml --message "Зафиксируй: проект использует SQLite WAL." --trace
+ai-memory sleep --config ai-memory.toml
+
+# 3. Просмотр изменений и истории
+ai-memory diff --data-dir ./demo_profile
+ai-memory history --data-dir ./demo_profile
+
+# 4. Запуск приёмочного стенда (S01–S15)
+ai-memory bench --mode deterministic
+ai-memory bench --mode live --base-url http://127.0.0.1:1235/v1 --model qwen/qwen4-35b-a3b --read-timeout 360 --report bench_live.json
+```
+
+### Тестирование
+
+```bash
+# Полный набор юнит-, интеграционных и приёмочных тестов (deterministic)
+pytest -v
+```

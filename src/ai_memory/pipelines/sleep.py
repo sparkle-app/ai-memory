@@ -368,6 +368,7 @@ class SleepPipeline:
         l1_snap: L1SnapshotState,
         validator: Tier2Validator,
         dropped_ops: list[dict[str, Any]],
+        retry_log: list[dict[str, Any]] | None = None,
     ) -> tuple[ValidatedPhase0Result, int]:
         """Execute Phase 0 (RecordUsed) with fast-path and <= max_phase_retries."""
         db_nodes = {n.node_id: n for n in l1_snap.nodes}
@@ -462,6 +463,19 @@ class SleepPipeline:
 
             if attempt + 1 < max_retries:
                 retries_used += 1
+                if retry_log is not None:
+                    for err in res.errors:
+                        retry_log.append(
+                            {
+                                "phase": "phase0",
+                                "attempt": attempt + 1,
+                                "op_type": err.op_type,
+                                "op_index": err.op_index,
+                                "field": err.field,
+                                "error_code": err.error_code,
+                                "hint": err.hint,
+                            }
+                        )
                 if last_payload is not None:
                     messages.append(
                         {"role": "assistant", "content": resp.raw_text}
@@ -495,6 +509,7 @@ class SleepPipeline:
         l1_snap: L1SnapshotState,
         validator: Tier2Validator,
         dropped_ops: list[dict[str, Any]],
+        retry_log: list[dict[str, Any]] | None = None,
     ) -> tuple[ValidatedPhase1Result, ShadowState, int]:
         """Execute Phase 1 (Extract) with top-25 pre-retrieval and <= max_phase_retries."""
         db_nodes = {n.node_id: n for n in l1_snap.nodes}
@@ -587,6 +602,19 @@ class SleepPipeline:
 
             if attempt + 1 < max_retries:
                 retries_used += 1
+                if retry_log is not None:
+                    for err in res.errors:
+                        retry_log.append(
+                            {
+                                "phase": "phase1",
+                                "attempt": attempt + 1,
+                                "op_type": err.op_type,
+                                "op_index": err.op_index,
+                                "field": err.field,
+                                "error_code": err.error_code,
+                                "hint": err.hint,
+                            }
+                        )
                 if last_payload is not None:
                     messages.append({"role": "assistant", "content": resp.raw_text})
                 messages.append(build_retry_feedback_message(res.errors))
@@ -850,6 +878,7 @@ class SleepPipeline:
         base_shadow: ShadowState,
         validator: Tier2Validator,
         dropped_ops: list[dict[str, Any]],
+        retry_log: list[dict[str, Any]] | None = None,
     ) -> tuple[ValidatedPhase2Result, ShadowState, int]:
         """Execute Phase 2 (Resolve) with 2-channel dedup queue fast-path and <= max_phase_retries."""
         (
@@ -962,6 +991,19 @@ class SleepPipeline:
 
             if attempt + 1 < max_retries:
                 retries_used += 1
+                if retry_log is not None:
+                    for err in res.errors:
+                        retry_log.append(
+                            {
+                                "phase": "phase2",
+                                "attempt": attempt + 1,
+                                "op_type": err.op_type,
+                                "op_index": err.op_index,
+                                "field": err.field,
+                                "error_code": err.error_code,
+                                "hint": err.hint,
+                            }
+                        )
                 if last_payload is not None:
                     messages.append({"role": "assistant", "content": resp.raw_text})
                 messages.append(build_retry_feedback_message(res.errors))
@@ -1141,6 +1183,7 @@ class SleepPipeline:
         nodes_to_compress: Sequence[Mapping[str, Any]],
         compression_cfg: CompressionConfig,
         validator: Tier2Validator,
+        retry_log: list[dict[str, Any]] | None = None,
     ) -> tuple[ValidatedPhase3Result, int]:
         """Execute Phase 3 (Star Compress) with fast-path and <= max_phase_retries."""
         if not nodes_to_compress:
@@ -1185,6 +1228,19 @@ class SleepPipeline:
 
             if attempt + 1 < max_retries:
                 retries_used += 1
+                if retry_log is not None:
+                    for err in res.errors:
+                        retry_log.append(
+                            {
+                                "phase": "phase3",
+                                "attempt": attempt + 1,
+                                "op_type": err.op_type,
+                                "op_index": err.op_index,
+                                "field": err.field,
+                                "error_code": err.error_code,
+                                "hint": err.hint,
+                            }
+                        )
                 if last_raw_text is not None:
                     messages.append({"role": "assistant", "content": last_raw_text})
                 messages.append(build_retry_feedback_message(res.errors))
@@ -1227,6 +1283,7 @@ class SleepPipeline:
         t_start = time.perf_counter()
         phase_timings_ms: dict[str, float] = {}
         phase_retries: dict[str, int] = {}
+        phase_retry_errors: list[dict[str, Any]] = []
         dropped_ops: list[dict[str, Any]] = []
         warnings: list[str] = []
 
@@ -1255,6 +1312,7 @@ class SleepPipeline:
                 report_patch={
                     "failed_phase": phase_name,
                     "phase_retries": phase_retries,
+                    "phase_retry_errors": phase_retry_errors,
                     "phase_timings_ms": phase_timings_ms,
                     "retry_errors": [
                         {
@@ -1299,6 +1357,7 @@ class SleepPipeline:
                     l1_snap=l1_snap,
                     validator=validator,
                     dropped_ops=dropped_ops,
+                    retry_log=phase_retry_errors,
                 )
             else:
                 phase0_res, r0 = ValidatedPhase0Result(errors=(), allowed_items=()), 0
@@ -1317,6 +1376,7 @@ class SleepPipeline:
                     l1_snap=l1_snap,
                     validator=validator,
                     dropped_ops=dropped_ops,
+                    retry_log=phase_retry_errors,
                 )
             else:
                 phase1_res = ValidatedPhase1Result(
@@ -1351,6 +1411,7 @@ class SleepPipeline:
                     base_shadow=shadow_after_p1,
                     validator=validator,
                     dropped_ops=dropped_ops,
+                    retry_log=phase_retry_errors,
                 )
             else:
                 phase2_res = ValidatedPhase2Result(
@@ -1381,6 +1442,7 @@ class SleepPipeline:
                 nodes_to_compress=nodes_to_compress,
                 compression_cfg=compression_cfg,
                 validator=validator,
+                retry_log=phase_retry_errors,
             )
             phase_retries["phase3"] = r3
             phase_timings_ms["phase3"] = round((time.perf_counter() - t0) * 1000.0, 2)
@@ -1551,6 +1613,7 @@ class SleepPipeline:
                     "ops_applied_by_type": ops_by_type,
                     "dropped_ops": dropped_ops,
                     "phase_retries": phase_retries,
+                    "phase_retry_errors": phase_retry_errors,
                     "phase_timings_ms": phase_timings_ms,
                     "dropped_cross_quarantine_edges": list(
                         phase1_res.dropped_cross_quarantine_edges

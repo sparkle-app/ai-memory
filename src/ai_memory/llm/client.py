@@ -123,7 +123,9 @@ class OpenAICompatClient:
         transport: Any | None = None,
     ) -> None:
         self._profile = profile
-        self._endpoint = f"{profile.base_url.rstrip('/')}/chat/completions"
+        self._base_url = profile.base_url.rstrip("/")
+        self._endpoint = f"{self._base_url}/chat/completions"
+        self._models_endpoint = f"{self._base_url}/models"
         headers: dict[str, str] = {"Content-Type": "application/json"}
         if profile.api_key:
             headers["Authorization"] = f"Bearer {profile.api_key}"
@@ -141,6 +143,7 @@ class OpenAICompatClient:
             client_kwargs["transport"] = transport
         self._client = httpx.Client(**client_kwargs)
         self._closed = False
+        self._fallback_rf_type: str = "json_object"
 
     @property
     def profile(self) -> LLMProfileConfig:
@@ -175,6 +178,40 @@ class OpenAICompatClient:
         if not self._closed:
             self._closed = True
             self._client.close()
+
+    def list_models(self) -> list[str]:
+        """Query `GET /v1/models` and return available model IDs without leaking httpx."""
+        if self._closed:
+            raise LLMTransportError("OpenAICompatClient is already closed")
+        try:
+            response = self._client.get(self._models_endpoint)
+        except httpx.TimeoutException as exc:
+            raise LLMTimeoutError(
+                f"LLM models request timed out ({self._models_endpoint}): {type(exc).__name__}"
+            ) from None
+        except httpx.HTTPError as exc:
+            raise LLMTransportError(
+                f"LLM transport error ({self._models_endpoint}): {type(exc).__name__}: {exc}"
+            ) from None
+
+        if response.status_code < 200 or response.status_code >= 300:
+            body_excerpt = (response.text or "").strip()[:400]
+            raise LLMTransportError(
+                f"LLM models API returned HTTP {response.status_code}: {body_excerpt}"
+            )
+        try:
+            data = response.json()
+        except ValueError as exc:
+            raise LLMTransportError(
+                f"LLM models API returned invalid JSON: {exc}"
+            ) from None
+        if not isinstance(data, dict) or not isinstance(data.get("data"), list):
+            raise LLMTransportError("LLM models API response missing 'data' list")
+        ids: list[str] = []
+        for item in data["data"]:
+            if isinstance(item, dict) and isinstance(item.get("id"), str) and item["id"].strip():
+                ids.append(item["id"].strip())
+        return ids
 
     def _base_payload(self, messages: list[dict[str, Any]]) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -312,10 +349,25 @@ class OpenAICompatClient:
                     "schema": json_schema,
                 },
             }
+            envelope = self._post_json(payload)
         else:
-            payload["response_format"] = {"type": "json_object"}
+            payload["response_format"] = {"type": self._fallback_rf_type}
+            try:
+                envelope = self._post_json(payload)
+            except LLMTransportError as exc:
+                msg_low = str(exc).lower()
+                if (
+                    self._fallback_rf_type == "json_object"
+                    and "http 400" in msg_low
+                    and ("response_format" in msg_low or "json_object" in msg_low)
+                ):
+                    # Servers like LM Studio only accept 'json_schema' or 'text' in response_format.
+                    self._fallback_rf_type = "text"
+                    payload["response_format"] = {"type": "text"}
+                    envelope = self._post_json(payload)
+                else:
+                    raise
 
-        envelope = self._post_json(payload)
         msg = self._extract_first_message(envelope)
 
         raw_content = _extract_text_content(msg.get("content"))

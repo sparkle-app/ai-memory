@@ -202,3 +202,54 @@ def test_error_mapping_hides_httpx_and_never_leaks_api_key() -> None:
     c_closed.close()
     with pytest.raises(LLMError, match="already closed"):
         c_closed.chat_with_tools([{"role": "user", "content": "hi"}])
+
+
+def test_list_models_and_lmstudio_json_object_to_text_fallback() -> None:
+    """list_models queries GET /v1/models; json_object_fallback degrades cleanly to 'text'
+    when a server (e.g. LM Studio) returns HTTP 400 rejecting response_format.type='json_object'.
+    """
+    seen_rf: list[Any] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path.endswith("/models"):
+            return httpx.Response(
+                200,
+                json={"object": "list", "data": [{"id": "qwen/qwen4-35b-a3b"}]},
+            )
+        body = json.loads(request.content.decode("utf-8"))
+        rf = body.get("response_format")
+        seen_rf.append(rf)
+        if rf == {"type": "json_object"}:
+            return httpx.Response(
+                400,
+                json={"error": "'response_format.type' must be 'json_schema' or 'text'"},
+            )
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "content": '```json\n{"turns": []}\n```',
+                        }
+                    }
+                ]
+            },
+        )
+
+    profile = LLMProfileConfig(
+        base_url="http://127.0.0.1:1235/v1",
+        model="qwen/qwen4-35b-a3b",
+        structured_mode="json_object_fallback",
+    )
+    with OpenAICompatClient(profile, transport=httpx.MockTransport(handler)) as client:
+        assert client.list_models() == ["qwen/qwen4-35b-a3b"]
+        r1 = client.chat_structured([{"role": "user", "content": "go"}], "p0", {})
+        r2 = client.chat_structured([{"role": "user", "content": "go2"}], "p0", {})
+
+    assert r1.data == {"turns": []}
+    assert r2.data == {"turns": []}
+    # First call tried json_object -> HTTP 400 -> degraded to text; second call went straight to text!
+    assert seen_rf == [{"type": "json_object"}, {"type": "text"}, {"type": "text"}]
+

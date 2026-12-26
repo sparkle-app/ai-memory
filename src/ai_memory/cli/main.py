@@ -23,16 +23,18 @@ import argparse
 import json
 import os
 import sys
+import tempfile
 import uuid
 from collections.abc import Callable, Sequence
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Any, TextIO
 
-from ai_memory.bench.runner import run_bench
+from ai_memory.bench.runner import LiveBenchConfig, run_bench
 from ai_memory.config import (
     ALLOWED_COMPRESSION_PRESETS,
     ALLOWED_PROJECTION_MODES,
+    ALLOWED_STRUCTURED_MODES,
     CompressionConfig,
     LLMProfileConfig,
     MemoryConfig,
@@ -1413,6 +1415,37 @@ def _cmd_profile(args: argparse.Namespace, *, stdout: TextIO) -> int:
     raise ValidationError(f"Unknown profile subcommand: {sub!r}")  # pragma: no cover
 
 
+def _build_live_bench_config(args: argparse.Namespace) -> LiveBenchConfig:
+    """Resolve LiveBenchConfig from optional --config plus explicit CLI overrides."""
+    raw_cfg_path: str | None = getattr(args, "config", None)
+    if raw_cfg_path:
+        placeholder_dir = Path(tempfile.gettempdir()) / "ai_memory_bench_cfg_placeholder"
+        mem_cfg = load_config(raw_cfg_path, data_dir=placeholder_dir)
+        solver = mem_cfg.solver_llm
+        archivist = mem_cfg.archivist_llm
+    else:
+        solver = LLMProfileConfig(temperature=0.2, read_timeout_sec=360.0)
+        archivist = LLMProfileConfig(temperature=0.0, read_timeout_sec=360.0)
+
+    overrides: dict[str, Any] = {}
+    if getattr(args, "base_url", None):
+        overrides["base_url"] = args.base_url
+    if getattr(args, "model", None):
+        overrides["model"] = args.model
+    if getattr(args, "read_timeout", None) is not None:
+        overrides["read_timeout_sec"] = float(args.read_timeout)
+    if getattr(args, "structured_mode", None):
+        overrides["structured_mode"] = args.structured_mode
+    if getattr(args, "max_tokens", None) is not None:
+        overrides["max_tokens"] = int(args.max_tokens)
+
+    if overrides:
+        solver = replace(solver, **overrides)
+        archivist = replace(archivist, **overrides)
+
+    return LiveBenchConfig(solver_llm=solver, archivist_llm=archivist)
+
+
 def _cmd_bench(args: argparse.Namespace, *, stdout: TextIO) -> int:
     rep_path: Path | None = None
     if args.report:
@@ -1431,7 +1464,8 @@ def _cmd_bench(args: argparse.Namespace, *, stdout: TextIO) -> int:
                 if tok:
                     selected.append(tok)
 
-    report = run_bench(mode=args.mode, scenarios=selected)
+    live_cfg = _build_live_bench_config(args) if args.mode == "live" else None
+    report = run_bench(mode=args.mode, scenarios=selected, live_config=live_cfg)
     payload = report.to_dict()
 
     if rep_path is not None:
@@ -1461,6 +1495,13 @@ def _cmd_bench(args: argparse.Namespace, *, stdout: TextIO) -> int:
         if r.error:
             line += f" :: {r.error}"
         lines.append(line)
+    if report.summary:
+        s = report.summary
+        lines.append(
+            f"  live summary: model={s.get('archivist_model')} calls={s.get('total_llm_calls')} "
+            f"avg_llm={s.get('avg_llm_latency_ms')}ms peak_llm={s.get('peak_llm_latency_ms')}ms "
+            f"retries={s.get('phase_retries_total')} tier2_errors={s.get('tier2_errors_count')}"
+        )
     if args.report:
         lines.append(f"  report written to: {args.report}")
 
@@ -1737,6 +1778,34 @@ def build_parser() -> argparse.ArgumentParser:
         "--report",
         default=None,
         help="Optional path to write full JSON benchmark report",
+    )
+    p_bench.add_argument(
+        "--base-url",
+        default=None,
+        help="Override OpenAI-compatible base_url for --mode live (e.g. http://127.0.0.1:1235/v1)",
+    )
+    p_bench.add_argument(
+        "--model",
+        default=None,
+        help="Override model ID for --mode live (e.g. qwen/qwen4-35b-a3b)",
+    )
+    p_bench.add_argument(
+        "--read-timeout",
+        type=float,
+        default=None,
+        help="Override HTTP read_timeout_sec for --mode live",
+    )
+    p_bench.add_argument(
+        "--structured-mode",
+        choices=sorted(ALLOWED_STRUCTURED_MODES),
+        default=None,
+        help="Override structured_mode for --mode live",
+    )
+    p_bench.add_argument(
+        "--max-tokens",
+        type=int,
+        default=None,
+        help="Optional explicit max_tokens override for --mode live",
     )
 
     return parser

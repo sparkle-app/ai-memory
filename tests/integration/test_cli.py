@@ -557,4 +557,85 @@ def test_iter2_minor2_bench_report_rejects_dir_and_cleans_tmp_on_replace_error(
     assert not any(".tmp." in p.name for p in tmp_path.iterdir())
 
 
+def test_stage6_bench_live_config_and_metrics_recorder(tmp_path: Path) -> None:
+    """Stage 6 unit coverage: _build_live_bench_config overrides & MetricsRecordingLLMClient."""
+    from ai_memory.bench.runner import (
+        LiveBenchConfig,
+        MetricsRecordingLLMClient,
+        _aggregate_live_summary,
+        ScenarioResult,
+    )
+    from ai_memory.cli.main import _build_live_bench_config, build_parser
+
+    parser = build_parser()
+    args = parser.parse_args(
+        [
+            "bench",
+            "--mode",
+            "live",
+            "--base-url",
+            "http://127.0.0.1:1235/v1",
+            "--model",
+            "qwen/qwen4-35b-a3b",
+            "--read-timeout",
+            "360",
+            "--structured-mode",
+            "json_object_fallback",
+            "--max-tokens",
+            "6144",
+        ]
+    )
+    live_cfg = _build_live_bench_config(args)
+    assert live_cfg.solver_llm.base_url == "http://127.0.0.1:1235/v1"
+    assert live_cfg.archivist_llm.model == "qwen/qwen4-35b-a3b"
+    assert live_cfg.archivist_llm.read_timeout_sec == 360.0
+    assert live_cfg.archivist_llm.structured_mode == "json_object_fallback"
+    assert live_cfg.archivist_llm.max_tokens == 6144
+
+    # MetricsRecordingLLMClient over MockTransport
+    h = ScriptedLLMHarness(
+        [
+            make_chat_response("hello"),
+            make_chat_response('{"turns": []}'),
+        ]
+    )
+    try:
+        rec = MetricsRecordingLLMClient(h.client)
+        rec.chat_with_tools([{"role": "user", "content": "hi"}])
+        rec.chat_structured([{"role": "user", "content": "go"}], "sleep_phase0_used_in_answer_v1", {})
+        snap = rec.snapshot_metrics()
+        assert snap["llm_calls"] == 2
+        assert snap["chat_calls"] == 1
+        assert snap["structured_calls"] == 1
+        assert snap["schema_counts"] == {"sleep_phase0_used_in_answer_v1": 1}
+        assert snap["total_tokens"] == 140
+    finally:
+        h.close()
+
+    summary = _aggregate_live_summary(
+        [
+            ScenarioResult(
+                scenario_id="S01",
+                name="test",
+                mode="live",
+                passed=True,
+                duration_ms=100.0,
+                metrics={
+                    "llm": snap,
+                    "phase_retries": {"phase1": 1},
+                    "tier2_errors": [{"error_code": "X"}],
+                },
+            )
+        ],
+        live_config=LiveBenchConfig.from_endpoint(
+            base_url="http://127.0.0.1:1235/v1", model="qwen/qwen4-35b-a3b"
+        ),
+        available_models=["qwen/qwen4-35b-a3b"],
+    )
+    assert summary["total_llm_calls"] == 2
+    assert summary["phase_retries_total"] == {"phase1": 1}
+    assert summary["tier2_errors_count"] == 1
+
+
+
 

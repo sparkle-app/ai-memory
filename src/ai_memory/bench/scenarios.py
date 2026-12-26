@@ -18,7 +18,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from ai_memory.bench.live_scenarios import LIVE_SCENARIOS
 from ai_memory.bench.runner import (
+    LiveBenchConfig,
     ScriptedLLMHarness,
     make_chat_response,
     make_expand_tool_call,
@@ -64,15 +66,17 @@ def _p1_payload(**overrides: Any) -> dict[str, Any]:
     return base
 
 DeterministicFn = Callable[[Path], tuple[dict[str, bool], dict[str, Any]]]
+LiveFn = Callable[[Path, LiveBenchConfig], tuple[dict[str, bool], dict[str, Any]]]
 
 
 @dataclass(frozen=True, slots=True)
 class ScenarioSpec:
-    """Registration metadata and deterministic runner for one S01-S15 scenario."""
+    """Registration metadata and deterministic/live runners for one S01-S15 scenario."""
 
     scenario_id: str
     name: str
     run_deterministic: DeterministicFn
+    run_live: LiveFn | None = None
 
 
 def _init_env(
@@ -2294,4 +2298,15 @@ SCENARIOS: dict[str, ScenarioSpec] = {
         name="Portability (VACUUM INTO/attach), Windows #/% paths, .lock & json_object_fallback",
         run_deterministic=_run_s15_deterministic,
     ),
+}
+
+# Attach live scenario runners to every registered ScenarioSpec (S01-S15)
+SCENARIOS = {
+    sid: ScenarioSpec(
+        scenario_id=spec.scenario_id,
+        name=spec.name,
+        run_deterministic=spec.run_deterministic,
+        run_live=LIVE_SCENARIOS.get(sid),
+    )
+    for sid, spec in SCENARIOS.items()
 }
