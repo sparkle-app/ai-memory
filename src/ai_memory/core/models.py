@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
@@ -51,6 +52,13 @@ ROLE_TO_TRUST_TIER: dict[Role, TrustTier] = {
 }
 
 TRUST_RANK: dict[TrustTier, int] = {"A": 1, "T": 2, "U": 3}
+
+
+def estimate_tokens(text: str) -> int:
+    """Conservative mixed RU/EN token estimator from docs/ARCHITECTURE.md §4.5 п. 1."""
+    if not text:
+        return 0
+    return math.ceil(len(text) / 3.0)
 
 
 @dataclass(frozen=True, slots=True)
@@ -333,6 +341,7 @@ class FtsNodeRow:
     fts_summary: str
     fts_body: str
     triggers: tuple[tuple[str, str], ...] = ()  # (normalized_phrase, lemmatized_phrase)
+    title: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -446,6 +455,15 @@ class TurnTrace:
     context_status: ContextStatus
     warnings: tuple[str, ...] = ()
     timings_ms: dict[str, float] = field(default_factory=dict)
+
+
+@dataclass(frozen=True, slots=True)
+class TurnResult:
+    """Top-level output DTO of one online chat turn."""
+
+    answer: str
+    trace: TurnTrace
+    context_status: ContextStatus
 
 
 @dataclass(frozen=True, slots=True)

@@ -956,6 +956,290 @@ class SQLiteStore:
         ).fetchone()
         return _row_to_node(row) if row is not None else None
 
+    def get_nodes_by_ids(self, node_ids: Sequence[str]) -> dict[str, Node]:
+        if not node_ids:
+            return {}
+        unique_ids = list(dict.fromkeys(node_ids))
+        placeholders = ",".join("?" for _ in unique_ids)
+        rows = self.conn.execute(
+            f"SELECT * FROM nodes WHERE node_id IN ({placeholders})",
+            unique_ids,
+        ).fetchall()
+        return {str(r["node_id"]): _row_to_node(r) for r in rows}
+
+    def get_active_edges_for_nodes(self, node_ids: Sequence[str]) -> list[Edge]:
+        """Return all active edges incident to any node_id where BOTH endpoints are active."""
+        if not node_ids:
+            return []
+        unique_ids = list(dict.fromkeys(node_ids))
+        placeholders = ",".join("?" for _ in unique_ids)
+        rows = self.conn.execute(
+            f"""
+            SELECT e.*
+            FROM edges e
+            JOIN nodes ns ON ns.node_id = e.src_id AND ns.status = 'active'
+            JOIN nodes nd ON nd.node_id = e.dst_id AND nd.status = 'active'
+            WHERE e.status = 'active'
+              AND (e.src_id IN ({placeholders}) OR e.dst_id IN ({placeholders}))
+            ORDER BY e.src_id ASC, e.dst_id ASC, e.relation_type ASC
+            """,
+            [*unique_ids, *unique_ids],
+        ).fetchall()
+        return [_row_to_edge(r) for r in rows]
+
+    def get_node_activations_for_nodes(
+        self, node_ids: Sequence[str]
+    ) -> dict[str, list[NodeActivation]]:
+        if not node_ids:
+            return {}
+        unique_ids = list(dict.fromkeys(node_ids))
+        placeholders = ",".join("?" for _ in unique_ids)
+        rows = self.conn.execute(
+            f"""
+            SELECT * FROM node_activations
+            WHERE node_id IN ({placeholders})
+            ORDER BY node_id ASC, event_seq DESC, activation_id DESC
+            """,
+            unique_ids,
+        ).fetchall()
+        grouped: dict[str, list[NodeActivation]] = {nid: [] for nid in unique_ids}
+        for r in rows:
+            grouped[str(r["node_id"])].append(_row_to_node_activation(r))
+        return grouped
+
+    def has_pending_outside_window(
+        self, session_id: str, window_start_id: int
+    ) -> bool:
+        """Fast-path check (§4.4 п. 1) for pending events outside current session history."""
+        row = self.conn.execute(
+            """
+            SELECT 1 FROM events
+            WHERE sleep_status = 'pending'
+              AND (session_id != ? OR id < ?)
+            LIMIT 1
+            """,
+            (session_id, window_start_id),
+        ).fetchone()
+        return row is not None
+
+    def get_session_dialogue_events(
+        self, session_id: str, *, before_event_id: int | None = None
+    ) -> list[Event]:
+        """Return clean chronological user/assistant dialogue events for a session (§4.5)."""
+        if before_event_id is not None:
+            rows = self.conn.execute(
+                """
+                SELECT * FROM events
+                WHERE session_id = ?
+                  AND id < ?
+                  AND role IN ('user', 'assistant')
+                  AND sleep_status != 'skipped'
+                ORDER BY id ASC
+                """,
+                (session_id, before_event_id),
+            ).fetchall()
+        else:
+            rows = self.conn.execute(
+                """
+                SELECT * FROM events
+                WHERE session_id = ?
+                  AND role IN ('user', 'assistant')
+                  AND sleep_status != 'skipped'
+                ORDER BY id ASC
+                """,
+                (session_id,),
+            ).fetchall()
+        return [_row_to_event(r) for r in rows]
+
+    def count_dropped_pending_turns(
+        self, session_id: str, window_start_id: int
+    ) -> int:
+        """Count logical turns among pending events in THIS session dropped before history window.
+
+        Counts logical turn boundaries (starting on role='user' or first dropped pending
+        event) so both `--seq-mode turns` and `--seq-mode session` report accurate counts.
+        """
+        rows = self.conn.execute(
+            """
+            SELECT role
+            FROM events
+            WHERE session_id = ?
+              AND id < ?
+              AND sleep_status = 'pending'
+            ORDER BY id ASC
+            """,
+            (session_id, window_start_id),
+        ).fetchall()
+        if not rows:
+            return 0
+        turns = 0
+        in_turn = False
+        for row in rows:
+            if row["role"] == "user" or not in_turn:
+                turns += 1
+                in_turn = True
+        return turns
+
+    def record_online_turn_activations(
+        self,
+        *,
+        event_seq: int,
+        assistant_event_id: int,
+        expanded_node_ids: Sequence[str],
+        cited_node_ids: Sequence[str],
+        transition_pairs: Sequence[tuple[str, str]],
+    ) -> dict[str, int]:
+        """Atomically record online conscious activations, directed transitions, and symmetric
+        co-activations strictly per §4.6 п. 1.
+        """
+        if isinstance(event_seq, bool) or event_seq < 0:
+            raise ValidationError(f"event_seq must be a non-negative int, got {event_seq!r}")
+
+        now = _utc_now_iso()
+        ordered_candidates: list[tuple[str, ActivationKind]] = []
+        seen_cand: set[str] = set()
+        for nid in expanded_node_ids:
+            if nid not in seen_cand:
+                seen_cand.add(nid)
+                ordered_candidates.append((nid, "expand_node"))
+        for nid in cited_node_ids:
+            if nid not in seen_cand:
+                seen_cand.add(nid)
+                ordered_candidates.append((nid, "used_in_answer"))
+
+        activations_recorded = 0
+        transitions_updated = 0
+        co_activations_updated = 0
+
+        try:
+            with self.write_transaction() as conn:
+                # 1. Conscious node activations (strictly active nodes, <= 1 per (node_id, event_seq))
+                online_active_ids: list[str] = []
+                for nid, kind in ordered_candidates:
+                    nrow = conn.execute(
+                        "SELECT status FROM nodes WHERE node_id = ?", (nid,)
+                    ).fetchone()
+                    if nrow is None or nrow["status"] != "active":
+                        continue
+                    online_active_ids.append(nid)
+                    dup = conn.execute(
+                        """
+                        SELECT 1 FROM node_activations
+                        WHERE node_id = ?
+                          AND event_seq = ?
+                          AND activation_kind IN ('expand_node', 'used_in_answer')
+                        LIMIT 1
+                        """,
+                        (nid, event_seq),
+                    ).fetchone()
+                    if dup is not None:
+                        continue
+                    conn.execute(
+                        """
+                        INSERT INTO node_activations (
+                            node_id, event_seq, event_id, activation_kind, created_at
+                        ) VALUES (?, ?, ?, ?, ?)
+                        """,
+                        (nid, event_seq, assistant_event_id, kind, now),
+                    )
+                    conn.execute(
+                        """
+                        UPDATE nodes
+                        SET activation_count = activation_count + 1,
+                            last_activated_event_seq = COALESCE(
+                                MAX(last_activated_event_seq, ?),
+                                last_activated_event_seq,
+                                ?
+                            ),
+                            updated_at = ?
+                        WHERE node_id = ?
+                        """,
+                        (event_seq, event_seq, now, nid),
+                    )
+                    activations_recorded += 1
+
+                # 2. Directed transition_count (only src=A -> dst=B, <= 1 per edge per turn;
+                #    does NOT increment co_activation_count!)
+                updated_tr: set[tuple[str, str, str]] = set()
+                for src_id, dst_id in transition_pairs:
+                    if src_id == dst_id:
+                        continue
+                    erows = conn.execute(
+                        """
+                        SELECT e.src_id, e.dst_id, e.relation_type
+                        FROM edges e
+                        JOIN nodes ns ON ns.node_id = e.src_id AND ns.status = 'active'
+                        JOIN nodes nd ON nd.node_id = e.dst_id AND nd.status = 'active'
+                        WHERE e.status = 'active'
+                          AND e.src_id = ?
+                          AND e.dst_id = ?
+                        """,
+                        (src_id, dst_id),
+                    ).fetchall()
+                    for er in erows:
+                        ek = (str(er["src_id"]), str(er["dst_id"]), str(er["relation_type"]))
+                        if ek in updated_tr:
+                            continue
+                        updated_tr.add(ek)
+                        conn.execute(
+                            """
+                            UPDATE edges
+                            SET transition_count = transition_count + 1,
+                                updated_at = ?
+                            WHERE src_id = ? AND dst_id = ? AND relation_type = ?
+                            """,
+                            (now, ek[0], ek[1], ek[2]),
+                        )
+                        transitions_updated += 1
+
+                # 3. Symmetric co_activation_count strictly between pairs {X, Y} where BOTH
+                #    were consciously activated online in this turn (regardless of edge direction)
+                pool = sorted(set(online_active_ids))
+                updated_co: set[tuple[str, str, str]] = set()
+                for i in range(len(pool)):
+                    for j in range(i + 1, len(pool)):
+                        u, v = pool[i], pool[j]
+                        erows = conn.execute(
+                            """
+                            SELECT src_id, dst_id, relation_type, last_co_activated_seq
+                            FROM edges
+                            WHERE status = 'active'
+                              AND ((src_id = ? AND dst_id = ?) OR (src_id = ? AND dst_id = ?))
+                            """,
+                            (u, v, v, u),
+                        ).fetchall()
+                        for er in erows:
+                            ek = (
+                                str(er["src_id"]),
+                                str(er["dst_id"]),
+                                str(er["relation_type"]),
+                            )
+                            if ek in updated_co:
+                                continue
+                            updated_co.add(ek)
+                            new_seq = _null_safe_max(
+                                er["last_co_activated_seq"], event_seq
+                            )
+                            conn.execute(
+                                """
+                                UPDATE edges
+                                SET co_activation_count = co_activation_count + 1,
+                                    last_co_activated_seq = ?,
+                                    updated_at = ?
+                                WHERE src_id = ? AND dst_id = ? AND relation_type = ?
+                                """,
+                                (new_seq, now, ek[0], ek[1], ek[2]),
+                            )
+                            co_activations_updated += 1
+
+                return {
+                    "activations_recorded": activations_recorded,
+                    "transitions_updated": transitions_updated,
+                    "co_activations_updated": co_activations_updated,
+                }
+        except sqlite3.Error as exc:
+            raise StorageError(f"Failed to record online turn activations: {exc}") from exc
+
     def get_node_triggers(self, node_ids: Sequence[str]) -> dict[str, list[Trigger]]:
         if not node_ids:
             return {}
@@ -991,6 +1275,7 @@ class SQLiteStore:
             rows = self.conn.execute(
                 """
                 SELECT n.node_id,
+                       n.title,
                        bm25(nodes_fts, 0.0, :w_title, :w_triggers, :w_summary, :w_body) AS raw_bm25,
                        nodes_fts.fts_title,
                        nodes_fts.fts_triggers,
@@ -1046,6 +1331,7 @@ class SQLiteStore:
                 fts_summary=str(r["fts_summary"]),
                 fts_body=str(r["fts_body"]),
                 triggers=tuple(triggers_by_node[str(r["node_id"])]),
+                title=str(r["title"]),
             )
             for r in rows
         ]

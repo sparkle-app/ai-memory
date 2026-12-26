@@ -13,10 +13,12 @@ from ai_memory.core.models import (
     ChatTurnResponse,
     Conflict,
     ConflictCandidate,
+    Edge,
     Event,
     FtsNodeRow,
     L1SnapshotState,
     Node,
+    NodeActivation,
     NodeCreateInput,
     NodeWithNeighbors,
     PendingEventHit,
@@ -176,6 +178,36 @@ class StoragePort(Protocol):
     def create_node(self, node_input: NodeCreateInput) -> Node: ...
 
     def get_node(self, node_id: str) -> Node | None: ...
+
+    def get_nodes_by_ids(self, node_ids: Sequence[str]) -> dict[str, Node]: ...
+
+    def get_active_edges_for_nodes(self, node_ids: Sequence[str]) -> list[Edge]: ...
+
+    def get_node_activations_for_nodes(
+        self, node_ids: Sequence[str]
+    ) -> dict[str, list[NodeActivation]]: ...
+
+    def has_pending_outside_window(
+        self, session_id: str, window_start_id: int
+    ) -> bool: ...
+
+    def get_session_dialogue_events(
+        self, session_id: str, *, before_event_id: int | None = None
+    ) -> list[Event]: ...
+
+    def count_dropped_pending_turns(
+        self, session_id: str, window_start_id: int
+    ) -> int: ...
+
+    def record_online_turn_activations(
+        self,
+        *,
+        event_seq: int,
+        assistant_event_id: int,
+        expanded_node_ids: Sequence[str],
+        cited_node_ids: Sequence[str],
+        transition_pairs: Sequence[tuple[str, str]],
+    ) -> dict[str, int]: ...
 
     def get_node_triggers(
         self, node_ids: Sequence[str]
