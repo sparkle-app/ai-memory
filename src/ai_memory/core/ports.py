@@ -168,6 +168,20 @@ class StoragePort(Protocol):
 
     def get_unprocessed_events(self, limit: int | None = None) -> list[Event]: ...
 
+    def get_events_by_ids(self, event_ids: Sequence[int]) -> dict[int, Event]: ...
+
+    def find_existing_external_ids(
+        self, source: str, external_ids: Sequence[str]
+    ) -> set[str]: ...
+
+    def import_events_batch_atomic(
+        self,
+        *,
+        sessions: Sequence[Mapping[str, Any]],
+        turns_with_events: Sequence[Sequence[Mapping[str, Any]]],
+        seq_mode: str,
+    ) -> dict[str, int]: ...
+
     def mark_events_processed(
         self,
         event_ids: Sequence[int],
@@ -347,6 +361,7 @@ class StoragePort(Protocol):
         forgetting_cfg: ForgettingConfig | None = None,
         series_created_node_ids: Sequence[str] = (),
         series_l1_changed_before: bool = False,
+        ops_rejected_count: int = 0,
         report_extra: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]: ...
 

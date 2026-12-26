@@ -619,8 +619,139 @@ class Tier2Validator:
         *,
         shown_n1_n2_by_assistant_event_id: Mapping[int, set[str]],
     ) -> ValidatedPhase0Result:
+        """Validate Phase 0 output supporting both canonical §6.3 `turns` and flat `used_nodes`."""
         errors: list[ValidationErrorDetail] = []
         allowed: list[dict[str, Any]] = []
+        seen_pairs: set[tuple[int, str]] = set()
+
+        def _validate_pair(asst_eid: Any, node_id: Any, idx: int, field_prefix: str) -> None:
+            if not _is_positive_int(asst_eid):
+                errors.append(
+                    ValidationErrorDetail(
+                        op_type="record_used_in_answer",
+                        op_index=idx,
+                        field=f"{field_prefix}assistant_event_id",
+                        error_code="INVALID_EVENT_ID",
+                        hint="assistant_event_id must be a positive int",
+                    )
+                )
+                return
+            if not _is_valid_id(node_id):
+                errors.append(
+                    ValidationErrorDetail(
+                        op_type="record_used_in_answer",
+                        op_index=idx,
+                        field=f"{field_prefix}node_id",
+                        error_code="INVALID_NODE_ID",
+                        hint="node_id must be a non-empty identifier",
+                    )
+                )
+                return
+            whitelist = shown_n1_n2_by_assistant_event_id.get(asst_eid)
+            if whitelist is None or node_id not in whitelist:
+                errors.append(
+                    ValidationErrorDetail(
+                        op_type="record_used_in_answer",
+                        op_index=idx,
+                        field=f"{field_prefix}node_id",
+                        error_code="NOT_IN_SHOWN_WHITELIST",
+                        hint=(
+                            f"node_id={node_id!r} was not in shown_n1_n2_ids "
+                            f"of assistant_event_id={asst_eid}"
+                        ),
+                    )
+                )
+                return
+            ev = self._db_events.get(asst_eid)
+            if ev is None:
+                errors.append(
+                    ValidationErrorDetail(
+                        op_type="record_used_in_answer",
+                        op_index=idx,
+                        field=f"{field_prefix}assistant_event_id",
+                        error_code="EVENT_NOT_FOUND",
+                        hint=f"Event {asst_eid} not found in L2",
+                    )
+                )
+                return
+            pair_key = (int(asst_eid), str(node_id))
+            if pair_key in seen_pairs:
+                return
+            seen_pairs.add(pair_key)
+            allowed.append(
+                {
+                    "assistant_event_id": int(asst_eid),
+                    "event_seq": ev.event_seq,
+                    "node_id": str(node_id),
+                }
+            )
+
+        if "turns" in payload:
+            turns = payload.get("turns")
+            if not isinstance(turns, list):
+                return ValidatedPhase0Result(
+                    errors=(
+                        ValidationErrorDetail(
+                            op_type="record_used_in_answer",
+                            op_index=0,
+                            field="turns",
+                            error_code="TYPE_ERROR",
+                            hint="turns must be a list of {assistant_event_id, used_node_ids}",
+                        ),
+                    ),
+                    allowed_items=(),
+                )
+            for idx, turn_item in enumerate(turns):
+                if not isinstance(turn_item, dict):
+                    errors.append(
+                        ValidationErrorDetail(
+                            op_type="record_used_in_answer",
+                            op_index=idx,
+                            field=f"turns[{idx}]",
+                            error_code="TYPE_ERROR",
+                            hint="Each turn entry must be an object",
+                        )
+                    )
+                    continue
+                asst_eid = turn_item.get("assistant_event_id")
+                used_ids = turn_item.get("used_node_ids")
+                if not _is_positive_int(asst_eid):
+                    errors.append(
+                        ValidationErrorDetail(
+                            op_type="record_used_in_answer",
+                            op_index=idx,
+                            field="assistant_event_id",
+                            error_code="INVALID_EVENT_ID",
+                            hint="assistant_event_id must be a positive int",
+                        )
+                    )
+                    continue
+                if asst_eid not in shown_n1_n2_by_assistant_event_id:
+                    errors.append(
+                        ValidationErrorDetail(
+                            op_type="record_used_in_answer",
+                            op_index=idx,
+                            field="assistant_event_id",
+                            error_code="UNKNOWN_ASSISTANT_EVENT",
+                            hint=f"assistant_event_id={asst_eid} is not in Phase 0 candidate turns",
+                        )
+                    )
+                    continue
+                if not isinstance(used_ids, list):
+                    errors.append(
+                        ValidationErrorDetail(
+                            op_type="record_used_in_answer",
+                            op_index=idx,
+                            field="used_node_ids",
+                            error_code="TYPE_ERROR",
+                            hint="used_node_ids must be a list of node_id strings",
+                        )
+                    )
+                    continue
+                for n_idx, nid in enumerate(used_ids):
+                    _validate_pair(asst_eid, nid, idx, f"used_node_ids[{n_idx}].")
+            return ValidatedPhase0Result(errors=tuple(errors), allowed_items=tuple(allowed))
+
         items = payload.get("used_nodes")
         if not isinstance(items, list):
             return ValidatedPhase0Result(
@@ -628,9 +759,9 @@ class Tier2Validator:
                     ValidationErrorDetail(
                         op_type="record_used_in_answer",
                         op_index=0,
-                        field="used_nodes",
+                        field="turns",
                         error_code="TYPE_ERROR",
-                        hint="used_nodes must be a list",
+                        hint="Payload must contain 'turns' (list of {assistant_event_id, used_node_ids})",
                     ),
                 ),
                 allowed_items=(),
@@ -648,64 +779,7 @@ class Tier2Validator:
                     )
                 )
                 continue
-            asst_eid = item.get("assistant_event_id")
-            node_id = item.get("node_id")
-            if not _is_positive_int(asst_eid):
-                errors.append(
-                    ValidationErrorDetail(
-                        op_type="record_used_in_answer",
-                        op_index=idx,
-                        field="assistant_event_id",
-                        error_code="INVALID_EVENT_ID",
-                        hint="assistant_event_id must be a positive int",
-                    )
-                )
-                continue
-            if not _is_valid_id(node_id):
-                errors.append(
-                    ValidationErrorDetail(
-                        op_type="record_used_in_answer",
-                        op_index=idx,
-                        field="node_id",
-                        error_code="INVALID_NODE_ID",
-                        hint="node_id must be a non-empty identifier",
-                    )
-                )
-                continue
-            whitelist = shown_n1_n2_by_assistant_event_id.get(asst_eid)
-            if whitelist is None or node_id not in whitelist:
-                errors.append(
-                    ValidationErrorDetail(
-                        op_type="record_used_in_answer",
-                        op_index=idx,
-                        field="node_id",
-                        error_code="NOT_IN_SHOWN_WHITELIST",
-                        hint=(
-                            f"node_id={node_id!r} was not in shown_n1_n2_ids "
-                            f"of assistant_event_id={asst_eid}"
-                        ),
-                    )
-                )
-                continue
-            ev = self._db_events.get(asst_eid)
-            if ev is None:
-                errors.append(
-                    ValidationErrorDetail(
-                        op_type="record_used_in_answer",
-                        op_index=idx,
-                        field="assistant_event_id",
-                        error_code="EVENT_NOT_FOUND",
-                        hint=f"Event {asst_eid} not found in L2",
-                    )
-                )
-                continue
-            allowed.append(
-                {
-                    "assistant_event_id": int(asst_eid),
-                    "event_seq": ev.event_seq,
-                    "node_id": node_id,
-                }
-            )
+            _validate_pair(item.get("assistant_event_id"), item.get("node_id"), idx, "")
 
         return ValidatedPhase0Result(errors=tuple(errors), allowed_items=tuple(allowed))
 

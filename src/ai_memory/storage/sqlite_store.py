@@ -712,6 +712,220 @@ class SQLiteStore:
             ).fetchall()
         return [_row_to_event(r) for r in rows]
 
+    def get_events_by_ids(self, event_ids: Sequence[int]) -> dict[int, Event]:
+        """Batch-fetch L2 events by primary key id."""
+        if not event_ids:
+            return {}
+        unique_ids = list(dict.fromkeys(int(eid) for eid in event_ids))
+        out: dict[int, Event] = {}
+        # Chunk at 500 to stay well under SQLite SQLITE_MAX_VARIABLE_NUMBER
+        for i in range(0, len(unique_ids), 500):
+            chunk = unique_ids[i : i + 500]
+            ph = ",".join("?" for _ in chunk)
+            rows = self.conn.execute(
+                f"SELECT * FROM events WHERE id IN ({ph})",
+                chunk,
+            ).fetchall()
+            for r in rows:
+                ev = _row_to_event(r)
+                out[ev.id] = ev
+        return out
+
+    def find_existing_external_ids(
+        self, source: str, external_ids: Sequence[str]
+    ) -> set[str]:
+        """Read-only lookup of already-imported external_ids (used by import --dry-run)."""
+        if not external_ids:
+            return set()
+        unique_ids = list(dict.fromkeys(external_ids))
+        found: set[str] = set()
+        for i in range(0, len(unique_ids), 500):
+            chunk = unique_ids[i : i + 500]
+            ph = ",".join("?" for _ in chunk)
+            rows = self.conn.execute(
+                f"SELECT external_id FROM events WHERE source = ? AND external_id IN ({ph})",
+                [source, *chunk],
+            ).fetchall()
+            for r in rows:
+                if r["external_id"] is not None:
+                    found.add(str(r["external_id"]))
+        return found
+
+    def import_events_batch_atomic(
+        self,
+        *,
+        sessions: Sequence[Mapping[str, Any]],
+        turns_with_events: Sequence[Sequence[Mapping[str, Any]]],
+        seq_mode: str,
+    ) -> dict[str, int]:
+        """Atomically import sessions and events in a single BEGIN IMMEDIATE transaction (§7.1).
+
+        - Uses ON CONFLICT(source, external_id) WHERE external_id IS NOT NULL DO NOTHING
+          (never INSERT OR REPLACE).
+        - Inserts into events_fts ONLY when cursor.rowcount == 1 AND sleep_status != 'skipped'.
+        - Increments kv_state.event_seq strictly for real new non-skipped inserts:
+          * seq_mode == 'turns': +1 per logical turn with >=1 new non-skipped row;
+          * seq_mode == 'session': +1 once per file iff >=1 new non-skipped row overall.
+        """
+        if seq_mode not in ("turns", "session"):
+            raise ValidationError(f"Unsupported seq_mode: {seq_mode!r}")
+
+        now = _utc_now_iso()
+        inserted_count = 0
+        duplicate_count = 0
+        skipped_inserted = 0
+        pending_inserted = 0
+        ticks_added = 0
+
+        try:
+            with self.write_transaction() as conn:
+                sessions_by_id: dict[str, Mapping[str, Any]] = {
+                    str(sess["session_id"]): sess for sess in sessions
+                }
+                ensured_sessions: set[str] = set()
+
+                def _ensure_session_lazy(sid: str) -> None:
+                    # MINOR-4: Create session row ONLY when a genuinely new event is inserted!
+                    if sid in ensured_sessions:
+                        return
+                    sess = sessions_by_id.get(sid, {"session_id": sid})
+                    conn.execute(
+                        """
+                        INSERT OR IGNORE INTO sessions (
+                            session_id, title, source, created_at, updated_at, metadata_json
+                        ) VALUES (?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            sid,
+                            sess.get("title"),
+                            str(sess.get("source", "import_md")),
+                            now,
+                            now,
+                            _canonical_json(dict(sess.get("metadata") or {})),
+                        ),
+                    )
+                    ensured_sessions.add(sid)
+
+                seq_row = conn.execute(
+                    "SELECT value FROM kv_state WHERE key = 'event_seq'"
+                ).fetchone()
+                cur_seq = int(seq_row["value"]) if seq_row is not None else 0
+
+                def _exists_ext(src: str, ext_id: str | None) -> bool:
+                    if ext_id is None:
+                        return False
+                    r = conn.execute(
+                        "SELECT 1 FROM events WHERE source = ? AND external_id = ? LIMIT 1",
+                        (src, ext_id),
+                    ).fetchone()
+                    return r is not None
+
+                session_tick_bumped = False
+
+                for turn_items in turns_with_events:
+                    if not turn_items:
+                        continue
+
+                    # Pre-check whether this turn has at least 1 NEW non-skipped event
+                    # (deduplicating intra-batch external_ids too)
+                    has_new_non_skipped = any(
+                        item["sleep_status"] != "skipped"
+                        and not _exists_ext(str(item["source"]), item.get("external_id"))
+                        for item in turn_items
+                    )
+
+                    if seq_mode == "turns" and has_new_non_skipped:
+                        cur_seq += 1
+                        ticks_added += 1
+                    elif (
+                        seq_mode == "session"
+                        and has_new_non_skipped
+                        and not session_tick_bumped
+                    ):
+                        cur_seq += 1
+                        ticks_added += 1
+                        session_tick_bumped = True
+
+                    turn_seq = cur_seq
+                    for item in turn_items:
+                        role = str(item["role"])
+                        if role not in ROLE_TO_TRUST_TIER:
+                            raise ValidationError(f"Unsupported event role: {role!r}")
+                        trust_tier = ROLE_TO_TRUST_TIER[role]  # type: ignore[index]
+                        sleep_status = str(item["sleep_status"])
+                        content = str(item["content"])
+                        source = str(item["source"])
+                        external_id = item.get("external_id")
+                        if _exists_ext(source, external_id):
+                            duplicate_count += 1
+                            continue
+                        sid = str(item["session_id"])
+                        _ensure_session_lazy(sid)
+                        meta_json = _canonical_json(dict(item.get("metadata") or {}))
+                        c_hash = _content_hash(role, content)
+                        created_at = str(item.get("created_at") or now)
+
+                        cur = conn.execute(
+                            """
+                            INSERT INTO events (
+                                session_id, event_seq, role, trust_tier, content,
+                                tool_name, tool_call_id, source, external_id,
+                                content_hash, sleep_status, sleep_run_id,
+                                processed_at, created_at, metadata_json
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?)
+                            ON CONFLICT(source, external_id)
+                            WHERE external_id IS NOT NULL
+                            DO NOTHING
+                            """,
+                            (
+                                sid,
+                                turn_seq,
+                                role,
+                                trust_tier,
+                                content,
+                                item.get("tool_name"),
+                                item.get("tool_call_id"),
+                                source,
+                                external_id,
+                                c_hash,
+                                sleep_status,
+                                created_at,
+                                meta_json,
+                            ),
+                        )
+                        if cur.rowcount == 0:
+                            duplicate_count += 1
+                            continue
+
+                        event_id = int(cur.lastrowid)
+                        inserted_count += 1
+                        if sleep_status == "skipped":
+                            skipped_inserted += 1
+                        else:
+                            pending_inserted += 1
+                            body_fts = self._analyzer.build_fts_document(content)
+                            conn.execute(
+                                "INSERT INTO events_fts (rowid, body_fts_norm) VALUES (?, ?)",
+                                (event_id, body_fts),
+                            )
+
+                if ticks_added > 0:
+                    conn.execute(
+                        "UPDATE kv_state SET value = ?, updated_at = ? WHERE key = 'event_seq'",
+                        (str(cur_seq), now),
+                    )
+
+                return {
+                    "inserted_count": inserted_count,
+                    "duplicate_count": duplicate_count,
+                    "skipped_inserted": skipped_inserted,
+                    "pending_inserted": pending_inserted,
+                    "ticks_added": ticks_added,
+                    "final_event_seq": cur_seq,
+                }
+        except sqlite3.Error as exc:
+            raise StorageError(f"Failed to import events batch: {exc}") from exc
+
     def mark_events_processed(
         self,
         event_ids: Sequence[int],
@@ -3295,6 +3509,7 @@ class SQLiteStore:
         forgetting_cfg: ForgettingConfig | None = None,
         series_created_node_ids: Sequence[str] = (),
         series_l1_changed_before: bool = False,
+        ops_rejected_count: int = 0,
         report_extra: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Execute Phase 4 SQLite BEGIN IMMEDIATE commit keeping sleep_runs.status='running'."""
@@ -3968,10 +4183,17 @@ class SQLiteStore:
                     UPDATE sleep_runs
                     SET events_processed_count = ?,
                         ops_applied_count = ?,
+                        ops_rejected_count = ?,
                         report_json = ?
                     WHERE sleep_run_id = ?
                     """,
-                    (events_marked, ops_applied, _canonical_json(existing_report), sleep_run_id),
+                    (
+                        events_marked,
+                        ops_applied,
+                        int(ops_rejected_count),
+                        _canonical_json(existing_report),
+                        sleep_run_id,
+                    ),
                 )
 
                 return {

@@ -468,7 +468,7 @@ class TurnResult:
 
 @dataclass(frozen=True, slots=True)
 class SleepReport:
-    """Structured report for a sleep run (or multi-batch sleep call)."""
+    """Structured report for a single sleep run."""
 
     sleep_run_id: int
     status: SleepRunStatus
@@ -482,6 +482,46 @@ class SleepReport:
     archived_u_nodes: tuple[str, ...] = ()
     warnings: tuple[str, ...] = ()
     error_message: str | None = None
+    phase_retries: dict[str, int] = field(default_factory=dict)
+    ops_by_type: dict[str, int] = field(default_factory=dict)
+    dropped_ops: tuple[dict[str, Any], ...] = ()
+    forgetting_ran: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class SleepSeriesReport:
+    """Aggregated report for a multi-batch `SleepPipeline.run_sleep()` invocation."""
+
+    runs: tuple[SleepReport, ...]
+    batches_executed: int
+    pending_remaining: int
+    total_events_processed: int
+    total_events_tokens: int
+    forgetting_ran: bool
+    dry_run: bool = False
+    warnings: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class ImportReport:
+    """Structured report for `ImportPipeline.import_file()` (§7.1)."""
+
+    source_path: str
+    detected_format: str
+    session_ids: tuple[str, ...]
+    seq_mode: Literal["turns", "session"]
+    dry_run: bool
+    total_parsed: int
+    inserted_count: int
+    duplicate_count: int
+    skipped_system_count: int
+    logical_turns_parsed: int
+    event_seq_ticks_added: int
+    estimated_tokens: int
+    estimated_sleep_batches: int
+    roles_breakdown: dict[str, int] = field(default_factory=dict)
+    warnings: tuple[str, ...] = ()
+    sleep_report: SleepSeriesReport | None = None
 
 
 @dataclass(frozen=True, slots=True)

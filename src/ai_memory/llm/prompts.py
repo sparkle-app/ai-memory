@@ -1,16 +1,19 @@
-"""Prompt templates, token estimation, and Solver tool definitions (§4.5).
-
-Stage 3 covers the online Solver prompt, KV-cache-friendly L0 prefix rendering,
-dynamic tail assembly, and the sole MVP online tool `expand_node`.
-Archivist Sleep Phase 0-3 prompts will be appended in Stage 4.
-"""
+"""Prompt templates for online Solver (§4.5) and offline Archivist Sleep Phases 0-3 (§6.2-6.3)."""
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+import json
+from collections.abc import Mapping, Sequence
 from typing import Any
 
-from ai_memory.core.models import Node, estimate_tokens
+from ai_memory.config import CompressionConfig
+from ai_memory.core.models import Conflict, Event, Node, ValidationErrorDetail, estimate_tokens
+from ai_memory.llm.schemas import (
+    SLEEP_PHASE0_SCHEMA,
+    SLEEP_PHASE1_SCHEMA,
+    SLEEP_PHASE2_SCHEMA,
+    SLEEP_PHASE3_SCHEMA,
+)
 
 EXPAND_NODE_TOOL: dict[str, Any] = {
     "type": "function",
@@ -108,3 +111,250 @@ def build_dynamic_user_message(
         sections.append(pending_events_xml.strip())
     sections.append(f"<user_message>\n{user_text}\n</user_message>")
     return "\n\n".join(sections)
+
+
+# ----------------------------------------------------------------------
+# Offline Archivist Sleep Prompts (Phases 0-3, docs/ARCHITECTURE.md §6.2-6.3)
+# ----------------------------------------------------------------------
+
+
+def _append_fallback_schema(system_prompt: str, schema: dict[str, Any], include_schema: bool) -> str:
+    if not include_schema:
+        return system_prompt
+    schema_str = json.dumps(schema, ensure_ascii=False, separators=(",", ":"))
+    return (
+        f"{system_prompt}\n\n"
+        "ВАЖНО (режим json_object_fallback): верни СТРОГО один валидный JSON-объект, "
+        f"точно соответствующий следующей JSON Schema:\n{schema_str}"
+    )
+
+
+def build_retry_feedback_message(errors: Sequence[ValidationErrorDetail]) -> dict[str, Any]:
+    """Format structured Tier-2 REJECT_RETRY errors for Archivist self-correction (§6.2)."""
+    lines = [
+        "Предыдущий JSON отклонён детерминированным валидатором Tier-2. "
+        "Исправь ВСЕ перечисленные ошибки и верни полный исправленный JSON-объект:"
+    ]
+    for err in errors:
+        lines.append(
+            f"- [{err.op_type}#{err.op_index}] field={err.field!r} "
+            f"code={err.error_code}: {err.hint}"
+        )
+    return {"role": "user", "content": "\n".join(lines)}
+
+
+def build_phase0_messages(
+    *,
+    turn_items: Sequence[Mapping[str, Any]],
+    include_schema_in_prompt: bool = False,
+) -> list[dict[str, Any]]:
+    """Build Phase 0 (RecordUsed) messages for evaluating shown_n1_n2_ids."""
+    sys_text = (
+        "Ты — Архивариус памяти (Phase 0: RecordUsed).\n"
+        "Задача: для каждого хода диалога определить, какие именно узлы из показанного "
+        "списка кандидатов (shown_n1_n2_ids) РЕАЛЬНО повлияли на ответ ассистента.\n"
+        "Жёсткие правила:\n"
+        "1. Разрешено возвращать ТОЛЬКО node_id из белого списка кандидатов конкретного хода.\n"
+        "2. Не выдумывай ID и не включай узлы, которые просто лежали в контексте без использования.\n"
+        "3. Если ни один узел не был использован в ответе, верни пустой массив used_node_ids: []."
+    )
+    sys_text = _append_fallback_schema(sys_text, SLEEP_PHASE0_SCHEMA, include_schema_in_prompt)
+
+    blocks: list[str] = []
+    for item in turn_items:
+        asst_id = item["assistant_event_id"]
+        user_txt = item.get("user_content", "")
+        asst_txt = item.get("assistant_content", "")
+        candidates = item.get("candidates", [])
+        lines = [
+            f"=== Ход (assistant_event_id={asst_id}) ===",
+            f"Пользователь: {user_txt}",
+            f"Ассистент: {asst_txt}",
+            "Кандидаты shown_n1_n2_ids (белый список):",
+        ]
+        for c in candidates:
+            lines.append(f"  - {c['node_id']} | {c['title']}: {c['n2_summary']}")
+        blocks.append("\n".join(lines))
+
+    return [
+        {"role": "system", "content": sys_text},
+        {"role": "user", "content": "\n\n".join(blocks)},
+    ]
+
+
+def build_phase1_messages(
+    *,
+    batch_events: Sequence[Event],
+    existing_l1_nodes: Sequence[Node],
+    triggers_by_node: Mapping[str, Sequence[str]],
+    l0_nodes: Sequence[Node],
+    open_conflicts: Sequence[Conflict],
+    include_schema_in_prompt: bool = False,
+) -> list[dict[str, Any]]:
+    """Build Phase 1 (Extract) messages with short-confirmation & Trust Ring rules (§6.2)."""
+    sys_text = (
+        "Ты — Архивариус графовой памяти (Phase 1: Extract).\n"
+        "Задача: извлечь устойчивые факты, решения, предпочтения, отклонённые варианты "
+        "(rejected_option), процедуры и связи из батча диалога в плоские массивы JSON.\n"
+        "Жёсткие правила (нарушение вызовет REJECT_RETRY валидатора Tier-2):\n"
+        "1. Пропускай пустую болтовню (chitchat вроде «привет»/«ок» без фактов) — возвращай пустые массивы.\n"
+        "2. Доказательная база (sources) и Кольцо доверия (U > T > A):\n"
+        "   - Каждый новый/изменяемый факт ОБЯЗАН ссылаться на существующие event_id из батча.\n"
+        "   - Доверие операции вычисляется как min(tier(sources)) — НЕ смешивай события user и assistant, "
+        "если хочешь зафиксировать решение уровня U!\n"
+        "   - КРИТИЧЕСКОЕ ПРАВИЛО КОРОТКОГО ПОДТВЕРЖДЕНИЯ: когда пользователь коротко подтверждает "
+        "предложение ассистента (например, «да, фиксируем» / «ок, делаем так»), в sources для "
+        "U-решения указывай ТОЛЬКО event_id реплики role='user', а цитату quote бери ДОСЛОВНО "
+        "из текста ЭТОЙ реплики пользователя (а не из предыдущего сообщения ассистента)!\n"
+        "   - Для всех U/T-операций quote обязана быть дословной подстрокой events.content "
+        "указанного event_id (минимум 8 символов или полная короткая реплика).\n"
+        "3. Новые узлы получают уникальные draft_id (например, d_1, d_2) без коллизии с existing node_id.\n"
+        "   Для каждого нового узла укажи содержательные triggers (вкл. доменные синонимы, "
+        "аббревиатуры и кросс-алфавитные алиасы вроде «докр» ↔ «Docker»).\n"
+        "4. rejected_option ОБЯЗАН иметь непустое rationale (причину отказа). Пересмотр rejected_option "
+        "делается строго через reconsider_rejected (не через supersede_nodes и не через archive_nodes).\n"
+        "5. В add_edges запрещён тип 'supersedes' — замены делай через supersede_nodes/reconsider_rejected.\n"
+        "6. Узлы L0 (l0_status='pinned') защищены: не меняй их автоматически без явного основания; "
+        "ты можешь лишь предлагать кандидатов в L0 через propose_l0_reason / propose_l0_candidates."
+    )
+    sys_text = _append_fallback_schema(sys_text, SLEEP_PHASE1_SCHEMA, include_schema_in_prompt)
+
+    sections: list[str] = []
+
+    if l0_nodes:
+        l0_lines = ["=== Закреплённые узлы L0 (l0_status=pinned) ==="]
+        for n in sorted(l0_nodes, key=lambda x: x.node_id):
+            l0_lines.append(f"- {n.node_id} [{n.trust_tier} | {n.node_type}] {n.title}: {n.n2_summary}")
+        sections.append("\n".join(l0_lines))
+
+    if existing_l1_nodes:
+        l1_lines = ["=== Релевантные активные узлы L1 (pre-retrieval) ==="]
+        for n in existing_l1_nodes:
+            trigs = ", ".join(triggers_by_node.get(n.node_id, ()))
+            rat_part = f" | rationale={n.rationale}" if n.rationale else ""
+            l1_lines.append(
+                f"- {n.node_id} [{n.trust_tier} | {n.node_type} | l0={n.l0_status} | "
+                f"ep={n.epistemic_status} | cluster={n.cluster_id}] {n.title}\n"
+                f"  n1_full: {n.n1_full}{rat_part}\n"
+                f"  triggers: [{trigs}]"
+            )
+        sections.append("\n".join(l1_lines))
+
+    if open_conflicts:
+        c_lines = ["=== Открытые конфликты ==="]
+        for c in open_conflicts:
+            c_lines.append(
+                f"- {c.conflict_id} ({c.conflict_type}): node_a={c.node_a_id}, "
+                f"node_b={c.node_b_id}: {c.description}"
+            )
+        sections.append("\n".join(c_lines))
+
+    ev_lines = ["=== События батча L2 (формат [event_id | role | trust_tier]) ==="]
+    for ev in batch_events:
+        tool_tag = f" tool={ev.tool_name}" if ev.tool_name else ""
+        ev_lines.append(
+            f"[{ev.id} | {ev.role} | {ev.trust_tier}{tool_tag}] {ev.content}"
+        )
+    sections.append("\n".join(ev_lines))
+
+    return [
+        {"role": "system", "content": sys_text},
+        {"role": "user", "content": "\n\n".join(sections)},
+    ]
+
+
+def build_phase2_messages(
+    *,
+    pair_cards: Sequence[Mapping[str, Any]],
+    include_schema_in_prompt: bool = False,
+) -> list[dict[str, Any]]:
+    """Build Phase 2 (Resolve) messages with FULL bodies of both nodes in every pair (§5.4, §6.2)."""
+    sys_text = (
+        "Ты — Архивариус графовой памяти (Phase 2: Resolve / Дедупликация).\n"
+        "Задача: проверить каждую пару кандидатов на дубликат по их ПОЛНЫМ текстам (n1_full) "
+        "и разнести пары строго по трём массивам: merges, distinct_marks или keep_separate.\n"
+        "Жёсткие правила (Tier-2):\n"
+        "1. Допускается сливать ТОЛЬКО пары из переданного списка кандидатов.\n"
+        "2. Старший ранг защиты ВСЕГДА должен быть keep_id (U > T > A; L0 pinned имеет ранг U).\n"
+        "3. ЗАМОРОЗКА ТЕКСТОВ ПРИ ПОГЛОЩЕНИИ: если ранг keep_id СТРОГО выше ранга drop_id "
+        "(U ← T/A или T ← A для обычных узлов), ВСЕ текстовые поля "
+        "merged_title, merged_n1_full и merged_rationale ОБЯЗАНЫ быть null! "
+        "(Не пытайся переписывать текст старшего узла.)\n"
+        "4. При слиянии двух rejected_option (A+A или T+T) с различающимися rationale "
+        "ОБЯЗАТЕЛЬНО заполни merged_rationale, объединив ОБЕ причины отказа!\n"
+        "5. Если узлы точно про разное — добавь их в distinct_marks с понятным reason "
+        "(чтобы больше не предлагались на слияние). Если просто не уверен — в keep_separate."
+    )
+    sys_text = _append_fallback_schema(sys_text, SLEEP_PHASE2_SCHEMA, include_schema_in_prompt)
+
+    blocks: list[str] = []
+    for idx, card in enumerate(pair_cards, start=1):
+        a = card["node_a"]
+        b = card["node_b"]
+        blocks.append(
+            f"=== Пара #{idx} (score={card['pair_score']:.2f}, "
+            f"w_dup_a={card['w_dup_a']:.2f}, rare_triggers={card['matched_rare_triggers']}, "
+            f"lemma_jaccard={card['lemma_jaccard_b']:.2f}) ===\n"
+            f"  [A] {a['node_id']} | type={a['node_type']} | tier={a['trust_tier']} | "
+            f"l0={a['l0_status']} | title={a['title']}\n"
+            f"      n1_full: {a['n1_full']}\n"
+            f"      rationale: {a['rationale']}\n"
+            f"      triggers: {a['triggers']}\n"
+            f"      edges: {a['edges']}\n"
+            f"  [B] {b['node_id']} | type={b['node_type']} | tier={b['trust_tier']} | "
+            f"l0={b['l0_status']} | title={b['title']}\n"
+            f"      n1_full: {b['n1_full']}\n"
+            f"      rationale: {b['rationale']}\n"
+            f"      triggers: {b['triggers']}\n"
+            f"      edges: {b['edges']}"
+        )
+
+    return [
+        {"role": "system", "content": sys_text},
+        {"role": "user", "content": "\n\n".join(blocks)},
+    ]
+
+
+def build_phase3_messages(
+    *,
+    nodes_to_compress: Sequence[Mapping[str, Any]],
+    compression_cfg: CompressionConfig,
+    include_schema_in_prompt: bool = False,
+) -> list[dict[str, Any]]:
+    """Build Phase 3 (Star Compress: N1 -> {N2, [N3...], beacon}) messages (§0.1, §6.2)."""
+    extra_hint = (
+        f"Если beacon_from_level={compression_cfg.beacon_from_level} > 3, "
+        f"заполни extra_levels для уровней 3..{compression_cfg.beacon_from_level - 1}; "
+        "иначе верни extra_levels: []."
+    )
+    sys_text = (
+        "Ты — Архивариус графовой памяти (Phase 3: Star Compress).\n"
+        "Задача: выполнить ЗВЕЗДООБРАЗНОЕ сжатие напрямую от канонического N1 (n1_full) "
+        "к производным уровням (n2_summary и beacon) для КАЖДОГО переданного узла.\n"
+        "Жёсткие правила (Tier-2):\n"
+        f"1. Профиль сжатия: {compression_cfg.preset} "
+        f"(целевой лимит n2_summary <= {compression_cfg.n2_max_tokens} токенов, "
+        f"beacon строго <= {compression_cfg.beacon_max_words} слов).\n"
+        "2. Полнота (completeness): в compressed_nodes обязан присутствовать КАЖДЫЙ "
+        "переданный node_id ровно 1 раз — без пропусков, дубликатов и лишних ID.\n"
+        "3. Для узлов типа rejected_option текст n2_summary ОБЯЗАН ясно передавать "
+        "суть причины отказа (rationale).\n"
+        "4. ЗАПРЕЩЕНО возвращать поля n1_full, rationale, trust_tier, status или l0_status.\n"
+        f"5. {extra_hint}"
+    )
+    sys_text = _append_fallback_schema(sys_text, SLEEP_PHASE3_SCHEMA, include_schema_in_prompt)
+
+    lines: list[str] = ["=== Узлы для сжатия от канонического N1 ==="]
+    for item in nodes_to_compress:
+        rat = item.get("rationale")
+        rat_line = f"\n  rationale: {rat}" if rat else ""
+        lines.append(
+            f"- node_id={item['node_id']} | type={item['node_type']} | title={item['title']}\n"
+            f"  n1_full: {item['n1_full']}{rat_line}"
+        )
+
+    return [
+        {"role": "system", "content": sys_text},
+        {"role": "user", "content": "\n".join(lines)},
+    ]
+
