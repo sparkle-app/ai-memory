@@ -47,6 +47,7 @@ SeqMode = Literal["turns", "session"]
 _BUILTIN_SPEAKER_ROLES: dict[str, Role] = {
     # User markers
     "user": "user",
+    "user prompt": "user",
     "пользователь": "user",
     "вы": "user",
     "you": "user",
@@ -56,6 +57,7 @@ _BUILTIN_SPEAKER_ROLES: dict[str, Role] = {
     "я": "user",
     # Assistant markers
     "assistant": "assistant",
+    "response": "assistant",
     "ассистент": "assistant",
     "chatgpt": "assistant",
     "gemini": "assistant",
@@ -77,16 +79,44 @@ _BUILTIN_SPEAKER_ROLES: dict[str, Role] = {
 
 _FENCE_RE = re.compile(r"^\s{0,3}(`{3,}|~{3,})")
 _FENCE_UNESCAPE_RE = re.compile(r"\\([`~])")
-_GDOCS_UNESCAPE_RE = re.compile(r"\\([\\*_\[\]~`#\-—])")
-_HEADING_LINE_RE = re.compile(r"^\s*#{1,6}\s+(.+?)\s*$")
-# MINOR-2: Separate patterns so leading */_ of message text (e.g. `User: __init__`) is NEVER stripped!
-# Pattern A: wrapper spans across colon: `**User:** text` or `__User:__ text`
-_INLINE_SPEAKER_WRAPPED_COLON_RE = re.compile(
-    r"^\s*(\*{1,2}|_{1,2})([^:*_\n]{1,64}?)\s*:\s*\1\s*(.*)$"
+_GDOCS_UNESCAPABLE_CHARS: frozenset[str] = frozenset(
+    r"\*_[]()~`#+-—.:<>!$&=" "|"
 )
-# Pattern B: wrapper closed BEFORE colon (`**User**: text`) or plain (`User: text`)
+_SERVICE_MD_LINK_RE = re.compile(
+    r"!?\[[^\]]*\]\(https?://(?:[a-z0-9-]+\.)?googleusercontent\.com/"
+    r"(?:lmdx_content|action_card_content)/[^\s)]+\)",
+    re.IGNORECASE,
+)
+_SERVICE_BARE_URL_RE = re.compile(
+    r"(?:<https?://(?:[a-z0-9-]+\.)?googleusercontent\.com/"
+    r"(?:lmdx_content|action_card_content)/[^\s>`\"']+>|"
+    r"https?://(?:[a-z0-9-]+\.)?googleusercontent\.com/"
+    r"(?:lmdx_content|action_card_content)/[^\s>)`\"'*]*[^\s>)`\"'*.,;:!?])",
+    re.IGNORECASE,
+)
+_EMPTY_IMAGE_PLACEHOLDER_RE = re.compile(
+    r"^\s*(?:\*{1,2}|_{1,2})?!\[\]\(\s*\)(?:\*{1,2}|_{1,2})?\s*$"
+)
+_HR_LINE_RE = re.compile(
+    r"^\s*(?:(?:-\s*){3,}|(?:\*\s*){3,}|(?:_\s*){3,})\s*$"
+)
+_SETEXT_H2_UNDERLINE_RE = re.compile(r"\s*-+\s*")
+_HEADING_LINE_RE = re.compile(r"^\s*#{1,6}\s+(.+?)\s*$")
+# Separate patterns so leading */_ of message text (e.g. `User: __init__`, `**Assistant**: *note*`)
+# is NEVER stripped, while wrapped labels AND full-line wrapped prompts (`*User prompt: text*`) work.
+# Pattern A: wrapper spans across colon: `**User:** text`, `**User :** text`, `**User: ** text`
+# (requires wrapper directly after `:` OR followed by whitespace/EOL so `*User prompt: *quoted* end*`
+# falls through cleanly to Pattern C).
+_INLINE_SPEAKER_WRAPPED_COLON_RE = re.compile(
+    r"^\s*(\*\*|__|\*|_)([^:*_\n]{1,64}?)\s*:(?:\1\s*(.*)|\s+\1(?:\s+(.*)|\s*))$"
+)
+# Pattern B: wrapper closed BEFORE colon (`**User**: text`, `**User** : text`) or plain (`User: text`)
 _INLINE_SPEAKER_PLAIN_RE = re.compile(
-    r"^\s*(?:(\*{1,2}|_{1,2})([^:*_\n]{1,64}?)\1|([^:*_\n]{1,64}?))\s*:\s*(.*)$"
+    r"^\s*(?:(\*\*|__|\*|_)([^:*_\n]{1,64}?)\1|([^:*_\n]{1,64}?))\s*:\s*(.*)$"
+)
+# Pattern C: wrapper spans the ENTIRE line: `*User prompt: text...*` or `**Response: heading...**`
+_INLINE_SPEAKER_FULL_LINE_WRAPPED_RE = re.compile(
+    r"^\s*(\*\*|__|\*|_)([^:*_\n]{1,64}?)\s*:\s*(.+?)\1\s*$"
 )
 
 
@@ -105,8 +135,77 @@ class ParsedMessage:
     extra_metadata: dict[str, Any] | None = None
 
 
-def _unescape_gdocs_line(line: str) -> str:
-    return _GDOCS_UNESCAPE_RE.sub(r"\1", line)
+def _collapse_service_urls(text: str) -> str:
+    if "googleusercontent.com/" not in text.lower():
+        return text
+    collapsed = _SERVICE_MD_LINK_RE.sub("[attachment]", text)
+    return _SERVICE_BARE_URL_RE.sub("[attachment]", collapsed)
+
+
+def _unescape_gdocs_line(line: str, *, collapse_service_urls: bool = True) -> str:
+    """Unescape Google Docs Markdown escapes and collapse service URLs strictly outside inline code."""
+    if not line:
+        return line
+    if "\\" not in line and "googleusercontent.com/" not in line.lower():
+        return line
+
+    out: list[str] = []
+    plain_buf: list[str] = []
+    n = len(line)
+    i = 0
+
+    def _flush_plain() -> None:
+        if not plain_buf:
+            return
+        chunk = "".join(plain_buf)
+        plain_buf.clear()
+        if collapse_service_urls:
+            chunk = _collapse_service_urls(chunk)
+        out.append(chunk)
+
+    while i < n:
+        ch = line[i]
+        if ch == "\\" and i + 1 < n and line[i + 1] in _GDOCS_UNESCAPABLE_CHARS:
+            plain_buf.append(line[i + 1])
+            i += 2
+            continue
+
+        if ch == "`":
+            # CommonMark inline code span: N backticks match the next exact run of N backticks.
+            j = i
+            while j < n and line[j] == "`":
+                j += 1
+            tick_len = j - i
+            search = j
+            closing_end: int | None = None
+            while search < n:
+                if line[search] == "`":
+                    k = search
+                    while k < n and line[k] == "`":
+                        k += 1
+                    if k - search == tick_len:
+                        closing_end = k
+                        break
+                    search = k
+                else:
+                    search += 1
+
+            if closing_end is not None:
+                _flush_plain()
+                out.append(line[i:closing_end])
+                i = closing_end
+                continue
+
+            # Unclosed backtick run -> treat as plain text
+            plain_buf.append(line[i:j])
+            i = j
+            continue
+
+        plain_buf.append(ch)
+        i += 1
+
+    _flush_plain()
+    return "".join(out)
 
 
 def _match_inline_speaker(
@@ -114,10 +213,22 @@ def _match_inline_speaker(
 ) -> tuple[Role, str] | None:
     m_wrap = _INLINE_SPEAKER_WRAPPED_COLON_RE.match(text)
     if m_wrap:
+        wrapper = m_wrap.group(1)
         label = " ".join(m_wrap.group(2).strip().lower().split())
         role = speaker_lookup.get(label)
         if role is not None:
-            return role, m_wrap.group(3).strip()
+            branch1_body = m_wrap.group(3)
+            branch2_body = m_wrap.group(4)
+            # If space appeared between ':' and wrapper (branch 2) AND trailing text ends with
+            # the same wrapper (e.g. `*User prompt: * пункт*` or `*User prompt: * 2 * 3*`),
+            # fall through to Pattern C so full-line emphasis is stripped cleanly.
+            if not (
+                branch1_body is None
+                and branch2_body
+                and branch2_body.rstrip().endswith(wrapper)
+            ):
+                body = branch1_body if branch1_body is not None else (branch2_body or "")
+                return role, body.strip()
 
     m_plain = _INLINE_SPEAKER_PLAIN_RE.match(text)
     if m_plain:
@@ -127,13 +238,21 @@ def _match_inline_speaker(
             role = speaker_lookup.get(label)
             if role is not None:
                 return role, m_plain.group(4).strip()
+
+    m_full = _INLINE_SPEAKER_FULL_LINE_WRAPPED_RE.match(text)
+    if m_full:
+        label = " ".join(m_full.group(2).strip().lower().split())
+        role = speaker_lookup.get(label)
+        if role is not None:
+            return role, m_full.group(3).strip()
+
     return None
 
 
 def _match_speaker_line(
     line: str, speaker_lookup: Mapping[str, Role]
 ) -> tuple[Role, str] | None:
-    """Detect a speaker marker line (heading or bold/plain `Speaker: ...`) outside code fences."""
+    """Detect a speaker marker line (heading or bold/italic/plain `Speaker: ...`) outside code fences."""
     cleaned = _unescape_gdocs_line(line)
 
     m_head = _HEADING_LINE_RE.match(cleaned)
@@ -151,6 +270,41 @@ def _match_speaker_line(
     return _match_inline_speaker(cleaned, speaker_lookup)
 
 
+def _trim_boundary_separators(lines: list[str]) -> list[str]:
+    """Strip leading/trailing blank lines and standalone horizontal rules at turn boundaries.
+
+    Preserves interior `---` section dividers AND Setext heading underlines (`Title\\n---`
+    without a preceding blank line).
+    """
+    start = 0
+    end = len(lines)
+
+    while start < end:
+        cur = lines[start]
+        if not cur.strip() or _HR_LINE_RE.match(cur):
+            start += 1
+        else:
+            break
+
+    while end > start:
+        cur = lines[end - 1]
+        if not cur.strip():
+            end -= 1
+        elif _HR_LINE_RE.match(cur):
+            # Only strip trailing horizontal rule if preceded by a blank line or start of message,
+            # or if the line is not a CommonMark Setext H2 underline (e.g. `***`, `___`, `- - -`).
+            prev_is_blank_or_start = (end - 1 == start) or not lines[end - 2].strip()
+            is_setext_underline = bool(_SETEXT_H2_UNDERLINE_RE.fullmatch(cur))
+            if prev_is_blank_or_start or not is_setext_underline:
+                end -= 1
+            else:
+                break
+        else:
+            break
+
+    return lines[start:end]
+
+
 def parse_markdown_dialogue(
     text: str,
     *,
@@ -158,7 +312,7 @@ def parse_markdown_dialogue(
     title: str | None = None,
     speaker_map: Mapping[str, Role] | None = None,
 ) -> list[ParsedMessage]:
-    """Parse Markdown / Google Docs exported dialogue with fenced code block protection."""
+    """Parse Markdown / Google Docs exported dialogue with fenced & inline code protection."""
     speaker_lookup: dict[str, Role] = dict(_BUILTIN_SPEAKER_ROLES)
     if speaker_map:
         for k, v in speaker_map.items():
@@ -180,7 +334,8 @@ def parse_markdown_dialogue(
         if current_role is None:
             current_lines = []
             return
-        body = "\n".join(current_lines).strip()
+        trimmed = _trim_boundary_separators(current_lines)
+        body = "\n".join(trimmed).strip()
         if body:
             messages.append(
                 ParsedMessage(
@@ -195,7 +350,7 @@ def parse_markdown_dialogue(
         current_lines = []
 
     for raw_line in lines:
-        # MAJOR-2: Recognize both normal (``` / ~~~) and Google Docs escaped (\`\`\` / \~\~\~) fences!
+        # Recognize both normal (``` / ~~~) and Google Docs escaped (\`\`\` / \~\~\~) fences!
         fence_probe = _FENCE_UNESCAPE_RE.sub(r"\1", raw_line)
         fence_match = _FENCE_RE.match(fence_probe)
         if fence_match:
@@ -225,7 +380,7 @@ def parse_markdown_dialogue(
             # Otherwise it's a nested/different fence marker inside an open code block -> keep raw!
 
         if open_fence_char is not None:
-            # Inside fenced code block: NEVER unescape and NEVER split on speaker markers!
+            # Inside fenced code block: NEVER unescape, collapse URLs, or split on speaker markers!
             if current_role is not None:
                 current_lines.append(raw_line)
             continue
@@ -235,17 +390,25 @@ def parse_markdown_dialogue(
             _flush()
             new_role, inline_text = speaker_hit
             current_role = new_role
-            current_lines = [inline_text] if inline_text else []
+            if inline_text and not _EMPTY_IMAGE_PLACEHOLDER_RE.match(inline_text):
+                current_lines = [inline_text]
+            else:
+                current_lines = []
             continue
 
         if current_role is not None:
-            current_lines.append(_unescape_gdocs_line(raw_line))
+            cleaned_line = _unescape_gdocs_line(raw_line)
+            if _EMPTY_IMAGE_PLACEHOLDER_RE.match(cleaned_line):
+                if current_lines and current_lines[-1].strip():
+                    current_lines.append("")
+                continue
+            current_lines.append(cleaned_line)
 
     _flush()
     if not messages:
         raise ImportFormatError(
             "No dialogue messages found in Markdown file (expected speaker headers like "
-            "'**User:**' / '## Пользователь' / '**Assistant:**')."
+            "'**User:**' / '## Пользователь' / '*User prompt: ...*' / 'Response:')."
         )
     return messages
 

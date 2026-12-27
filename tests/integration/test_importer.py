@@ -377,3 +377,118 @@ def test_iter2_major1_and_minor1_inline_triple_backtick_span_and_multisession_ch
         ev_c1 = store.conn.execute("SELECT event_seq FROM events WHERE session_id = 'import_chatgpt:c1'").fetchone()
         ev_c2 = store.conn.execute("SELECT event_seq FROM events WHERE session_id = 'import_chatgpt:c2'").fetchone()
         assert int(ev_c1["event_seq"]) != int(ev_c2["event_seq"])
+
+
+def test_gdocs_gemini_export_format_inline_code_service_urls_and_multimodal_boundaries(
+    tmp_path: Path,
+) -> None:
+    """Step 1 regressions for docs/EVAL_BENCHMARK.md §2:
+    - Full-line wrapped `*User prompt: ...*` (including inner `*quoted*` and `**bold**`).
+    - `Response:` standalone, inline, and heading-merged `### **Response: ...**`.
+    - Space before colon (`**User** : ...`, `**Gemini** : ...`).
+    - Symmetric Google Docs unescaping strictly OUTSIDE fenced and inline code spans.
+    - Trailing `---` turn separators trimmed while interior `---` and Setext underlines survive.
+    - Empty image placeholders (`*![]()*`) and `googleusercontent.com/(lmdx_content|action_card_content)/...`
+      collapsed cleanly without breaking boundaries or normal URLs.
+    - Consecutive `Response:` -> `Response:` (screenshot-only user turns) and `User` -> `User`.
+    """
+    cfg = MemoryConfig(data_dir=tmp_path / "data")
+    analyzer = RuEnTextAnalyzer()
+
+    md_doc = (
+        "# **Demo Chat**\r\n\r\n"
+        "[https\\://example.com/chat/demo123](https://example.com/chat/demo123)\r\n\r\n"
+        "*User prompt: Проверь *важное* правило \\(1 \\+ 2\\) \\= 3\\. и код `re.compile(r\"\\d+\\.txt\")`*\r\n\r\n"
+        "Response:\r\n\r\n"
+        "Сначала часть 1: \\<tag\\> \\& \\$100 \\| ok\\!\r\n\r\n"
+        "---\r\n\r\n"
+        "Часть 2 внутри одного ответа с обычной ссылкой https://example.com/docs "
+        "и вложением http\\://googleusercontent.com/lmdx_content/AAAA1111BBBB2222.\r\n\r\n"
+        "И карточка [превью](https://googleusercontent.com/action_card_content/CCCC3333) "
+        "плюс код `http://googleusercontent.com/lmdx_content/KEEP_IN_CODE`.\r\n\r\n"
+        "---\r\n\r\n"
+        "Response: Ответ на скриншот без текстового промпта пользователя.\r\n\r\n"
+        "---\r\n\r\n"
+        "*User prompt: Вот картинка и ссылка http://googleusercontent.com/lmdx_content/DDDD4444*\r\n\r\n"
+        "*![]()*  \r\n"
+        "---\r\n\r\n"
+        "*User prompt: Следующий вопрос сразу после картинки*\r\n\r\n"
+        "### **Response: 1\\. Заголовок\\-ответ модели**\r\n\r\n"
+        "Подробное объяснение.\r\n\r\n"
+        "---\r\n\r\n"
+        "**User** : Вопрос с пробелом перед двоеточием\r\n\r\n"
+        "**Gemini** : Ответ с Setext заголовком в конце\r\n"
+        "Итог\r\n"
+        "---\r\n\r\n"
+        "*User prompt: * 2 * 3*\r\n\r\n"
+        "Response: Ответ с пробельным разделителем без пустой строки\r\n"
+        "- - -\r\n"
+    )
+    f = tmp_path / "gdocs_gemini_export.md"
+    f.write_bytes(md_doc.encode("utf-8"))
+
+    with SQLiteStore(cfg.data_dir, analyzer=analyzer) as store:
+        snaps = GitSnapshotStore(cfg.snapshots_dir)
+        snaps.ensure_initialized()
+        imp = ImportPipeline(config=cfg, storage=store, snapshots=snaps)
+
+        rep = imp.import_file(f, seq_mode="turns", run_sleep=False)
+        assert rep.detected_format == "md"
+        assert rep.total_parsed == 10
+        assert rep.inserted_count == 10
+        assert rep.roles_breakdown == {"user": 5, "assistant": 5}
+
+        rows = store.conn.execute(
+            "SELECT role, content FROM events ORDER BY id ASC"
+        ).fetchall()
+        assert [(r["role"],) for r in rows] == [
+            ("user",),
+            ("assistant",),
+            ("assistant",),
+            ("user",),
+            ("user",),
+            ("assistant",),
+            ("user",),
+            ("assistant",),
+            ("user",),
+            ("assistant",),
+        ]
+
+        # 0: Full-line italic `*User prompt: ...*` with inner `*важное*`, symmetric unescape, inline code preserved
+        assert rows[0]["content"] == (
+            'Проверь *важное* правило (1 + 2) = 3. и код `re.compile(r"\\d+\\.txt")`'
+        )
+
+        # 1: Standalone `Response:`, unescaped specials, interior `---` preserved, trailing `---` trimmed,
+        #    service URLs collapsed outside inline code, normal URL & inline-code service URL untouched!
+        r1 = rows[1]["content"]
+        assert "Сначала часть 1: <tag> & $100 | ok!" in r1
+        assert "\n---\n" in r1
+        assert not r1.rstrip().endswith("---")
+        assert "https://example.com/docs" in r1
+        assert "и вложением [attachment]." in r1
+        assert "И карточка [attachment] плюс код `http://googleusercontent.com/lmdx_content/KEEP_IN_CODE`." in r1
+        assert "AAAA1111BBBB2222" not in r1
+        assert "CCCC3333" not in r1
+
+        # 2: Consecutive Response -> Response (screenshot-only turn) preserved as separate assistant event
+        assert rows[2]["content"] == "Ответ на скриншот без текстового промпта пользователя."
+
+        # 3: Service URL inside `*User prompt: ...*` collapsed without breaking outer `*` delimiter;
+        #    `*![]()*` and trailing `---` dropped cleanly.
+        assert rows[3]["content"] == "Вот картинка и ссылка [attachment]"
+
+        # 4: Next user prompt after image-only reply
+        assert rows[4]["content"] == "Следующий вопрос сразу после картинки"
+
+        # 5: Heading-merged `### **Response: ...**` parsed cleanly
+        assert rows[5]["content"] == "1. Заголовок-ответ модели\n\nПодробное объяснение."
+
+        # 6-7: Space before colon + Setext underline (`Итог\n---` without blank line) preserved
+        assert rows[6]["content"] == "Вопрос с пробелом перед двоеточием"
+        assert rows[7]["content"] == "Ответ с Setext заголовком в конце\nИтог\n---"
+
+        # 8-9: MINOR-1 (`*User prompt: * 2 * 3*` -> `* 2 * 3`) & MINOR-2 (spaced `- - -` HR trimmed)
+        assert rows[8]["content"] == "* 2 * 3"
+        assert rows[9]["content"] == "Ответ с пробельным разделителем без пустой строки"
+
