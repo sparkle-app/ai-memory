@@ -2161,6 +2161,7 @@ class SQLiteStore:
         sessions: Sequence[Mapping[str, Any]],
         turns_with_events: Sequence[Sequence[Mapping[str, Any]]],
         seq_mode: str,
+        reuse_session_seq: bool = False,
     ) -> dict[str, int]:
         """Atomically import sessions and events in a single BEGIN IMMEDIATE transaction (§7.1).
 
@@ -2169,7 +2170,9 @@ class SQLiteStore:
         - Inserts into events_fts ONLY when cursor.rowcount == 1 AND sleep_status != 'skipped'.
         - Increments kv_state.event_seq strictly for real new non-skipped inserts:
           * seq_mode == 'turns': +1 per logical turn with >=1 new non-skipped row;
-          * seq_mode == 'session': +1 once per file iff >=1 new non-skipped row overall.
+          * seq_mode == 'session': +1 once per call iff >=1 new non-skipped row overall
+            (or, when reuse_session_seq=True, once per non-empty session_id across calls,
+            reusing MAX(event_seq) of existing non-skipped events for that session_id).
         """
         if seq_mode not in ("turns", "session"):
             raise ValidationError(f"Unsupported seq_mode: {seq_mode!r}")
@@ -2225,6 +2228,9 @@ class SQLiteStore:
                     return r is not None
 
                 session_tick_bumped = False
+                session_seq_cache: dict[str, int] = {}
+                anonymous_tick_bumped = False
+                reuse_per_session = seq_mode == "session" and reuse_session_seq
 
                 for turn_items in turns_with_events:
                     if not turn_items:
@@ -2243,6 +2249,7 @@ class SQLiteStore:
                         ticks_added += 1
                     elif (
                         seq_mode == "session"
+                        and not reuse_per_session
                         and has_new_non_skipped
                         and not session_tick_bumped
                     ):
@@ -2263,8 +2270,39 @@ class SQLiteStore:
                         if _exists_ext(source, external_id):
                             duplicate_count += 1
                             continue
-                        sid = str(item["session_id"])
+                        sid = str(item.get("session_id") or "")
                         _ensure_session_lazy(sid)
+                        if reuse_per_session:
+                            if sid.strip():
+                                if sid in session_seq_cache:
+                                    item_seq = session_seq_cache[sid]
+                                else:
+                                    max_row = conn.execute(
+                                        """
+                                        SELECT MAX(event_seq) AS max_seq
+                                        FROM events
+                                        WHERE session_id = ? AND sleep_status != 'skipped'
+                                        """,
+                                        (sid,),
+                                    ).fetchone()
+                                    if max_row is not None and max_row["max_seq"] is not None:
+                                        item_seq = int(max_row["max_seq"])
+                                        session_seq_cache[sid] = item_seq
+                                    elif sleep_status != "skipped":
+                                        cur_seq += 1
+                                        ticks_added += 1
+                                        item_seq = cur_seq
+                                        session_seq_cache[sid] = item_seq
+                                    else:
+                                        item_seq = cur_seq
+                            else:
+                                if sleep_status != "skipped" and not anonymous_tick_bumped:
+                                    cur_seq += 1
+                                    ticks_added += 1
+                                    anonymous_tick_bumped = True
+                                item_seq = cur_seq
+                        else:
+                            item_seq = turn_seq
                         meta_json = _canonical_json(dict(item.get("metadata") or {}))
                         c_hash = _content_hash(role, content)
                         created_at = str(item.get("created_at") or now)
@@ -2283,7 +2321,7 @@ class SQLiteStore:
                             """,
                             (
                                 sid,
-                                turn_seq,
+                                item_seq,
                                 role,
                                 trust_tier,
                                 content,
@@ -2366,6 +2404,7 @@ class SQLiteStore:
         pending_only: bool = False,
         exclude_session_id: str | None = None,
         before_event_id: int | None = None,
+        max_event_id: int | None = None,
         limit: int = 10,
     ) -> list[PendingEventHit]:
         """Read-only FTS5 search over events_fts; always reads raw events.content via JOIN."""
@@ -2384,6 +2423,9 @@ class SQLiteStore:
         elif before_event_id is not None:
             clauses.append("e.id < ?")
             params.append(before_event_id)
+        if max_event_id is not None:
+            clauses.append("e.id < ?")
+            params.append(max_event_id)
 
         where_sql = " AND ".join(clauses)
         params.append(limit)
@@ -2626,18 +2668,34 @@ class SQLiteStore:
         return grouped
 
     def has_pending_outside_window(
-        self, session_id: str, window_start_id: int
+        self,
+        session_id: str,
+        window_start_id: int,
+        *,
+        max_event_id: int | None = None,
     ) -> bool:
         """Fast-path check (§4.4 п. 1) for pending events outside current session history."""
-        row = self.conn.execute(
-            """
-            SELECT 1 FROM events
-            WHERE sleep_status = 'pending'
-              AND (session_id != ? OR id < ?)
-            LIMIT 1
-            """,
-            (session_id, window_start_id),
-        ).fetchone()
+        if max_event_id is not None:
+            row = self.conn.execute(
+                """
+                SELECT 1 FROM events
+                WHERE sleep_status = 'pending'
+                  AND (session_id != ? OR id < ?)
+                  AND id < ?
+                LIMIT 1
+                """,
+                (session_id, window_start_id, max_event_id),
+            ).fetchone()
+        else:
+            row = self.conn.execute(
+                """
+                SELECT 1 FROM events
+                WHERE sleep_status = 'pending'
+                  AND (session_id != ? OR id < ?)
+                LIMIT 1
+                """,
+                (session_id, window_start_id),
+            ).fetchone()
         return row is not None
 
     def get_session_dialogue_events(

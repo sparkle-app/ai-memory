@@ -785,6 +785,7 @@ def retrieve_pending_fallback(
     window_start_id: int,
     max_pending_fallback_tokens: int,
     cfg: RetrievalConfig | None = None,
+    max_event_id: int | None = None,
 ) -> PendingFallbackResult:
     """Read-only blind-spot protection via events_fts for unconsolidated pending events (§4.4)."""
     rcfg = cfg or RetrievalConfig()
@@ -796,7 +797,9 @@ def retrieve_pending_fallback(
         return PendingFallbackResult(xml="", events=(), event_ids=(), tokens_used=0)
 
     # Fast-path SELECT 1 check (0 FTS5 cost when no pending events exist outside window)
-    if not storage.has_pending_outside_window(session_id, window_start_id):
+    if not storage.has_pending_outside_window(
+        session_id, window_start_id, max_event_id=max_event_id
+    ):
         return PendingFallbackResult(xml="", events=(), event_ids=(), tokens_used=0)
 
     raw_hits = storage.search_events_fts(
@@ -804,6 +807,7 @@ def retrieve_pending_fallback(
         pending_only=True,
         exclude_session_id=session_id,
         before_event_id=window_start_id,
+        max_event_id=max_event_id,
         limit=max(10, rcfg.pending_max_fragments * 3),
     )
     if not raw_hits:

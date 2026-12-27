@@ -182,6 +182,7 @@ class StoragePort(Protocol):
         sessions: Sequence[Mapping[str, Any]],
         turns_with_events: Sequence[Sequence[Mapping[str, Any]]],
         seq_mode: str,
+        reuse_session_seq: bool = False,
     ) -> dict[str, int]: ...
 
     def mark_events_processed(
@@ -204,7 +205,11 @@ class StoragePort(Protocol):
     ) -> dict[str, list[NodeActivation]]: ...
 
     def has_pending_outside_window(
-        self, session_id: str, window_start_id: int
+        self,
+        session_id: str,
+        window_start_id: int,
+        *,
+        max_event_id: int | None = None,
     ) -> bool: ...
 
     def get_session_dialogue_events(
@@ -247,6 +252,7 @@ class StoragePort(Protocol):
         pending_only: bool = False,
         exclude_session_id: str | None = None,
         before_event_id: int | None = None,
+        max_event_id: int | None = None,
         limit: int = 10,
     ) -> list[PendingEventHit]: ...
 

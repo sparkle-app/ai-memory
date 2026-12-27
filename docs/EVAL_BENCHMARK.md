@@ -34,13 +34,13 @@
   checkpoints/
     <archivist_fingerprint>/     # кэш хронологических SQLite-чекпоинтов (общий для всех A/B по ретриверу)
       manifest.json              # паспорт сна + per-batch телеметрия + прогресс для resume
-      turn_event_map.json        # отображение (source_id, turn_index) -> events.id (сверяется с _work/memory.db)
+      msg_event_map.json         # отображение (source_id, msg_index) -> events.id (сверяется с _work/memory.db)
       cp_<case_id>.db            # неизменяемая read-only копия memory.db (VACUUM INTO) на момент t_i
       _work/                     # рабочая БД текущего хронологического прохода (до финализации)
   pending_cache/
     <sources_sha256>/            # единая неусыплённая БД (все events в sleep_status='pending') для recall-bs
       memory.db
-      turn_event_map.json
+      msg_event_map.json
   runs/
     <run_id>.json                # неизменяемые версионированные отчёты прогонов (без api_key!)
 ```
@@ -80,8 +80,8 @@
 | Класс | Назначение | Что проверяется |
 | --- | --- | --- |
 | **`recall`** | Факт реально присутствует ранее в файлах `sources/` до точки `T_0` | Попадание факта в промпт (`L0` / `L1` / `Beacons` / `pending_fallback`), качество и отсутствие шума |
-| **`external`** | Факт упоминался только во внешнем источнике, которого нет в `sources/` | По умолчанию исключён из зачёта `recall` (чтобы не штрафовать память за незагруженные данные); может запускаться отдельно как тест отсутствия галлюцинаций или переводиться в `recall` после добавления файла |
-| **`absent`** | Подтверждено, что информации нет в памяти | Чистота `Zero-Inject Gate` (`0` ложных токенов памяти) и отсутствие конфабуляции |
+| **`external`** | Факт упоминался только во внешнем источнике, которого нет в `sources/` | По умолчанию исключён из зачёта `recall` и не создаёт отдельный чекпоинт в `build_checkpoints` (если не передан `--include-external`); может запускаться отдельно как тест отсутствия галлюцинаций или переводиться в `recall` после добавления файла |
+| **`absent`** | Подтверждено, что информации нет в памяти (подтипы `absent_subtype`: `natural_absent` \| `hard_negative` \| `small_talk`) | Чистота `Zero-Inject Gate` (`0` ложных токенов памяти) и отсутствие конфабуляции с отдельной разбивкой по `absent_subtype` в отчётах |
 
 ### 3.3 Подкорзины оценки для `recall`
 
@@ -111,10 +111,10 @@
       "category": "recall",
       "title": "Выбор режима SQLite WAL",
       "source_id": "chat_02",
-      "cut_turn_index": 142,
+      "cut_msg_index": 142,
       "query_prompt": "Какой режим журналирования SQLite мы в итоге выбрали?",
       "evidence_refs": [
-        { "source_id": "chat_01", "turn_index": 38, "role": "user", "quote": "Берём SQLite в режиме WAL" }
+        { "source_id": "chat_01", "msg_index": 38, "role": "user", "quote": "Берём SQLite в режиме WAL" }
       ],
       "required_facts": [
         ["sqlite", "бд"],
@@ -126,17 +126,29 @@
         "recovered_answer": "Да, нашли: утвердили SQLite с WAL и FTS5."
       },
       "notes": ""
+    },
+    {
+      "case_id": "a01_small_talk",
+      "category": "absent",
+      "absent_subtype": "small_talk",
+      "title": "Бытовая реплика без запроса к памяти",
+      "source_id": "chat_02",
+      "cut_msg_index": 180,
+      "query_prompt": "Пожалуй, пойду сделаю чай и немного отдохну.",
+      "evidence_refs": [],
+      "required_facts": [],
+      "notes": ""
     }
   ]
 }
 ```
 
 **Обязательные инварианты валидации (`eval cut`, перед `build-checkpoints` и перед `run`):**
-Чтобы никакая будущая правка парсера `.md` не могла незаметно сдвинуть `turn_index`, движок проверяет 4 условия для каждого кейса:
-1. `parsed_turns[cut_turn_index].role == "user"`;
-2. совпадение `query_prompt` (через нормализатор пробелов/регистра/`ё→е`) с текстом этого хода;
-3. для каждого `evidence_refs[k]`: `quote` присутствует внутри `parsed_turns[evidence_refs[k].turn_index].content` (тем же нормализатором подстрок, что в `Tier2Validator`);
-4. строгое хронологическое неравенство `(ev.source_order, ev.turn_index) < (case.source_order, case.cut_turn_index)`.
+Чтобы никакая будущая правка парсера `.md` не могла незаметно сдвинуть `cut_msg_index`, движок проверяет 4 условия для каждого кейса:
+1. `parsed_messages[cut_msg_index].role == "user"`;
+2. совпадение `query_prompt` (через нормализатор пробелов/регистра/`ё→е`) с текстом этого сообщения;
+3. для каждого `evidence_refs[k]`: `quote` присутствует внутри `parsed_messages[evidence_refs[k].msg_index].content` (тем же нормализатором подстрок, что в `Tier2Validator`);
+4. строгое хронологическое неравенство `(ev.source_order, ev.msg_index) < (case.source_order, case.cut_msg_index)`.
 
 Дополнительно `eval cut` выводит **диагностику сверхдлинных ходов** (предупреждение по каждому логическому ходу `> 10 000` токенов — риск переполнения `n_ctx` при сне, так как упаковщик батча включает минимум 1 целый ход).
 
@@ -151,10 +163,10 @@
 1. **Стабильные `session_id`:** каждый `source_id` импортируется под собственным стабильным `session_id = f"eval_src:{source_id}"`, чтобы границы сессий точно совпадали с границами исходных файлов.
 2. **Реалистичное расписание забывания (без искусственной «прокрутки» ACT-R):**
    - В `SleepPipeline.run_sleep()` добавляется обратно совместимый параметр `forgetting_mode: Literal["auto", "never", "force"] = "auto"` (дефолт `"auto"` сохраняет текущее поведение CLI/UI; `force_forgetting=True` сохраняется ради совместимости, конфликт с `forgetting_mode="never"` → `ValidationError`).
-   - Если в одном чате 15 точек среза `cut_turn_index`, нельзя гонять P4 и насыщение `sleep_cycles_survived (0 → 1)` на каждом мелком отрезке! В `build_checkpoints` фаза забывания P4 вызывается **по реалистичному расписанию `forgetting_schedule`**: на границе `source_id` (конец сессии) ИЛИ раз в `forgetting_interval_turns` логических ходов (по умолчанию `50`). На промежуточных срезах передаётся `forgetting_mode="never"`.
+   - Если в одном чате 15 точек среза `cut_msg_index`, нельзя гонять P4 и насыщение `sleep_cycles_survived (0 → 1)` на каждом мелком отрезке! В `build_checkpoints` фаза забывания P4 вызывается **по реалистичному расписанию `forgetting_schedule`**: на границе `source_id` (конец сессии) ИЛИ раз в `forgetting_interval_turns` логических ходов (по умолчанию `50`). На промежуточных срезах передаётся `forgetting_mode="never"`. Для кейсов `external` отдельный чекпоинт в дефолтном прогоне не создаётся (если не передан флаг `--include-external`).
 3. **Снятие чекпоинтов и защита `resume`:**
    - В каждой точке среза `t_i` (строго до ответа модели на `T_0`) после сна на предшествующем отрезке снимается read-only копия `cp_<case_id>.db` через `VACUUM INTO`.
-   - `turn_event_map.json` не накапливается только в RAM — при каждом `resume` карта `(source_id, turn_index) → events.id` восстанавливается/сверяется напрямую из `_work/memory.db` по `(source, external_id)`.
+   - `msg_event_map.json` не накапливается только в RAM — при каждом `resume` карта `(source_id, msg_index) → events.id` восстанавливается/сверяется напрямую из `_work/memory.db` по `(source, external_id)`.
    - После каждого батча и каждого чекпоинта в `manifest.json` атомарно пишутся: прогресс (`batches_done`, `batches_total`, `cases_done`, `cases_total`), per-batch телеметрия (токены, длительность, число `retry`, число `bisect`/`failed`, без `api_key`).
    - Поддерживаются `--limit-batches N` и `--limit-cases N` для короткого разведочного прогона перед полным сном.
    - После снятия `cp_<case_id>.db` в рабочий поток добавляются **оригинальные** реплики хода `t_i` — тестовые запросы никогда не загрязняют чекпоинт `i + 1`.
@@ -163,7 +175,7 @@
    - В `retrieval_and_solver`: `%` по кейсам (`Кейс M/K · NN% · elapsed · ETA`) с кооперативной отменой `should_stop` между кейсами.
 
 **Идентификатор кэша чекпоинтов (`archivist_fingerprint`):** SHA-256 от канонического JSON, включающего:
-- `sources_sha256` и `parsed_turns_sha256` + список `cut_points`;
+- `sources_sha256` и `parsed_messages_sha256` + список `cut_points` (без `external` по умолчанию);
 - `archivist_llm.model`, `structured_mode`, `temperature`, `max_tokens`, `reasoning_effort`;
 - `archivist_prompts_sha256` (хэш модуля промптов сна);
 - `seq_mode`, `forgetting_schedule`, `sleep_config`, `compression_config`, `forgetting_config`, `l0_seed_rules`.
@@ -194,7 +206,7 @@
 
 ### 5.1 Две детерминированные опоры (без LLM-судьи)
 
-1. **Provenance Match (`node_sources.event_id`):** по `turn_event_map.json` известны точные `gold_evidence_event_ids` в L2. Для каждого узла из `L0`, `N1`, `N2`, `Beacons` (и их 1-хоп соседей) проверяется пересечение его `node_sources` с `gold_evidence_event_ids`. При анализе чекпоинта для узлов со `status = 'merged'` выполняется обход цепочки `merged_into_node_id` до финального узла. Для `recall-bs` проверяется прямое пересечение с `pending_fallback_event_ids`.
+1. **Provenance Match (`node_sources.event_id`):** по `msg_event_map.json` известны точные `gold_evidence_event_ids` в L2. Для каждого узла из `L0`, `N1`, `N2`, `Beacons` (и их 1-хоп соседей) проверяется пересечение его `node_sources` с `gold_evidence_event_ids`. При анализе чекпоинта для узлов со `status = 'merged'` выполняется обход цепочки `merged_into_node_id` до финального узла. Для `recall-bs` проверяется прямое пересечение с `pending_fallback_event_ids`.
 2. **Fact-Key Match (`required_facts` через `RuEnTextAnalyzer`):**
    - Каждая группа алиасов из `required_facts` нормализуется (`ё→е`, лемматизация + сохранение чисел и коротких технических токенов вроде `l0`, `l1`, `x5`, `443`).
    - **Правило многословных алиасов:** если алиас в группе состоит из нескольких слов (например `"режим wal"`), совпадение засчитывается строго тогда, когда в проверяемом тексте присутствуют **все** его значимые токены (а не один из них).
@@ -214,7 +226,7 @@
   - **`Tier Delivery Score`:** `HIT_L0 / HIT_N1 = 1.00`, `HIT_N2 = 0.85` (`0.55` при флаге `n2_detail_truncated`), `HIT_PENDING_FALLBACK = 0.80`, `HIT_BEACON_EXPANDABLE = 0.60`, `1-hop neighbor = 0.35`, `HIT_BEACON_BLIND = 0.25`, `MISS_* / HIT_HISTORY_ONLY (в L1-зачёте) = 0.00`.
   - **`Fact Coverage`** (`direct` и `expandable`).
   - **`Signal-to-Noise Ratio (SNR)`:** доля токенов релевантных узлов от `projection.tokens_used`. Граничный случай `projection.tokens_used == 0`: для `HIT_L0` и `TN_CLEAN_ZERO_INJECT` → `snr = 1.0`, иначе `snr = 0.0` (без деления на ноль).
-  - **`TN Purity`:** `Zero-Inject Rate` на `absent` и среднее число лишних токенов на `absent`.
+  - **`TN Purity`:** `Zero-Inject Rate` на `absent` и среднее число лишних токенов на `absent` (плюс отдельная разбивка по `absent_subtype`: `natural_absent`, `hard_negative`, `small_talk`).
   - **`Composite Score (0..100)`** для `realistic_post_sleep` / `memory_only`:
     `100 × (0.45 × mean(tier_delivery[recall-long]) + 0.25 × mean(fact_coverage_direct[recall-long]) + 0.15 × mean(snr[recall-long]) + 0.15 × tn_zero_inject_rate[absent])`.
     Если какая-либо из обязательных корзин пуста (например, точечный прогон `--cases ...`), возвращается `composite_score: null` с флагом `partial: true`. Корзины `recall-short` и `recall-bs` имеют собственные независимые сводные показатели.

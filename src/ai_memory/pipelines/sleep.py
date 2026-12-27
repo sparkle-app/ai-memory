@@ -26,7 +26,7 @@ import time
 from collections import defaultdict
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
-from typing import Any
+from typing import Any, Literal
 
 from ai_memory.config import CompressionConfig, MemoryConfig
 from ai_memory.core.forgetting import generate_dedup_candidates
@@ -1836,12 +1836,24 @@ class SleepPipeline:
         *,
         max_batches: int | None = None,
         force_forgetting: bool = False,
+        forgetting_mode: Literal["auto", "never", "force"] = "auto",
         recompress_preset: str | None = None,
         dry_run: bool = False,
         progress_callback: Callable[[dict[str, Any]], None] | None = None,
         should_stop: Callable[[], bool] | None = None,
     ) -> SleepSeriesReport:
         """Execute offline Archivist consolidation (0-pending fast-path, multi-batch, bisect)."""
+        if forgetting_mode not in ("auto", "never", "force"):
+            raise ValidationError(
+                f"Invalid forgetting_mode {forgetting_mode!r}; allowed: auto, never, force"
+            )
+        if force_forgetting and forgetting_mode == "never":
+            raise ValidationError(
+                "Cannot combine force_forgetting=True with forgetting_mode='never'"
+            )
+        effective_force_forgetting = force_forgetting or (forgetting_mode == "force")
+        suppress_forgetting = forgetting_mode == "never"
+
         effective_max_batches = (
             self._config.sleep.max_batches_per_call
             if max_batches is None
@@ -1914,7 +1926,7 @@ class SleepPipeline:
 
             # 0-pending cases (§6.1 п. 4)
             if not pending:
-                if not force_forgetting and recompress_preset is None:
+                if not effective_force_forgetting and recompress_preset is None:
                     head_ref = self._snapshots.get_head_ref()
                     run = self._storage.create_sleep_run(
                         pre_snapshot_ref=head_ref,
@@ -1983,7 +1995,7 @@ class SleepPipeline:
                     rep, _changed = self._execute_single_batch(
                         batch_events=(),
                         compression_cfg=compression_cfg,
-                        run_forgetting=force_forgetting,
+                        run_forgetting=effective_force_forgetting,
                         recompress_all_non_l0=(recompress_preset is not None),
                         series_created_node_ids=series_created,
                         series_l1_changed_before=False,
@@ -2040,8 +2052,13 @@ class SleepPipeline:
                     break
 
                 is_last_planned = b_idx == batches_total - 1
-                run_forgetting_here = is_last_planned and (
-                    queue_exhausted_by_plan or force_forgetting
+                run_forgetting_here = (
+                    False
+                    if suppress_forgetting
+                    else (
+                        is_last_planned
+                        and (queue_exhausted_by_plan or effective_force_forgetting)
+                    )
                 )
                 recompress_here = is_last_planned and (recompress_preset is not None)
 

@@ -64,6 +64,21 @@ from ai_memory.errors import (
     StorageError,
     ValidationError,
 )
+from ai_memory.eval.checkpoints import (
+    DEFAULT_FORGETTING_INTERVAL_TURNS,
+    build_checkpoints,
+)
+from ai_memory.eval.dataset import generate_cuts, load_dataset
+from ai_memory.eval.paths import (
+    get_default_benchmarks_dir,
+    list_suite_runs,
+    list_suites,
+    resolve_suite_dir,
+    resolve_within,
+    validate_eval_id,
+)
+from ai_memory.eval.runner import run_eval
+from ai_memory.eval.scoring import compare_runs
 from ai_memory.llm.client import OpenAICompatClient
 from ai_memory.llm.prompts import build_solver_system_prompt
 from ai_memory.nlp.analyzer import RuEnTextAnalyzer
@@ -1541,6 +1556,306 @@ def _resolve_ui_config_and_path(
     return cfg, default_toml
 
 
+def _resolve_eval_benchmarks_dir(args: argparse.Namespace) -> Path:
+    raw = getattr(args, "benchmarks_dir", None)
+    if isinstance(raw, str) and raw.strip():
+        return Path(raw.strip()).expanduser()
+    return get_default_benchmarks_dir()
+
+
+def _resolve_eval_config(args: argparse.Namespace) -> MemoryConfig:
+    """Resolve MemoryConfig for `ai-memory eval` without ever touching `<data_dir>/memory.db`."""
+    raw_cfg_path: str | None = getattr(args, "config", None)
+    raw_data_dir: str | None = getattr(args, "data_dir", None)
+    if not raw_data_dir:
+        env_dir = os.environ.get("AI_MEMORY_DATA_DIR", "").strip()
+        if env_dir:
+            raw_data_dir = env_dir
+
+    placeholder_dir = Path(tempfile.gettempdir()) / "ai_memory_eval_cfg_placeholder"
+    if raw_cfg_path:
+        return load_config(raw_cfg_path, data_dir=raw_data_dir or placeholder_dir)
+    if raw_data_dir:
+        toml_path = Path(raw_data_dir) / "ai-memory.toml"
+        if toml_path.is_file():
+            return load_config(toml_path, data_dir=raw_data_dir)
+        return MemoryConfig(data_dir=Path(raw_data_dir))
+    return MemoryConfig(data_dir=placeholder_dir)
+
+
+def _format_eta(eta_sec: float | None) -> str:
+    if eta_sec is None:
+        return "ETA --"
+    sec = max(0, int(round(eta_sec)))
+    if sec < 60:
+        return f"ETA {sec}s"
+    mins, rem = divmod(sec, 60)
+    if mins < 60:
+        return f"ETA {mins}m{rem:02d}s"
+    hrs, rem_m = divmod(mins, 60)
+    return f"ETA {hrs}h{rem_m:02d}m"
+
+
+def _cmd_eval(
+    args: argparse.Namespace,
+    *,
+    llm_factory: LLMFactory,
+    stdout: TextIO,
+) -> int:
+    as_json = bool(args.json)
+    benchmarks_dir = _resolve_eval_benchmarks_dir(args)
+    sub = args.eval_cmd
+
+    if sub == "list":
+        suite_arg: str | None = getattr(args, "suite", None)
+        if suite_arg:
+            suite_dir = resolve_suite_dir(benchmarks_dir, suite_arg)
+            if not (suite_dir / "dataset.json").is_file():
+                raise EntityNotFoundError(f"Eval suite not found: {suite_arg!r} in {benchmarks_dir}")
+            runs = list_suite_runs(suite_dir)
+            lines = [f"Eval suite '{suite_arg}' ({len(runs)} run(s)) in {suite_dir}:"]
+            for r in runs:
+                rel = (r.get("release") or {}).get("release_key") or "?"
+                lbl = f" [{r['label']}]" if r.get("label") else ""
+                profs = ",".join(r.get("profiles") or [])
+                lines.append(f"  {r['run_id']}  {rel}{lbl}  mode={r.get('mode')}  profiles={profs}")
+            _emit(
+                {"suite_id": suite_arg, "benchmarks_dir": str(benchmarks_dir), "runs": runs},
+                lines,
+                as_json=as_json,
+                stdout=stdout,
+            )
+            return 0
+
+        suites = list_suites(benchmarks_dir)
+        lines = [f"Eval suites ({len(suites)}) in {benchmarks_dir}:"]
+        for s in suites:
+            cc = s["category_counts"]
+            cps = len(s["checkpoints"])
+            lines.append(
+                f"  {s['suite_id']} ({s['dataset_version']})  cases={s['cases_total']} "
+                f"(recall={cc['recall']}, absent={cc['absent']}, external={cc['external']})  "
+                f"checkpoints={cps}  runs={s['runs_count']}"
+            )
+        _emit(
+            {"benchmarks_dir": str(benchmarks_dir), "suites": suites},
+            lines,
+            as_json=as_json,
+            stdout=stdout,
+        )
+        return 0
+
+    suite_dir = resolve_suite_dir(benchmarks_dir, args.suite)
+    dataset = load_dataset(suite_dir)
+
+    if sub == "cut":
+        rep = generate_cuts(
+            suite_dir,
+            dataset,
+            include_external=bool(args.include_external),
+        )
+        lines = [
+            f"Validated suite '{dataset.suite_id}' ({dataset.dataset_version}): "
+            f"{rep['cases_total']} case(s), wrote {rep['cuts_written']} cut file(s).",
+            f"sources_sha256: {rep['sources_sha256'][:16]}  "
+            f"parsed_messages_sha256: {rep['parsed_messages_sha256'][:16]}",
+        ]
+        if rep["long_turn_warnings"]:
+            lines.append(
+                f"WARNING: {len(rep['long_turn_warnings'])} logical turn(s) exceed 10,000 tokens:"
+            )
+            for w in rep["long_turn_warnings"]:
+                lines.append(
+                    f"  {w['source_id']}[{w['start_msg_index']}..{w['end_msg_index']}]: {w['tokens']} tok"
+                )
+        else:
+            lines.append("Long turns (>10,000 tok): 0")
+        _emit(rep, lines, as_json=as_json, stdout=stdout)
+        return 0
+
+    if sub == "build-checkpoints":
+        cfg = _resolve_eval_config(args)
+        analyzer = RuEnTextAnalyzer()
+        last_line_tag = [""]
+
+        def _on_cp_progress(ev: dict[str, Any]) -> None:
+            if as_json:
+                return
+            pct = int(ev.get("percent", 0))
+            b_done = int(ev.get("batches_done", 0))
+            b_tot = int(ev.get("batches_total", 0))
+            c_done = int(ev.get("cases_done", 0))
+            c_tot = int(ev.get("cases_total", 0))
+            ph = str(ev.get("phase") or "")
+            cid = str(ev.get("case_id") or "")
+            el = float(ev.get("elapsed_sec") or 0.0)
+            eta = _format_eta(ev.get("eta_sec"))
+            tag = f"{pct}:{b_done}:{ph}:{c_done}"
+            if tag == last_line_tag[0]:
+                return
+            last_line_tag[0] = tag
+            _write_line(
+                stdout,
+                f"[eval checkpoints {pct:3d}%] batch {b_done}/{b_tot} ({ph}) | "
+                f"case {c_done}/{c_tot} ({cid}) | elapsed {el:.1f}s | {eta}",
+            )
+
+        archivist = llm_factory(cfg.archivist_llm)
+        try:
+            rep = build_checkpoints(
+                suite_dir=suite_dir,
+                dataset=dataset,
+                config=cfg,
+                analyzer=analyzer,
+                archivist_llm=archivist,
+                seq_mode=args.seq_mode,
+                forgetting_interval_turns=args.forgetting_interval,
+                include_external=bool(args.include_external),
+                resume=bool(args.resume),
+                limit_batches=args.limit_batches,
+                limit_cases=args.limit_cases,
+                progress_callback=_on_cp_progress,
+            )
+        finally:
+            archivist.close()
+
+        lines = [
+            f"Checkpoints for '{dataset.suite_id}' (fp={rep['fingerprint']}): "
+            f"complete={rep['complete']} ({rep['cases_done']}/{rep['cases_total']} cases, "
+            f"{rep['batches_done']}/{rep['batches_total']} batches, "
+            f"elapsed={rep['elapsed_sec_this_call']}s)",
+        ]
+        if rep.get("stopped_reason"):
+            lines.append(f"Stopped reason: {rep['stopped_reason']} (resume with --resume)")
+        _emit(rep, lines, as_json=as_json, stdout=stdout)
+        stopped_r = str(rep.get("stopped_reason") or "")
+        return 1 if stopped_r.startswith("sleep_batch_failed_at_") else 0
+
+    if sub == "run":
+        cfg = _resolve_eval_config(args)
+        analyzer = RuEnTextAnalyzer()
+        cases_filter: list[str] | None = None
+        if args.cases is not None:
+            cases_filter = [c.strip() for c in str(args.cases).split(",") if c.strip()]
+            if not cases_filter:
+                raise ValidationError("--cases must contain at least one case_id")
+
+        def _on_run_progress(ev: dict[str, Any]) -> None:
+            if as_json or args.mode != "retrieval_and_solver":
+                return
+            pct = int(ev.get("percent", 0))
+            c_done = int(ev.get("cases_done", 0))
+            c_tot = int(ev.get("cases_total", 0))
+            cid = str(ev.get("case_id") or "")
+            prof = str(ev.get("profile") or "")
+            el = float(ev.get("elapsed_sec") or 0.0)
+            eta = _format_eta(ev.get("eta_sec"))
+            _write_line(
+                stdout,
+                f"[eval solver {pct:3d}%] {prof} {c_done}/{c_tot} ({cid}) | "
+                f"elapsed {el:.1f}s | {eta}",
+            )
+
+        solver: LLMClient | None = None
+        if args.mode == "retrieval_and_solver":
+            solver = llm_factory(cfg.solver_llm)
+        try:
+            rep = run_eval(
+                suite_dir=suite_dir,
+                dataset=dataset,
+                config=cfg,
+                analyzer=analyzer,
+                profile=args.profile,
+                mode=args.mode,
+                solver_llm=solver,
+                cases_filter=cases_filter,
+                include_external=bool(args.include_external),
+                checkpoint_fp=args.checkpoint_fp,
+                seq_mode=args.seq_mode,
+                forgetting_interval_turns=args.forgetting_interval,
+                label=args.label or "",
+                note=args.note or "",
+                progress_callback=_on_run_progress,
+            )
+        finally:
+            if solver is not None:
+                solver.close()
+
+        rel_key = (rep.get("release") or {}).get("release_key") or "?"
+        lines = [
+            f"Eval run saved: {rep['run_id']} ({rel_key}, mode={rep['mode']}, {rep['duration_sec']}s)",
+        ]
+        for prof, psum in (rep.get("profile_summaries") or {}).items():
+            comp = psum.get("composite_score")
+            comp_str = f"{comp:.2f}" if isinstance(comp, (int, float)) else "n/a (partial)"
+            lines.append(
+                f"  [{prof}] cases={psum['cases_evaluated']} composite={comp_str} "
+                f"l0_candidates={psum['l0_candidates_total']}"
+            )
+            for bname, bstats in (psum.get("buckets") or {}).items():
+                if bname == "absent":
+                    lines.append(
+                        f"    {bname}: count={bstats['count']} "
+                        f"zero_inject={bstats.get('zero_inject_rate')} "
+                        f"noise_tok={bstats.get('mean_noise_tokens')}"
+                    )
+                    for sub_k, sub_v in (bstats.get("by_subtype") or {}).items():
+                        lines.append(
+                            f"      - {sub_k}: count={sub_v['count']} "
+                            f"zero_inject={sub_v.get('zero_inject_rate')} "
+                            f"noise_tok={sub_v.get('mean_noise_tokens')}"
+                        )
+                elif bname in ("recall-long", "recall-short", "recall-bs"):
+                    lines.append(
+                        f"    {bname}: count={bstats['count']} "
+                        f"pass@prompt={bstats.get('pass_prompt_rate')} "
+                        f"pass@expand={bstats.get('pass_expandable_rate')} "
+                        f"fact_cov={bstats.get('mean_fact_coverage_direct')} "
+                        f"snr={bstats.get('mean_snr')}"
+                    )
+            if psum.get("failure_counts"):
+                lines.append(f"    failures: {psum['failure_counts']}")
+        _emit(rep, lines, as_json=as_json, stdout=stdout)
+        return 0
+
+    if sub == "compare":
+        base_id = validate_eval_id(args.base, field_name="base_run_id")
+        target_id = validate_eval_id(args.target, field_name="target_run_id")
+        runs_dir = suite_dir / "runs"
+        base_path = resolve_within(runs_dir, f"{base_id}.json", field_name="base_run")
+        target_path = resolve_within(runs_dir, f"{target_id}.json", field_name="target_run")
+        if not base_path.is_file():
+            raise EntityNotFoundError(f"Base run not found: {base_id!r}")
+        if not target_path.is_file():
+            raise EntityNotFoundError(f"Target run not found: {target_id!r}")
+        base_run = json.loads(base_path.read_text(encoding="utf-8"))
+        target_run = json.loads(target_path.read_text(encoding="utf-8"))
+        diff = compare_runs(base_run, target_run)
+
+        lines = [
+            f"Compare {diff['base_run_id']} -> {diff['target_run_id']}",
+        ]
+        for w in diff["warnings"]:
+            lines.append(f"WARNING: {w}")
+        for prof, pdata in (diff.get("profiles") or {}).items():
+            lines.append(
+                f"  [{prof}] improved=+{pdata['improved_count']} "
+                f"regressed=-{pdata['regressed_count']} "
+                f"unchanged={pdata['unchanged_count']} "
+                f"deltas={pdata['summary_deltas']}"
+            )
+            for tr in pdata["transitions"]:
+                if tr.get("direction") in ("improved", "regressed"):
+                    lines.append(
+                        f"    {tr['direction'].upper():9s} {tr['case_id']}: "
+                        f"{tr['base_outcome']} -> {tr['target_outcome']}"
+                    )
+        _emit(diff, lines, as_json=as_json, stdout=stdout)
+        return 0
+
+    raise ValidationError(f"Unknown eval subcommand: {sub!r}")  # pragma: no cover
+
+
 def _cmd_ui(
     args: argparse.Namespace,
     *,
@@ -1899,6 +2214,142 @@ def build_parser() -> argparse.ArgumentParser:
         help="Do not automatically open the default browser",
     )
 
+    # 15. eval (personal replay benchmark, isolated in benchmarks_dir)
+    eval_common = argparse.ArgumentParser(add_help=False)
+    eval_common.add_argument(
+        "--benchmarks-dir",
+        default=argparse.SUPPRESS,
+        help="Isolated local benchmarks root (default %LOCALAPPDATA%\\ai-memory\\benchmarks)",
+    )
+
+    p_eval = sub.add_parser(
+        "eval",
+        parents=[common, eval_common],
+        help="Run isolated personal replay benchmark (list | cut | build-checkpoints | run | compare)",
+    )
+    eval_sub = p_eval.add_subparsers(dest="eval_cmd", required=True)
+
+    p_ev_list = eval_sub.add_parser(
+        "list",
+        parents=[common, eval_common],
+        help="List local eval suites or runs inside a suite",
+    )
+    p_ev_list.add_argument("--suite", default=None, help="Optional suite_id to list runs")
+
+    p_ev_cut = eval_sub.add_parser(
+        "cut",
+        parents=[common, eval_common],
+        help="Validate dataset.json invariants and generate autonomous cuts/*.md",
+    )
+    p_ev_cut.add_argument("--suite", required=True, help="Target suite_id")
+    p_ev_cut.add_argument(
+        "--include-external",
+        action="store_true",
+        default=False,
+        help="Also generate cuts for external cases",
+    )
+
+    p_ev_cp = eval_sub.add_parser(
+        "build-checkpoints",
+        parents=[common, eval_common],
+        help="Build or resume chronological O(N) SQLite checkpoints via SleepPipeline",
+    )
+    p_ev_cp.add_argument("--suite", required=True, help="Target suite_id")
+    p_ev_cp.add_argument(
+        "--limit-batches",
+        type=int,
+        default=None,
+        help="Optional cap on sleep batches for a scout run",
+    )
+    p_ev_cp.add_argument(
+        "--limit-cases",
+        type=int,
+        default=None,
+        help="Optional cap on checkpoints completed in this call",
+    )
+    p_ev_cp.add_argument(
+        "--resume",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Resume from existing checkpoint progress (default: enabled; use --no-resume to rebuild from scratch)",
+    )
+    p_ev_cp.add_argument(
+        "--forgetting-interval",
+        type=int,
+        default=DEFAULT_FORGETTING_INTERVAL_TURNS,
+        help=f"Logical turns between P4 forgetting cycles (default {DEFAULT_FORGETTING_INTERVAL_TURNS})",
+    )
+    p_ev_cp.add_argument(
+        "--seq-mode",
+        choices=["turns", "session"],
+        default="turns",
+        help="Sequence increment mode during replay import (default turns)",
+    )
+    p_ev_cp.add_argument(
+        "--include-external",
+        action="store_true",
+        default=False,
+        help="Also build checkpoints for external cases",
+    )
+
+    p_ev_run = eval_sub.add_parser(
+        "run",
+        parents=[common, eval_common],
+        help="Run replay evaluation and save a GitHub-release-synced run report",
+    )
+    p_ev_run.add_argument("--suite", required=True, help="Target suite_id")
+    p_ev_run.add_argument(
+        "--profile",
+        choices=["realistic_post_sleep", "memory_only", "blind_spot_pending", "all"],
+        default="realistic_post_sleep",
+        help="Evaluation profile (default realistic_post_sleep)",
+    )
+    p_ev_run.add_argument(
+        "--mode",
+        choices=["retrieval_only", "retrieval_and_solver"],
+        default="retrieval_only",
+        help="Execution mode (default retrieval_only, 0 LLM calls)",
+    )
+    p_ev_run.add_argument("--label", default="", help="Optional short run label")
+    p_ev_run.add_argument("--note", default="", help="Optional free-form run note")
+    p_ev_run.add_argument(
+        "--cases",
+        default=None,
+        help="Optional comma-separated list of case_ids to evaluate",
+    )
+    p_ev_run.add_argument(
+        "--checkpoint-fp",
+        default=None,
+        help="Optional explicit checkpoint fingerprint to evaluate against",
+    )
+    p_ev_run.add_argument(
+        "--forgetting-interval",
+        type=int,
+        default=DEFAULT_FORGETTING_INTERVAL_TURNS,
+        help="Forgetting interval used when matching expected checkpoint fingerprint",
+    )
+    p_ev_run.add_argument(
+        "--seq-mode",
+        choices=["turns", "session"],
+        default="turns",
+        help="Sequence mode used when matching expected checkpoint fingerprint",
+    )
+    p_ev_run.add_argument(
+        "--include-external",
+        action="store_true",
+        default=False,
+        help="Include external cases in evaluation",
+    )
+
+    p_ev_cmp = eval_sub.add_parser(
+        "compare",
+        parents=[common, eval_common],
+        help="Show structured A/B diff between two versioned eval runs",
+    )
+    p_ev_cmp.add_argument("--suite", required=True, help="Target suite_id")
+    p_ev_cmp.add_argument("--base", required=True, help="Base run_id")
+    p_ev_cmp.add_argument("--target", required=True, help="Target run_id")
+
     return parser
 
 
@@ -1956,6 +2407,8 @@ def run_cli(
             return _cmd_bench(args, stdout=out_stream)
         if cmd == "ui":
             return _cmd_ui(args, llm_factory=factory, stdout=out_stream)
+        if cmd == "eval":
+            return _cmd_eval(args, llm_factory=factory, stdout=out_stream)
         raise ValidationError(f"Unknown command: {cmd!r}")  # pragma: no cover
     except (AIMemoryError, ValueError, NotImplementedError, OSError) as exc:
         if as_json:
