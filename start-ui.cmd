@@ -5,7 +5,10 @@ chcp 65001 >nul 2>nul
 rem --- Настройки запуска (можно переопределить под свой профиль и порт) ---
 set "REPO_DIR=%~dp0"
 if "%REPO_DIR:~-1%"=="\" set "REPO_DIR=%REPO_DIR:~0,-1%"
-set "DEFAULT_DATA_DIR=%REPO_DIR%\my_profile"
+set "APP_LOCAL_ROOT=%LOCALAPPDATA%\ai-memory"
+if not defined LOCALAPPDATA set "APP_LOCAL_ROOT=%USERPROFILE%\AppData\Local\ai-memory"
+set "DEFAULT_DATA_DIR=%APP_LOCAL_ROOT%\my_profile"
+set "BROWSER_PROFILE_DIR=%APP_LOCAL_ROOT%\browser-profile"
 set "UI_HOST=127.0.0.1"
 set "UI_PORT=8765"
 set "STARTUP_TIMEOUT_SEC=20"
@@ -81,7 +84,8 @@ if not defined BROWSER_EXE (
 )
 
 if defined BROWSER_EXE (
-  start "" "%BROWSER_EXE%" "--app=%UI_URL%"
+  if not exist "%BROWSER_PROFILE_DIR%" mkdir "%BROWSER_PROFILE_DIR%" >nul 2>nul
+  start "" "%BROWSER_EXE%" "--user-data-dir=%BROWSER_PROFILE_DIR%" --no-first-run --no-default-browser-check --disable-extensions "--app=%UI_URL%"
 ) else (
   start "" "%UI_URL%"
 )

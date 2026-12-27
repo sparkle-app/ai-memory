@@ -117,7 +117,7 @@ ai-memory ui --config ./ai-memory.toml --port 8765 --no-browser
 ```
 
 **Запуск в один клик на Windows:**
-- Запустите [`start-ui.cmd`](start-ui.cmd) (профиль по умолчанию `.\my_profile`, порт `8765`; можно передать путь к другой папке профиля первым аргументом). Скрипт проверяет `HEAD /api/v1/status`, при необходимости мягко запускает `lms server start` (если `lms` в `PATH`), поднимает `ai-memory ui` в свёрнутом окне на панели задач и открывает интерфейс в отдельном окне приложения (`--app=...` через Edge/Chrome).
+- Запустите [`start-ui.cmd`](start-ui.cmd) (профиль по умолчанию `%LOCALAPPDATA%\ai-memory\my_profile` — вне репозитория и облачных папок синхронизации, порт `8765`; можно передать путь к другой папке профиля первым аргументом). Скрипт проверяет `HEAD /api/v1/status`, при необходимости мягко запускает `lms server start` (если `lms` в `PATH`), поднимает `ai-memory ui` в свёрнутом окне на панели задач и открывает интерфейс в отдельном изолированном окне Edge/Chrome (`--user-data-dir=%LOCALAPPDATA%\ai-memory\browser-profile --no-first-run --no-default-browser-check --disable-extensions --app=...`), отрезая сторонние расширения браузера от DOM памяти.
 - Для создания ярлыка `ai-memory.lnk` на Рабочем столе (и опционально в меню «Пуск» с флагом `-StartMenu`) выполните [`scripts/create-shortcut.ps1`](scripts/create-shortcut.ps1).
 
 В интерфейсе доступны 4 раздела:
@@ -131,7 +131,7 @@ ai-memory ui --config ./ai-memory.toml --port 8765 --no-browser
 - **Только loopback:** сервер принимает только `127.0.0.1`, `localhost` или `::1` — попытка привязки к внешнему интерфейсу (`0.0.0.0`) отклоняется на старте.
 - **Защита от DNS rebinding и CSRF:** строгий allowlist заголовка `Host`, отсутствие CORS, случайный 256-бит токен процесса `X-AI-Memory-Token` и проверка `Origin` / `Sec-Fetch-Site` на всех мутирующих запросах (`POST`/`PUT`/`PATCH`/`DELETE`), строгий `Content-Security-Policy` без inline-скриптов/стилей.
 - **Гигиена секретов и приватности:** `api_key` никогда не отдаётся в `GET /api/v1/config` в открытом виде, не отправляется на изменённый `base_url` при проверке подключения и редактируется в текстах ошибок фоновых задач. По умолчанию используется локальный LM Studio; при указании внешнего `https://` интерфейс явно предупреждает о передаче данных диалогов за пределы устройства.
-- **Портативность бэкапов:** `ai-memory.toml` и `ai-memory.toml.bak` никогда не включаются в `.zip`-бэкап (`profile export --bundle`) и никогда не затираются при восстановлении (`profile attach --force`). Смена `data_dir` через Web API заблокирована (только через `--data-dir` / `--config` при запуске).
+- **Изоляция хранения и браузера:** рабочий профиль рекомендуется хранить вне репозитория и папок облачной синхронизации (например, в `%LOCALAPPDATA%\ai-memory\my_profile`, как делает `start-ui.cmd` по умолчанию); `ai-memory.toml` и `ai-memory.toml.bak` никогда не включаются в `.zip`-бэкап (`profile export --bundle`) и не затираются при восстановлении (`profile attach --force`). Смена `data_dir` через Web API заблокирована (только через `--data-dir` / `--config` при запуске). Для защиты от сторонних расширений браузера `start-ui.cmd` запускает Edge/Chrome в выделенном профиле с `--disable-extensions`.
 
 ---
 
