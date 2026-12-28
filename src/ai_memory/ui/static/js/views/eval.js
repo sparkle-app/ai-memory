@@ -1,14 +1,18 @@
 /**
- * Step 3 Personal Replay Benchmark view:
- * - Zone 1: Suite/Profile/Base-vs-Target selector, KPI delta cards, inline job progress,
- *   launch popover (0-LLM retrieval_only / +Solver / Build Checkpoints), and collapsed
- *   <details> with interactive SVG version trend (runs/) & 1D sensitivity curves (sweeps/).
- * - Zone 2: Filterable cases table opening #eval-case-dialog with read-only NodeDrawer stack.
+ * Phase 4.2 Personal Replay Benchmark view:
+ * - Unified extensible KPI dashboard (base L1 retriever + superscript module deltas ¹ +expand_node, ² Solver + legend).
+ * - Full date/time formatting (DD.MM, HH:MM), clean suite selector + Dataset version chip, honest disabled profile tabs.
+ * - Fixed 4-series charts (Composite, Pass@Prompt, Clean Refusals, Signal / Noise) + optional Solver answer series,
+ *   collision-free X ticks, non-jumping CSS Grid hover bar, Chart | Table toggle, informative default 1D sweep (tau_gate).
+ * - Cases table with hover previews, Solver badges, column help triggers, and dynamic depth column hiding on memory_only.
+ * - Case Inspector with lazy checkpoint node previews (readable titles + hover cards), visual Gate Score 0..1 gauge
+ *   with τ / seed_min lines, separated Facts vs Reference Quotes, and read-only NodeDrawer stack.
  */
 
 import {
   cancelJob,
   compareEvalRuns,
+  getEvalCheckpointPreviews,
   getEvalRun,
   getEvalSweep,
   listEvalRuns,
@@ -17,6 +21,12 @@ import {
   startEvalCheckpointsBuild,
   startEvalRun,
 } from "../api.js";
+import {
+  bindPreviewPopover,
+  createHelpBtn,
+  createHelpTerm,
+  hideHelpPopover,
+} from "../components/help_popover.js";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 const STRICT_INT_RE = /^\d+$/;
@@ -25,6 +35,22 @@ const PROFILE_LABELS = {
   realistic_post_sleep: "Пост-сонный",
   memory_only: "Только память",
   blind_spot_pending: "До сна",
+};
+
+const PROFILE_HELP_TOPICS = {
+  realistic_post_sleep: "profile_post_sleep",
+  memory_only: "profile_memory_only",
+  blind_spot_pending: "profile_blind_spot",
+};
+
+const PROFILE_RUN_HINTS = {
+  all: "Последовательно прогоняет все 3 профиля: «Пост-сонный», «Только память» и «До сна».",
+  realistic_post_sleep:
+    "Реалистичный диалог после сна: подаётся и окно истории чата (см. «Настройки»), и граф L1.",
+  memory_only:
+    "История диалога отключена (0 ток.) — проверяется чистый поиск по памяти L1/L0; безопасно для любого n_ctx.",
+  blind_spot_pending:
+    "Сценарий до сна памяти: L1 не используется, проверяется подхват свежих событий через events_fts.",
 };
 
 const MODE_LABELS = {
@@ -36,6 +62,19 @@ const SUBTYPE_LABELS = {
   natural_absent: "нет в базе",
   hard_negative: "ложное совп.",
   small_talk: "болтовня",
+};
+
+const EVENT_ROLE_LABELS = {
+  user: "пользователь",
+  assistant: "ассистент",
+  tool: "инструмент",
+  system: "система",
+};
+
+const TIER_LABELS = {
+  U: "Пользователь (U)",
+  T: "Инструмент (T)",
+  A: "Гипотеза (A)",
 };
 
 const OUTCOME_META = {
@@ -61,6 +100,15 @@ const OUTCOME_META = {
   MISS_CONSOLIDATION_NOT_EXTRACTED: { label: "Не извлечён во сне", sym: "✕", tone: "danger" },
 };
 
+const SUPERSCRIPT_DIGITS = ["⁰", "¹", "²", "³", "⁴", "⁵", "⁶", "⁷", "⁸", "⁹"];
+
+function toSup(num) {
+  return String(num)
+    .split("")
+    .map((ch) => SUPERSCRIPT_DIGITS[Number(ch)] || ch)
+    .join("");
+}
+
 function isFailureOutcome(outcome) {
   const s = String(outcome || "");
   return s.startsWith("MISS_") || s.startsWith("FP_") || s === "HIT_BEACON_BLIND";
@@ -77,11 +125,16 @@ function formatPct(rate, digits = 1) {
   return `${(rate * 100).toFixed(digits)}%`;
 }
 
-function formatShortDate(isoStr) {
+function formatShortDateTime(isoStr) {
   if (!isoStr) return "";
   const dt = new Date(isoStr);
   if (Number.isNaN(dt.getTime())) return "";
-  return dt.toLocaleDateString("ru-RU", { day: "2-digit", month: "2-digit" });
+  return dt.toLocaleString("ru-RU", {
+    day: "2-digit",
+    month: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
 }
 
 function formatDateTime(isoStr) {
@@ -97,15 +150,39 @@ function formatDateTime(isoStr) {
   });
 }
 
+function truncateText(text, maxLen) {
+  const s = String(text || "").trim();
+  if (s.length <= maxLen) return s;
+  return `${s.slice(0, Math.max(1, maxLen - 1)).trimEnd()}…`;
+}
+
 function formatRunOptionLabel(run) {
-  const dt = formatShortDate(run.created_at);
-  const modeTag = run.mode === "retrieval_and_solver" ? " +Solver" : "";
-  if (run.label) {
-    return `${run.label}${dt ? ` (${dt})` : ""}${modeTag}`;
-  }
-  const rel = (run.release && run.release.release_key) || run.run_id || "—";
-  const compactRel = rel.replace(/^v\d+\.\d+\.\d+-dev\+/, "").replace(/-dirty$/, "*");
-  return `${compactRel}${dt ? ` (${dt})` : ""}${modeTag}`;
+  const dt = formatShortDateTime(run.created_at);
+  const modeTag = run.mode === "retrieval_and_solver" ? " +S" : "";
+  const rawName = run.label
+    ? run.label
+    : ((run.release && run.release.release_key) || run.run_id || "—")
+        .replace(/^v\d+\.\d+\.\d+-dev\+/, "")
+        .replace(/-dirty$/, "*");
+  const maxNameLen = modeTag ? 13 : 16;
+  const shortName = truncateText(rawName, maxNameLen);
+  return `${shortName}${dt ? ` · ${dt}` : ""}${modeTag}`;
+}
+
+const GATE_REASON_LABELS = {
+  passed: "порог пройден",
+  below_threshold: "ниже порога τ",
+  empty_query: "пустой запрос",
+  no_candidates: "кандидаты не найдены",
+  disabled: "поиск отключён",
+  pending_passed: "подхват до сна пройден",
+  pending_below_threshold: "ниже порога до сна",
+};
+
+function localizeGateReason(raw) {
+  const key = String(raw || "").trim();
+  if (!key) return "—";
+  return GATE_REASON_LABELS[key] || key;
 }
 
 function formatRunFullTitle(run) {
@@ -115,16 +192,17 @@ function formatRunFullTitle(run) {
   return `${rel}${lbl} · ${dt}`;
 }
 
-function formatRunShortLabel(run) {
-  if (run.label) return run.label.slice(0, 15);
+function formatRunShortLabel(run, maxLen = 11) {
+  if (run.label) return truncateText(run.label, maxLen);
   const rel = (run.release && run.release.release_key) || run.run_id || "";
-  return rel.replace(/^v\d+\.\d+\.\d+-dev\+/, "").replace(/-dirty$/, "*").slice(0, 13);
+  const clean = rel.replace(/^v\d+\.\d+\.\d+-dev\+/, "").replace(/-dirty$/, "*");
+  return truncateText(clean, maxLen);
 }
 
 function formatCompactCommit(run) {
   const rel = run && run.release ? run.release : {};
   const sha = rel.git_short_commit || (rel.release_key ? String(rel.release_key).slice(0, 14) : "");
-  const dt = formatShortDate(run && run.created_at);
+  const dt = formatShortDateTime(run && run.created_at);
   const parts = [];
   if (sha) parts.push(rel.git_dirty ? `${sha}*` : sha);
   if (dt) parts.push(dt);
@@ -135,14 +213,14 @@ function localizeCompareWarning(raw) {
   const s = String(raw || "").trim();
   if (!s) return "";
   if (s.includes("dirty Git working tree")) {
-    return "Один из сравниваемых прогонов снят при несохранённых изменениях в репозитории.";
+    return "Один из сравниваемых прогонов снят при незакоммиченных правках в репозитории.";
   }
   if (s.includes("Dataset version or SHA-256 differs")) {
     return "Версия или состав датасета отличаются между базой и текущим прогоном — оценивайте дельты с осторожностью.";
   }
   const cpMatch = s.match(/Checkpoint fingerprint differs between base \(([^)]+)\) and target \(([^)]+)\)/);
   if (cpMatch) {
-    return `Сравниваются прогоны на разных чекпоинтах L1 (${cpMatch[1]} и ${cpMatch[2]}).`;
+    return `Сравниваются прогоны на разных чекпоинтах графа L1 (${cpMatch[1]} и ${cpMatch[2]}).`;
   }
   return s;
 }
@@ -209,7 +287,7 @@ function svgEl(tag, attrs = {}) {
   return el;
 }
 
-function createOutcomePill(outcome) {
+function createOutcomePill(outcome, { compactBeacon = false } = {}) {
   const meta = OUTCOME_META[outcome] || { label: outcome || "—", sym: "•", tone: "muted" };
   const span = document.createElement("span");
   span.className = `eval-outcome-pill is-${meta.tone}`;
@@ -221,7 +299,8 @@ function createOutcomePill(outcome) {
   sym.textContent = meta.sym;
 
   const txt = document.createElement("span");
-  txt.textContent = meta.label;
+  txt.textContent =
+    compactBeacon && outcome === "HIT_BEACON_EXPANDABLE" ? "Маяк" : meta.label;
 
   span.append(sym, txt);
   return span;
@@ -239,6 +318,7 @@ function extractProfileMetrics(summary, profile) {
       noiseTok: null,
       absentCount: 0,
       absentCleanCount: 0,
+      solverSummary: null,
     };
   }
   const buckets = summary.buckets || {};
@@ -266,7 +346,30 @@ function extractProfileMetrics(summary, profile) {
     noiseTok: typeof ab.mean_noise_tokens === "number" ? ab.mean_noise_tokens : null,
     absentCount: abCount,
     absentCleanCount: abClean,
+    solverSummary:
+      summary.solver_summary && typeof summary.solver_summary === "object"
+        ? summary.solver_summary
+        : null,
   };
+}
+
+function pickDefaultSweepId(sweeps) {
+  if (!Array.isArray(sweeps) || sweeps.length === 0) return "";
+  const preferOrder = ["tau_gate", "k_sat"];
+  for (const pname of preferOrder) {
+    const found = sweeps.find((s) => s && s.param_name === pname);
+    if (found) return found.sweep_id;
+  }
+  return sweeps[0].sweep_id;
+}
+
+function pluralRu(n, one, few, many) {
+  const abs = Math.abs(Number(n) || 0) % 100;
+  const n1 = abs % 10;
+  if (abs > 10 && abs < 20) return many;
+  if (n1 > 1 && n1 < 5) return few;
+  if (n1 === 1) return one;
+  return many;
 }
 
 export class EvalView {
@@ -290,12 +393,16 @@ export class EvalView {
     this.targetRunId = "";
     this._userClearedBase = false;
     this.targetRunData = null;
+    this.retrievalThresholds = { tau_gate: 0.45, seed_min_score: 0.35, tau_pending: 0.48 };
     this.evidenceRefsByCase = {};
     this.compareData = null;
 
     this.sweeps = [];
     this.selectedSweepId = "";
     this.sweepData = null;
+
+    this.trendViewMode = "chart";
+    this.sweepViewMode = "chart";
 
     this.bucketFilter = "all";
     this.statusFilter = "all";
@@ -313,6 +420,8 @@ export class EvalView {
     this._suiteDataSeq = 0;
     this._runCompareSeq = 0;
     this._sweepSeq = 0;
+    this._casePreviewSeq = 0;
+    this._nodePreviewCache = new Map();
 
     this._caseDialog = document.getElementById("eval-case-dialog");
     this._bindEvents();
@@ -382,6 +491,8 @@ export class EvalView {
 
     for (const btn of document.querySelectorAll("[data-eval-profile]")) {
       btn.addEventListener("click", () => {
+        if (btn.disabled) return;
+        hideHelpPopover();
         const next = btn.getAttribute("data-eval-profile") || "realistic_post_sleep";
         if (next === this.selectedProfile) return;
         this.selectedProfile = next;
@@ -391,6 +502,24 @@ export class EvalView {
         this._renderCasesTable();
         this._renderTrendChart();
         this._renderSweepChart();
+      });
+    }
+
+    for (const btn of document.querySelectorAll("[data-eval-trend-view]")) {
+      btn.addEventListener("click", () => {
+        const mode = btn.getAttribute("data-eval-trend-view") || "chart";
+        if (mode === this.trendViewMode) return;
+        this.trendViewMode = mode;
+        this._syncChartViewPanels();
+      });
+    }
+
+    for (const btn of document.querySelectorAll("[data-eval-sweep-view]")) {
+      btn.addEventListener("click", () => {
+        const mode = btn.getAttribute("data-eval-sweep-view") || "chart";
+        if (mode === this.sweepViewMode) return;
+        this.sweepViewMode = mode;
+        this._syncChartViewPanels();
       });
     }
 
@@ -430,6 +559,7 @@ export class EvalView {
 
     document.getElementById("eval-trends-details").addEventListener("toggle", (e) => {
       if (e.target.open) {
+        this._syncChartViewPanels();
         this._renderTrendChart();
         if (this.selectedSweepId && !this.sweepData) {
           this._loadSelectedSweep();
@@ -534,6 +664,28 @@ export class EvalView {
     }
   }
 
+  _syncChartViewPanels() {
+    for (const btn of document.querySelectorAll("[data-eval-trend-view]")) {
+      const active = btn.getAttribute("data-eval-trend-view") === this.trendViewMode;
+      btn.classList.toggle("is-active", active);
+      btn.setAttribute("aria-selected", String(active));
+    }
+    const trChart = document.getElementById("eval-trend-chart-panel");
+    const trTable = document.getElementById("eval-trend-table-panel");
+    if (trChart) trChart.hidden = this.trendViewMode !== "chart";
+    if (trTable) trTable.hidden = this.trendViewMode !== "table";
+
+    for (const btn of document.querySelectorAll("[data-eval-sweep-view]")) {
+      const active = btn.getAttribute("data-eval-sweep-view") === this.sweepViewMode;
+      btn.classList.toggle("is-active", active);
+      btn.setAttribute("aria-selected", String(active));
+    }
+    const swChart = document.getElementById("eval-sweep-chart-panel");
+    const swTable = document.getElementById("eval-sweep-table-panel");
+    if (swChart) swChart.hidden = this.sweepViewMode !== "chart";
+    if (swTable) swTable.hidden = this.sweepViewMode !== "table";
+  }
+
   syncStatus(statusPayload) {
     if (!statusPayload) return;
     this.profileInitialized = Boolean(statusPayload.initialized);
@@ -571,7 +723,6 @@ export class EvalView {
       },
     };
     this._syncLaunchPopover();
-    // Refresh expected_archivist_fingerprint on next view visit if config changed
     if (this.loaded) {
       this._refreshSuitesMetadataQuiet();
     }
@@ -634,7 +785,7 @@ export class EvalView {
       for (const s of this.suites) {
         const opt = document.createElement("option");
         opt.value = s.suite_id;
-        opt.textContent = `${s.suite_id} (${s.dataset_version})`;
+        opt.textContent = s.suite_id;
         suiteSel.append(opt);
       }
       suiteSel.value = this.selectedSuiteId;
@@ -658,7 +809,7 @@ export class EvalView {
     const s = this._currentSuite();
     if (!s) return;
 
-    const addChip = (label, val) => {
+    const addChip = (label, val, helpTopic = null) => {
       const chip = document.createElement("span");
       chip.className = "path-chip";
       const l = document.createElement("span");
@@ -668,6 +819,9 @@ export class EvalView {
       v.className = "path-chip-value";
       v.textContent = String(val);
       chip.append(l, v);
+      if (helpTopic) {
+        chip.append(createHelpBtn(helpTopic, { subtle: true }));
+      }
       metaEl.append(chip);
     };
     const addSep = () => {
@@ -679,6 +833,8 @@ export class EvalView {
     };
 
     const completeCps = (s.checkpoints || []).filter((c) => c.complete).length;
+    addChip("Датасет:", s.dataset_version || "v1", "dataset_version");
+    addSep();
     addChip("Кейсов:", s.cases_total);
     addSep();
     addChip("Прогонов:", s.runs_count);
@@ -804,7 +960,6 @@ export class EvalView {
     const sel = document.getElementById("eval-sweep-select");
     const emptyEl = document.getElementById("eval-sweep-empty");
     const contentEl = document.getElementById("eval-sweep-content");
-    const metaEl = document.getElementById("eval-sweep-meta");
 
     sel.replaceChildren();
     if (this.sweeps.length === 0) {
@@ -812,7 +967,6 @@ export class EvalView {
       sel.hidden = true;
       emptyEl.hidden = false;
       contentEl.hidden = true;
-      metaEl.textContent = "";
       this.selectedSweepId = "";
       this.sweepData = null;
       return;
@@ -824,13 +978,12 @@ export class EvalView {
     for (const sw of this.sweeps) {
       const opt = document.createElement("option");
       opt.value = sw.sweep_id;
-      const dt = formatShortDate(sw.created_at);
-      const lbl = sw.label ? ` · ${sw.label}` : "";
-      opt.textContent = `${sw.param_name || sw.sweep_id}${lbl}${dt ? ` (${dt})` : ""}`;
+      const dt = formatShortDateTime(sw.created_at);
+      opt.textContent = `${sw.param_name || sw.sweep_id}${dt ? ` · ${dt}` : ""}`;
       sel.append(opt);
     }
     const found = this.sweeps.find((s) => s.sweep_id === this.selectedSweepId);
-    this.selectedSweepId = found ? found.sweep_id : this.sweeps[0].sweep_id;
+    this.selectedSweepId = found ? found.sweep_id : pickDefaultSweepId(this.sweeps);
     sel.value = this.selectedSweepId;
     this.sweepData = null;
     this._renderSweepChart();
@@ -839,9 +992,11 @@ export class EvalView {
   _renderTrendsSummaryHint() {
     const hint = document.getElementById("eval-trends-hint");
     const parts = [];
-    parts.push(`${this.runs.length} прог.`);
+    const rCnt = this.runs.length;
+    parts.push(`${rCnt} ${pluralRu(rCnt, "прогон", "прогона", "прогонов")}`);
     if (this.sweeps.length > 0) {
-      parts.push(`${this.sweeps.length} 1D-свип.`);
+      const sCnt = this.sweeps.length;
+      parts.push(`${sCnt} ${pluralRu(sCnt, "кривая настроек", "кривые настроек", "кривых настроек")}`);
     }
     hint.textContent = parts.join(" · ");
   }
@@ -865,10 +1020,14 @@ export class EvalView {
 
       const runRes = results[0];
       this.targetRunData = runRes.run || null;
+      this.retrievalThresholds =
+        runRes.retrieval_thresholds && typeof runRes.retrieval_thresholds === "object"
+          ? runRes.retrieval_thresholds
+          : { tau_gate: 0.45, seed_min_score: 0.35, tau_pending: 0.48 };
       this.evidenceRefsByCase = runRes.evidence_refs_by_case || {};
       this.compareData = doCompare && results[1] ? results[1].compare : null;
 
-      // Ensure selectedProfile exists in targetRunData (e.g. if user ran only blind_spot_pending)
+      // Ensure selectedProfile exists in the explicitly selected targetRunData (NEVER switches targetRunId!)
       const availProfiles =
         this.targetRunData && Array.isArray(this.targetRunData.profiles)
           ? this.targetRunData.profiles
@@ -884,6 +1043,7 @@ export class EvalView {
       this._renderCasesTable();
       if (document.getElementById("eval-trends-details").open) {
         this._renderTrendChart();
+        this._renderSweepChart();
       }
     } catch (err) {
       if (seq !== this._runCompareSeq) return;
@@ -913,34 +1073,56 @@ export class EvalView {
         ? new Set(this.targetRunData.profiles)
         : null;
     for (const btn of document.querySelectorAll("[data-eval-profile]")) {
-      const prof = btn.getAttribute("data-eval-profile");
+      const prof = btn.getAttribute("data-eval-profile") || "";
       const active = prof === this.selectedProfile;
+      const isDisabled = avail !== null && avail.size > 0 && !avail.has(prof);
       btn.classList.toggle("is-active", active);
       btn.setAttribute("aria-selected", String(active));
-      btn.disabled = avail !== null && avail.size > 0 && !avail.has(prof);
+      btn.disabled = isDisabled;
+
+      const wrap = btn.closest(".eval-profile-tab-wrap");
+      if (wrap) {
+        wrap.classList.toggle("is-disabled-tab", isDisabled);
+        wrap.setAttribute(
+          "data-help-topic",
+          isDisabled ? "profile_disabled" : PROFILE_HELP_TOPICS[prof] || "profile_post_sleep"
+        );
+      }
     }
   }
 
   _renderCompareWarnings() {
     const box = document.getElementById("eval-compare-warn");
     const textEl = document.getElementById("eval-compare-warn-text");
-    const warnings =
+    const helpBtn = document.getElementById("eval-compare-warn-help");
+    const rawWarnings =
       this.compareData && Array.isArray(this.compareData.warnings)
-        ? this.compareData.warnings.map(localizeCompareWarning).filter(Boolean)
+        ? this.compareData.warnings
         : [];
+    const warnings = rawWarnings.map(localizeCompareWarning).filter(Boolean);
     if (warnings.length === 0) {
       box.hidden = true;
       textEl.textContent = "";
+      if (helpBtn) helpBtn.hidden = true;
       return;
     }
     box.hidden = false;
     textEl.textContent = warnings.join(" ");
+    if (helpBtn) {
+      const hasDirty = rawWarnings.some((w) => String(w).includes("dirty Git working tree"));
+      helpBtn.hidden = !hasDirty;
+    }
   }
 
   _renderKpis() {
     const grid = document.getElementById("eval-kpi-grid");
+    const legendEl = document.getElementById("eval-kpi-legend");
     const noRuns = document.getElementById("eval-no-runs-notice");
     grid.replaceChildren();
+    if (legendEl) {
+      legendEl.replaceChildren();
+      legendEl.hidden = true;
+    }
 
     if (!this.targetRunData) {
       noRuns.hidden = false;
@@ -954,6 +1136,8 @@ export class EvalView {
     const summaries = this.targetRunData.profile_summaries || {};
     const curSummary = summaries[prof] || null;
     const cur = extractProfileMetrics(curSummary, prof);
+    const ss = cur.solverSummary;
+    const modDeltas = ss && Array.isArray(ss.module_deltas) ? ss.module_deltas : [];
 
     const cmpProf =
       this.compareData && this.compareData.profiles
@@ -962,13 +1146,29 @@ export class EvalView {
     const baseSummary = cmpProf ? cmpProf.base_summary : null;
     const base = baseSummary ? extractProfileMetrics(baseSummary, prof) : null;
 
-    const makeCard = ({ label, value, deltaText, deltaTone = "neutral", sub = "", primary = false }) => {
+    const makeCard = ({
+      label,
+      helpTopic,
+      value,
+      deltaText,
+      deltaTone = "neutral",
+      supBadges = [],
+      sub = "",
+      primary = false,
+    }) => {
       const card = document.createElement("div");
       card.className = primary ? "eval-kpi-card is-primary" : "eval-kpi-card";
 
-      const lblEl = document.createElement("span");
-      lblEl.className = "eval-kpi-label";
-      lblEl.textContent = label;
+      const headRow = document.createElement("div");
+      headRow.className = "eval-kpi-head";
+      if (helpTopic) {
+        headRow.append(createHelpTerm(label, helpTopic, { className: "eval-kpi-label" }));
+      } else {
+        const lblEl = document.createElement("span");
+        lblEl.className = "eval-kpi-label";
+        lblEl.textContent = label;
+        headRow.append(lblEl);
+      }
 
       const valRow = document.createElement("div");
       valRow.className = "eval-kpi-value-row";
@@ -982,10 +1182,30 @@ export class EvalView {
         const dEl = document.createElement("span");
         dEl.className = `eval-kpi-delta is-${deltaTone}`;
         dEl.textContent = deltaText;
+        dEl.title = "Сравнение базового ретривера L1 с выбранной «Базой»";
         valRow.append(dEl);
       }
 
-      card.append(lblEl, valRow);
+      card.append(headRow, valRow);
+
+      if (supBadges.length > 0) {
+        const supRow = document.createElement("div");
+        supRow.className = "eval-kpi-sup-row";
+        for (const sb of supBadges) {
+          const item = document.createElement("span");
+          item.className = `eval-kpi-sup is-${sb.tone || "accent"}`;
+          item.title = sb.title || "";
+          const idxSup = document.createElement("span");
+          idxSup.className = "eval-kpi-sup-idx";
+          idxSup.textContent = toSup(sb.index);
+          const txt = document.createElement("span");
+          txt.textContent = sb.text;
+          item.append(idxSup, txt);
+          supRow.append(item);
+        }
+        card.append(supRow);
+      }
+
       if (sub) {
         const subEl = document.createElement("span");
         subEl.className = "eval-kpi-sub";
@@ -995,19 +1215,87 @@ export class EvalView {
       grid.append(card);
     };
 
-    const deltaFor = (curVal, baseVal, opts = {}, lowerIsBetter = false) => {
+    const deltaFor = (curVal, baseVal, opts = {}, lowerIsBetter = false, showZero = false) => {
       if (curVal === null || baseVal === null) return { text: null, tone: "neutral" };
       const diff = curVal - baseVal;
-      const text = formatSigned(diff, opts);
-      let tone = "neutral";
-      if (Math.abs(diff) >= 1e-6) {
-        const improved = lowerIsBetter ? diff < 0 : diff > 0;
-        tone = improved ? "ok" : "danger";
+      if (Math.abs(diff) < 1e-6) {
+        return { text: showZero ? formatSigned(0, opts) : null, tone: "neutral" };
       }
-      return { text, tone };
+      const text = formatSigned(diff, opts);
+      const improved = lowerIsBetter ? diff < 0 : diff > 0;
+      return { text, tone: improved ? "ok" : "danger" };
     };
 
-    const dComp = deltaFor(cur.composite, base ? base.composite : null, { digits: 2 });
+    const toneForSigned = (val) => {
+      if (typeof val !== "number" || !Number.isFinite(val) || Math.abs(val) < 1e-6) {
+        return "neutral";
+      }
+      return val > 0 ? "ok" : "danger";
+    };
+
+    // Build superscript module badges dynamically from extensible `module_deltas`
+    const compSups = [];
+    const passSups = [];
+    const factSups = [];
+    const abSups = [];
+
+    for (const mod of modDeltas) {
+      const idx = mod.index;
+      if (typeof mod.composite_delta === "number") {
+        const signStr = formatSigned(mod.composite_delta, { digits: 2 });
+        compSups.push({
+          index: idx,
+          text: signStr,
+          tone: toneForSigned(mod.composite_delta),
+          title: `${mod.label}: итог ${
+            typeof mod.composite_value === "number" ? mod.composite_value.toFixed(2) : "—"
+          } (${signStr} к ретриверу)`,
+        });
+      }
+      if (typeof mod.pass_value === "number") {
+        const dStr =
+          typeof mod.pass_delta === "number"
+            ? formatSigned(mod.pass_delta, { digits: 1, multiply: 100, suffix: "п.п." })
+            : null;
+        passSups.push({
+          index: idx,
+          text:
+            mod.id === "solver_answer"
+              ? formatPct(mod.pass_value)
+              : dStr || formatPct(mod.pass_value),
+          tone: toneForSigned(mod.pass_delta),
+          title: `${mod.label}: ${formatPct(mod.pass_value)}${dStr ? ` (${dStr})` : ""}`,
+        });
+      }
+      if (typeof mod.fact_cov_delta === "number") {
+        const dStr = formatSigned(mod.fact_cov_delta, {
+          digits: 1,
+          multiply: 100,
+          suffix: "п.п.",
+        });
+        factSups.push({
+          index: idx,
+          text: dStr,
+          tone: toneForSigned(mod.fact_cov_delta),
+          title: `${mod.label}: покрытие ${formatPct(mod.fact_cov_value)} (${dStr})`,
+        });
+      }
+      if (typeof mod.absent_clean_delta === "number") {
+        const dStr = formatSigned(mod.absent_clean_delta, {
+          digits: 1,
+          multiply: 100,
+          suffix: "п.п.",
+        });
+        abSups.push({
+          index: idx,
+          text: dStr,
+          tone: toneForSigned(mod.absent_clean_delta),
+          title: `${mod.label}: чистота absent ${formatPct(mod.absent_clean_value)} (${dStr})`,
+        });
+      }
+    }
+
+    const dComp = deltaFor(cur.composite, base ? base.composite : null, { digits: 2 }, false, true);
     const dPass = deltaFor(cur.passPrompt, base ? base.passPrompt : null, {
       digits: 1,
       multiply: 100,
@@ -1018,90 +1306,129 @@ export class EvalView {
       multiply: 100,
       suffix: "п.п.",
     });
+    const dSnr = deltaFor(cur.snr, base ? base.snr : null, {
+      digits: 1,
+      multiply: 100,
+      suffix: "п.п.",
+    });
     const dTn = deltaFor(cur.cleanTn, base ? base.cleanTn : null, {
       digits: 1,
       multiply: 100,
       suffix: "п.п.",
     });
 
+    // 1. Composite (Primary)
     makeCard({
       label: "Composite (0–100)",
+      helpTopic: "composite",
       value: cur.composite !== null ? cur.composite.toFixed(2) : "—",
       deltaText: dComp.text,
       deltaTone: dComp.tone,
+      supBadges: compSups,
       primary: true,
     });
 
-    if (prof === "blind_spot_pending") {
-      const dNoise = deltaFor(
-        cur.noiseTok,
-        base ? base.noiseTok : null,
-        { digits: 0, suffix: "ток." },
-        true
-      );
-      makeCard({
-        label: "recall-bs Pass",
-        value: formatPct(cur.passPrompt),
-        deltaText: dPass.text,
-        deltaTone: dPass.tone,
-      });
-      makeCard({
-        label: "Fact Coverage",
-        value: formatPct(cur.factCov),
-        deltaText: dFact.text,
-        deltaTone: dFact.tone,
-      });
-      makeCard({
-        label: "Clean TN (absent)",
-        value: formatPct(cur.cleanTn),
-        deltaText: dTn.text,
-        deltaTone: dTn.tone,
-        sub:
-          cur.cleanTn !== null && cur.absentCount > 0
-            ? `${cur.absentCleanCount}/${cur.absentCount} чисто`
-            : "",
-      });
-      makeCard({
-        label: "Шум на absent",
-        value: cur.noiseTok !== null ? `${Math.round(cur.noiseTok)} ток.` : "—",
-        deltaText: dNoise.text,
-        deltaTone: dNoise.tone,
-      });
-    } else {
-      const dExp = deltaFor(cur.passExpand, base ? base.passExpand : null, {
-        digits: 1,
-        multiply: 100,
-        suffix: "п.п.",
-      });
-      makeCard({
-        label: "Pass@Prompt",
-        value: formatPct(cur.passPrompt),
-        deltaText: dPass.text,
-        deltaTone: dPass.tone,
-      });
-      makeCard({
-        label: "Pass@Expand",
-        value: formatPct(cur.passExpand),
-        deltaText: dExp.text,
-        deltaTone: dExp.tone,
-      });
-      makeCard({
-        label: "Fact Coverage",
-        value: formatPct(cur.factCov),
-        deltaText: dFact.text,
-        deltaTone: dFact.tone,
-        sub: cur.snr !== null ? `SNR ${formatPct(cur.snr, 0)}` : "",
-      });
-      makeCard({
-        label: "Clean TN (absent)",
-        value: formatPct(cur.cleanTn),
-        deltaText: dTn.text,
-        deltaTone: dTn.tone,
-        sub:
-          cur.cleanTn !== null && cur.absentCount > 0
-            ? `${cur.absentCleanCount}/${cur.absentCount} чисто`
-            : "",
-      });
+    // 2. Pass@Prompt (or recall-bs Pass)
+    const passSub =
+      prof !== "blind_spot_pending" &&
+      passSups.length === 0 &&
+      cur.passExpand !== null
+        ? `Pass@Expand: ${formatPct(cur.passExpand)}`
+        : "";
+    makeCard({
+      label: prof === "blind_spot_pending" ? "Pass (до сна)" : "Pass@Prompt",
+      helpTopic: "pass_prompt",
+      value: formatPct(cur.passPrompt),
+      deltaText: dPass.text,
+      deltaTone: dPass.tone,
+      supBadges: passSups,
+      sub: passSub,
+    });
+
+    // 3. Fact Coverage
+    makeCard({
+      label: "Покрытие фактов",
+      helpTopic: "fact_coverage",
+      value: formatPct(cur.factCov),
+      deltaText: dFact.text,
+      deltaTone: dFact.tone,
+      supBadges: factSups,
+    });
+
+    // 4. Signal / Noise
+    makeCard({
+      label: "Signal / Noise",
+      helpTopic: "signal_noise",
+      value: formatPct(cur.snr),
+      deltaText: dSnr.text,
+      deltaTone: dSnr.tone,
+      sub:
+        cur.noiseTok !== null && cur.noiseTok > 0
+          ? `Шум absent: ${Math.round(cur.noiseTok)} ток.`
+          : "",
+    });
+
+    // 5. Clean Refusals (Без ложных вбросов) — keep uniform single sub-line rhythm across all 5 KPIs
+    const abSubParts = [];
+    if (abSups.length === 0) {
+      if (cur.cleanTn !== null && cur.absentCount > 0) {
+        abSubParts.push(`${cur.absentCleanCount}/${cur.absentCount} чисто`);
+      }
+    } else if (
+      ss &&
+      typeof ss.absent_non_smalltalk_count === "number" &&
+      ss.absent_non_smalltalk_count > 0
+    ) {
+      const lastSup = abSups[abSups.length - 1];
+      lastSup.text = `${lastSup.text} · отк. ${ss.absent_honest_refusal_count || 0}/${ss.absent_non_smalltalk_count}`;
+    }
+    makeCard({
+      label: "Без ложных вбросов",
+      helpTopic: "clean_refusals",
+      value: formatPct(cur.cleanTn),
+      deltaText: dTn.text,
+      deltaTone: dTn.tone,
+      supBadges: abSups,
+      sub: abSubParts.join(" · "),
+    });
+
+    // Extensible 1-line module legend directly under KPI strip (visible only when modules exist)
+    if (legendEl && modDeltas.length > 0) {
+      legendEl.hidden = false;
+      const baseItem = document.createElement("span");
+      baseItem.className = "eval-kpi-legend-item is-base";
+      baseItem.textContent = "База: ретривер L1";
+      legendEl.append(baseItem);
+
+      for (const mod of modDeltas) {
+        const sep = document.createElement("span");
+        sep.className = "eval-kpi-legend-sep";
+        sep.setAttribute("aria-hidden", "true");
+        sep.textContent = "·";
+
+        const item = document.createElement("span");
+        item.className = "eval-kpi-legend-item";
+        const extraParts = [];
+        if (mod.id === "expand_node") {
+          if (typeof mod.calls_total === "number") {
+            extraParts.push(`${mod.calls_total} ${pluralRu(mod.calls_total, "вызов", "вызова", "вызовов")}`);
+          }
+          if (typeof mod.rescued_count === "number" && mod.rescued_count > 0) {
+            extraParts.push(`спас ${mod.rescued_count}`);
+          }
+        } else if (
+          mod.id === "solver_answer" &&
+          typeof mod.absent_non_smalltalk_count === "number" &&
+          mod.absent_non_smalltalk_count > 0
+        ) {
+          extraParts.push(
+            `честные отказы ${mod.absent_honest_refusal_count || 0}/${mod.absent_non_smalltalk_count}`
+          );
+        }
+        const suffix = extraParts.length > 0 ? ` (${extraParts.join(", ")})` : "";
+        item.textContent = `${toSup(mod.index)} ${mod.label}${suffix}`;
+        legendEl.append(sep, item);
+      }
     }
   }
 
@@ -1111,10 +1438,15 @@ export class EvalView {
     const emptyEl = document.getElementById("eval-cases-empty");
     const wrapEl = document.getElementById("eval-cases-table-wrap");
     const summaryEl = document.getElementById("eval-cases-summary");
+    const depthTh = document.getElementById("eval-depth-col-th");
+    const factsThBtn = document.getElementById("eval-facts-col-btn");
     const deltaTh = document.getElementById("eval-delta-col-th");
     const statusSel = document.getElementById("eval-status-filter");
 
     const prof = this.selectedProfile;
+    const hideDepth = prof === "memory_only";
+    if (depthTh) depthTh.hidden = hideDepth;
+
     const allRows =
       this.targetRunData &&
       this.targetRunData.profile_results &&
@@ -1122,11 +1454,18 @@ export class EvalView {
         ? this.targetRunData.profile_results[prof]
         : [];
 
+    const hasSolverRows = allRows.some((r) => Boolean(r && r.solver));
+    if (factsThBtn) {
+      factsThBtn.textContent = hasSolverRows ? "Факты / Ответ" : "Факты, %";
+    }
+
     const cmpProf =
       this.compareData && this.compareData.profiles
         ? this.compareData.profiles[prof] || null
         : null;
-    const hasCompare = Boolean(cmpProf);
+    const hasCompare = Boolean(
+      cmpProf && this.baseRunId && this.baseRunId !== this.targetRunId
+    );
 
     if (!hasCompare && (this.statusFilter === "regressed" || this.statusFilter === "improved")) {
       this.statusFilter = "all";
@@ -1147,7 +1486,6 @@ export class EvalView {
       }
     }
 
-    // Build bucket tabs strictly for buckets present in this profile
     const presentBuckets = [];
     const seenBuckets = new Set();
     for (const r of allRows) {
@@ -1235,7 +1573,7 @@ export class EvalView {
       const trEl = document.createElement("tr");
       trEl.className = "eval-case-row";
 
-      // Col 1: Case title + quiet case_id (button for full keyboard accessibility)
+      // Col 1: Case title + quiet case_id + structured hover preview popover
       const thCase = document.createElement("th");
       thCase.scope = "row";
       const openBtn = document.createElement("button");
@@ -1249,8 +1587,45 @@ export class EvalView {
       idSpan.textContent = row.case_id;
       openBtn.append(titleSpan, idSpan);
       openBtn.addEventListener("click", () => {
+        hideHelpPopover();
         this._openCaseDialog(row);
       });
+
+      bindPreviewPopover(openBtn, () => {
+        const s = row.solver || null;
+        const meta = OUTCOME_META[row.outcome] || { label: row.outcome || "—" };
+        const sections = [
+          {
+            label: "Вопрос (T₀)",
+            text: truncateText(row.query_prompt || "—", 180),
+          },
+          {
+            label: "Ретривер L1",
+            text: `${meta.label} · Gate ${Number(row.gate_score || 0).toFixed(2)} · ${formatInt(row.injected_tokens ?? 0)} ток.`,
+          },
+        ];
+        if (s) {
+          const expCnt = Array.isArray(s.expanded_node_ids) ? s.expanded_node_ids.length : 0;
+          const solverBits = [];
+          if (expCnt > 0) solverBits.push(`expand_node ×${expCnt}`);
+          if (s.rescued_by_expand) solverBits.push("спасён через expand");
+          if (typeof s.answer_fact_coverage === "number") {
+            solverBits.push(`ответ ${Math.round(s.answer_fact_coverage * 100)}%`);
+          } else if (row.category === "absent" && s.refusal_detected) {
+            solverBits.push("честный отказ");
+          }
+          sections.push({
+            label: `Ответ Solver${solverBits.length ? ` (${solverBits.join(" · ")})` : ""}`,
+            text: truncateText(s.answer || "—", 180),
+          });
+        }
+        return {
+          title: row.title || row.case_id,
+          badge: row.bucket || "",
+          sections,
+        };
+      });
+
       thCase.append(openBtn);
 
       // Col 2: Bucket (+ quiet absent_subtype)
@@ -1267,18 +1642,41 @@ export class EvalView {
         tdBucket.append(bSub);
       }
 
-      // Col 3: Distance tokens
+      // Col 3: Distance tokens (hidden on memory_only where history = 0)
       const tdDist = document.createElement("td");
       tdDist.className = "num-cell";
-      const distTok =
-        row.distance && typeof row.distance.distance_tokens === "number"
-          ? row.distance.distance_tokens
-          : null;
-      tdDist.textContent = distTok !== null ? formatInt(distTok) : "—";
+      if (hideDepth) {
+        tdDist.hidden = true;
+      } else {
+        const distTok =
+          row.distance && typeof row.distance.distance_tokens === "number"
+            ? row.distance.distance_tokens
+            : null;
+        tdDist.textContent = distTok !== null ? formatInt(distTok) : "—";
+      }
 
-      // Col 4: Outcome / Failure reason
+      // Col 4: Outcome / Failure reason + compact +Solver expand_node note
       const tdOutcome = document.createElement("td");
-      tdOutcome.append(createOutcomePill(row.outcome));
+      const outStack = document.createElement("div");
+      outStack.className = "eval-outcome-stack";
+      const s = row.solver || null;
+      const expCnt =
+        s && Array.isArray(s.expanded_node_ids) ? s.expanded_node_ids.length : 0;
+      const showExpandNote = Boolean(s && (expCnt > 0 || s.rescued_by_expand));
+      outStack.append(createOutcomePill(row.outcome, { compactBeacon: showExpandNote }));
+
+      if (showExpandNote) {
+        const expBadge = document.createElement("span");
+        expBadge.className = s.rescued_by_expand
+          ? "eval-solver-chip is-rescued"
+          : "eval-solver-chip";
+        expBadge.textContent = s.rescued_by_expand
+          ? `expand ×${expCnt} · спасён`
+          : `expand ×${expCnt}`;
+        outStack.append(expBadge);
+      }
+      tdOutcome.append(outStack);
+
       if (row.outcome === "HIT_HISTORY_ONLY" && row.l1_failure_reason) {
         const subReason = document.createElement("span");
         subReason.className = "eval-outcome-sub";
@@ -1286,13 +1684,36 @@ export class EvalView {
         tdOutcome.append(subReason);
       }
 
-      // Col 5: Fact % (unit % already in column header "Факты, %")
+      // Col 5: Fact % (+ Solver answer coverage / honest refusal beneath on +Solver runs)
       const tdFact = document.createElement("td");
       tdFact.className = "num-cell";
-      tdFact.textContent =
+      const baseFactSpan = document.createElement("span");
+      baseFactSpan.textContent =
         typeof row.fact_coverage_direct === "number"
           ? String(Math.round(row.fact_coverage_direct * 100))
           : "—";
+      tdFact.append(baseFactSpan);
+      if (s) {
+        if (typeof s.answer_fact_coverage === "number") {
+          const ansSub = document.createElement("span");
+          ansSub.className =
+            s.answer_passed ? "eval-fact-solver-sub is-ok" : "eval-fact-solver-sub";
+          ansSub.textContent = `Ответ: ${Math.round(s.answer_fact_coverage * 100)}`;
+          tdFact.append(ansSub);
+        } else if (row.category === "absent" && row.absent_subtype !== "small_talk") {
+          const refSub = document.createElement("span");
+          refSub.className = s.refusal_detected
+            ? "eval-fact-solver-sub is-ok"
+            : "eval-fact-solver-sub is-warn";
+          refSub.textContent = s.refusal_detected ? "Отказ ✓" : "Нет отказа";
+          tdFact.append(refSub);
+        } else if (row.category === "absent" && row.absent_subtype === "small_talk") {
+          const stSub = document.createElement("span");
+          stSub.className = "eval-fact-solver-sub";
+          stSub.textContent = "Бытовой";
+          tdFact.append(stSub);
+        }
+      }
 
       // Col 6: Injected tokens
       const tdTok = document.createElement("td");
@@ -1301,9 +1722,10 @@ export class EvalView {
 
       trEl.append(thCase, tdBucket, tdDist, tdOutcome, tdFact, tdTok);
 
-      // Col 7: Delta vs base
+      // Col 7: Delta vs base (right-aligned for consistent tabular rhythm)
       if (hasCompare) {
         const tdDelta = document.createElement("td");
+        tdDelta.className = "num-cell";
         const tr = transByCase.get(row.case_id);
         if (!tr) {
           tdDelta.textContent = "—";
@@ -1335,6 +1757,7 @@ export class EvalView {
 
       trEl.addEventListener("click", (evt) => {
         if (evt.target.closest("button")) return;
+        hideHelpPopover();
         this._openCaseDialog(row);
       });
 
@@ -1343,7 +1766,8 @@ export class EvalView {
   }
 
   // ---------------------------------------------------------------------------
-  // Interactive SVG charts (strictly createElementNS, vertical Y label, bottom legend)
+  // Interactive SVG charts: fixed 4 base lines + optional Solver line, collision-free X,
+  // stable CSS Grid hover bar, and visible bottom legend
   // ---------------------------------------------------------------------------
 
   _renderInteractiveLineChart({
@@ -1371,9 +1795,9 @@ export class EvalView {
     }
 
     const W = 540;
-    const H = 212;
-    const padL = 54;
-    const padR = 46;
+    const H = 216;
+    const padL = 50;
+    const padR = 24;
     const padT = 16;
     const padB = 30;
     const plotW = W - padL - padR;
@@ -1387,7 +1811,6 @@ export class EvalView {
       "aria-label": `${yLabel}: ${points.length} точек`,
     });
 
-    // Horizontal gridlines & Y ticks (0..100 inside 0..108 headroom so 100% never clips top)
     const yTicks = [0, 25, 50, 75, 100];
     const yAtRaw = (val) => {
       const clamped = Math.max(0, Math.min(yMax, val));
@@ -1413,7 +1836,6 @@ export class EvalView {
       svg.append(t);
     }
 
-    // Rotated vertical Y-axis label on left (minimalist-ui-design §6)
     const yAxisText = svgEl("text", {
       x: 13,
       y: (padT + plotH / 2).toFixed(1),
@@ -1423,13 +1845,11 @@ export class EvalView {
     yAxisText.textContent = yLabel;
     svg.append(yAxisText);
 
-    // X coordinates
     const xAt = (idx) => {
       if (points.length === 1) return padL + plotW / 2;
       return padL + (idx / (points.length - 1)) * plotW;
     };
 
-    // Slight deterministic vertical disambiguation when two secondary series share identical Y
     const yAtSeries = (pt, s) => {
       const v = pt.values[s.key];
       const base = yAtRaw(v);
@@ -1437,14 +1857,13 @@ export class EvalView {
         const otherKeys = series.filter((o) => o.key !== s.key && o.overlapOffsetPx !== undefined);
         const collides = otherKeys.some((o) => {
           const ov = pt.values[o.key];
-          return typeof ov === "number" && Math.abs(ov - v) < 1.0;
+          return typeof ov === "number" && Math.abs(ov - v) < 1.2;
         });
         if (collides) return base + s.overlapOffsetPx;
       }
       return base;
     };
 
-    // Vertical interactive crosshair
     const crosshair = svgEl("line", {
       x1: xAt(points.length - 1).toFixed(1),
       y1: padT,
@@ -1454,7 +1873,6 @@ export class EvalView {
     });
     svg.append(crosshair);
 
-    // Series paths & point nodes
     const haloCircles = [];
     for (const s of series) {
       const coords = [];
@@ -1464,7 +1882,13 @@ export class EvalView {
           coords.push({ i, x: xAt(i), y: yAtSeries(points[i], s), v });
         }
       }
-      const dashCls = s.dotted ? " is-dotted" : s.dashed ? " is-dashed" : "";
+      const styleCls = s.dashdot
+        ? " is-dashdot"
+        : s.dotted
+          ? " is-dotted"
+          : s.dashed
+            ? " is-dashed"
+            : "";
       if (coords.length >= 2) {
         const d = coords
           .map((c, j) => `${j === 0 ? "M" : "L"}${c.x.toFixed(1)} ${c.y.toFixed(1)}`)
@@ -1472,24 +1896,35 @@ export class EvalView {
         svg.append(
           svgEl("path", {
             d,
-            class: `eval-chart-line is-${s.tone}${dashCls}`,
+            class: `eval-chart-line is-${s.tone}${styleCls}`,
           })
         );
       }
       for (const c of coords) {
-        svg.append(
-          svgEl("circle", {
-            cx: c.x.toFixed(1),
-            cy: c.y.toFixed(1),
-            r: s.ringDot ? 2.8 : s.dashed ? 2.5 : 3.4,
-            class: `eval-chart-dot is-${s.tone}${s.ringDot ? " is-ring" : ""}`,
-          })
-        );
+        if (s.diamond) {
+          const r = 4.2;
+          const pts = `${c.x.toFixed(1)},${(c.y - r).toFixed(1)} ${(c.x + r).toFixed(1)},${c.y.toFixed(1)} ${c.x.toFixed(1)},${(c.y + r).toFixed(1)} ${(c.x - r).toFixed(1)},${c.y.toFixed(1)}`;
+          svg.append(
+            svgEl("polygon", {
+              points: pts,
+              class: `eval-chart-dot is-${s.tone}`,
+            })
+          );
+        } else {
+          svg.append(
+            svgEl("circle", {
+              cx: c.x.toFixed(1),
+              cy: c.y.toFixed(1),
+              r: s.ringDot ? 2.9 : s.dashed || s.dashdot ? 2.4 : 3.4,
+              class: `eval-chart-dot is-${s.tone}${s.ringDot ? " is-ring" : ""}`,
+            })
+          );
+        }
       }
       const halo = svgEl("circle", {
         cx: xAt(points.length - 1).toFixed(1),
         cy: padT,
-        r: 4.8,
+        r: 5.2,
         class: `eval-chart-halo is-${s.tone}`,
       });
       halo.setAttribute("visibility", "hidden");
@@ -1497,23 +1932,79 @@ export class EvalView {
       haloCircles.push({ series: s, el: halo });
     }
 
-    // X tick labels (avoid crowding & edge clipping)
-    const labelStep = points.length > 7 ? Math.ceil(points.length / 6) : 1;
+    // Collision-free X tick labels based on generous pixel slot width (never crowds or clips)
+    const minSlotPx = 104;
+    const maxLabels = Math.max(2, Math.floor(plotW / minSlotPx) + 1);
+    const labelStep =
+      points.length > maxLabels ? Math.ceil((points.length - 1) / (maxLabels - 1)) : 1;
+    let lastDrawnX = -Infinity;
+    const lastIdx = points.length - 1;
+    const lastX = xAt(lastIdx);
+
     for (let i = 0; i < points.length; i++) {
-      if (i !== 0 && i !== points.length - 1 && i % labelStep !== 0) continue;
+      const isFirst = i === 0;
+      const isLast = i === lastIdx;
+      if (!isFirst && !isLast && i % labelStep !== 0) continue;
+      const cx = xAt(i);
+      if (!isFirst && cx - lastDrawnX < minSlotPx * 0.82) continue;
+      if (!isLast && !isFirst && lastX - cx < minSlotPx * 0.82) continue;
+
       let anchorCls = "eval-chart-tick-x";
-      if (points.length >= 2 && i === 0 && points[i].xLabel.length > 6) {
+      if (points.length >= 2 && isFirst) {
         anchorCls = "eval-chart-tick-x-start";
-      } else if (points.length >= 2 && i === points.length - 1 && points[i].xLabel.length > 6) {
+      } else if (points.length >= 2 && isLast) {
         anchorCls = "eval-chart-tick-x-end";
       }
       const t = svgEl("text", {
-        x: xAt(i).toFixed(1),
+        x: cx.toFixed(1),
         y: H - 8,
         class: `eval-chart-tick ${anchorCls}`,
       });
-      t.textContent = points[i].xLabel;
+      t.textContent = truncateText(points[i].xLabel, 14);
       svg.append(t);
+      lastDrawnX = cx;
+    }
+
+    // Build single unified hover/legend bar once (0 layout shifts, 0 duplicate bottom legend!)
+    const hoverTitle = document.createElement("span");
+    hoverTitle.className = "eval-hover-title";
+    const hoverHead = document.createElement("div");
+    hoverHead.className = "eval-hover-head";
+    hoverHead.append(hoverTitle);
+
+    const hoverGrid = document.createElement("div");
+    hoverGrid.className = "eval-hover-grid";
+    const metricValEls = new Map();
+    for (const s of series) {
+      const cell = document.createElement("span");
+      cell.className = "eval-hover-metric";
+      const dot = document.createElement("span");
+      const dCls = s.dashdot
+        ? " is-dashdot"
+        : s.dotted
+          ? " is-dotted"
+          : s.dashed
+            ? " is-dashed"
+            : s.diamond
+              ? " is-diamond"
+              : "";
+      dot.className = `eval-legend-dot is-${s.tone}${dCls}`;
+      dot.setAttribute("aria-hidden", "true");
+      const lbl = document.createElement("span");
+      lbl.className = "eval-hover-metric-lbl";
+      lbl.textContent = `${s.label}:`;
+      const valEl = document.createElement("span");
+      valEl.className = "eval-hover-metric-val";
+      valEl.textContent = "—";
+      cell.append(dot, lbl, valEl);
+      hoverGrid.append(cell);
+      metricValEls.set(s.key, valEl);
+    }
+    hoverBarEl.append(hoverHead, hoverGrid);
+
+    // Keep bottom legend hidden to eliminate redundant duplicate legend rows
+    if (legendEl) {
+      legendEl.hidden = true;
     }
 
     const renderReadout = (idx) => {
@@ -1534,34 +2025,17 @@ export class EvalView {
         }
       }
 
-      hoverBarEl.replaceChildren();
-      const head = document.createElement("span");
-      head.className = "eval-hover-title";
-      head.textContent = xTitlePrefix ? `${xTitlePrefix}${pt.fullLabel}` : pt.fullLabel;
-      hoverBarEl.append(head);
+      const baseTitle = xTitlePrefix ? `${xTitlePrefix}${pt.fullLabel}` : pt.fullLabel;
+      hoverTitle.textContent = pt.extraText ? `${baseTitle} · ${pt.extraText}` : baseTitle;
 
       for (const s of series) {
+        const valEl = metricValEls.get(s.key);
+        if (!valEl) continue;
         const v = pt.values[s.key];
-        const item = document.createElement("span");
-        item.className = "eval-hover-metric";
-        const dot = document.createElement("span");
-        const dCls = s.dotted ? " is-dotted" : s.dashed ? " is-dashed" : "";
-        dot.className = `eval-legend-dot is-${s.tone}${dCls}`;
-        dot.setAttribute("aria-hidden", "true");
-        const txt = document.createElement("span");
-        txt.textContent =
+        valEl.textContent =
           typeof v === "number" && Number.isFinite(v)
-            ? `${s.label}: ${v.toFixed(s.digits ?? 1)}${s.suffix || ""}`
-            : `${s.label}: —`;
-        item.append(dot, txt);
-        hoverBarEl.append(item);
-      }
-
-      if (pt.extraText) {
-        const extra = document.createElement("span");
-        extra.className = "eval-hover-extra";
-        extra.textContent = pt.extraText;
-        hoverBarEl.append(extra);
+            ? `${v.toFixed(s.digits ?? 1)}${s.suffix || ""}`
+            : "—";
       }
 
       if (typeof onActiveIndexChange === "function") {
@@ -1569,7 +2043,6 @@ export class EvalView {
       }
     };
 
-    // Interactive vertical hit columns (mouse + keyboard focusable)
     const sliceW = points.length > 1 ? plotW / (points.length - 1) : plotW;
     for (let i = 0; i < points.length; i++) {
       const cx = xAt(i);
@@ -1596,9 +2069,44 @@ export class EvalView {
 
     svg.addEventListener("pointerleave", () => renderReadout(defaultIdx));
     wrapEl.append(svg);
-
-    // Initialize readout to target/latest point
     renderReadout(defaultIdx);
+  }
+
+  _baseChartSeries() {
+    // Fixed 4 base lines across ALL runs & 1D sweeps (never changes set of lines!)
+    return [
+      { key: "composite", label: "Composite", shortLabel: "Comp", tone: "accent", digits: 2 },
+      {
+        key: "pass",
+        label: "Pass@Prompt",
+        shortLabel: "Pass",
+        tone: "ok",
+        digits: 1,
+        suffix: "%",
+        dashed: true,
+        overlapOffsetPx: -2.8,
+      },
+      {
+        key: "tn",
+        label: "Без вбросов",
+        shortLabel: "Чист.",
+        tone: "tn",
+        digits: 1,
+        suffix: "%",
+        dotted: true,
+        ringDot: true,
+        overlapOffsetPx: 2.6,
+      },
+      {
+        key: "snr",
+        label: "Signal / Noise",
+        shortLabel: "S/N",
+        tone: "warn",
+        digits: 1,
+        suffix: "%",
+        dashdot: true,
+      },
+    ];
   }
 
   _renderTrendChart() {
@@ -1606,35 +2114,47 @@ export class EvalView {
     const periodEl = document.getElementById("eval-trend-period");
     const tbody = document.getElementById("eval-runs-history-tbody");
 
-    // Chronological order (oldest -> newest) for chart, newest-first for table
     const matching = this.runs.filter(
       (r) => r.profile_summaries && r.profile_summaries[prof]
     );
     const chrono = [...matching].reverse().slice(-15);
 
-    periodEl.textContent =
-      chrono.length > 0
-        ? `${chrono.length} прог. · ${PROFILE_LABELS[prof] || prof}`
-        : PROFILE_LABELS[prof] || prof;
+    periodEl.textContent = `· ${PROFILE_LABELS[prof] || prof}`;
 
+    let anySolverPoint = false;
+    const compactRunAxisLabel = (r) => {
+      const raw = r.label || formatRunShortLabel(r, 14);
+      const stripped = raw
+        .replace(/^step\d+-/i, "")
+        .replace(/^v\d+\.\d+\.\d+-/i, "")
+        .replace(/-post-sleep$/i, "");
+      return truncateText(stripped || raw, 13);
+    };
     const points = chrono.map((r) => {
       const m = extractProfileMetrics(r.profile_summaries[prof], prof);
+      const solverAns =
+        m.solverSummary && typeof m.solverSummary.answer_pass_rate === "number"
+          ? m.solverSummary.answer_pass_rate * 100
+          : null;
+      if (solverAns !== null) anySolverPoint = true;
       return {
         runId: r.run_id,
-        xLabel: formatRunShortLabel(r),
-        fullLabel: formatRunOptionLabel(r),
+        xLabel: compactRunAxisLabel(r),
+        fullLabel: formatRunFullTitle(r),
         values: {
           composite: m.composite,
           pass: m.passPrompt !== null ? m.passPrompt * 100 : null,
           tn: m.cleanTn !== null ? m.cleanTn * 100 : null,
+          snr: m.snr !== null ? m.snr * 100 : null,
+          solver: solverAns,
         },
-        extraText: "",
+        extraText: r.mode === "retrieval_and_solver" ? "+Solver" : "0 LLM",
       };
     });
 
     tbody.replaceChildren();
     const rowByRunId = new Map();
-    for (const r of matching.slice(0, 12)) {
+    for (const r of matching.slice(0, 15)) {
       const m = extractProfileMetrics(r.profile_summaries[prof], prof);
       const tr = document.createElement("tr");
 
@@ -1643,7 +2163,7 @@ export class EvalView {
       th.title = formatRunFullTitle(r);
       const primaryName = document.createElement("span");
       primaryName.className = "eval-mini-name";
-      primaryName.textContent = r.label || formatRunShortLabel(r);
+      primaryName.textContent = r.label || formatRunShortLabel(r, 18);
       const subMeta = document.createElement("span");
       subMeta.className = "eval-mini-sub";
       subMeta.textContent = formatCompactCommit(r);
@@ -1661,14 +2181,31 @@ export class EvalView {
       tdPass.textContent =
         m.passPrompt !== null ? (m.passPrompt * 100).toFixed(1) : "—";
 
+      const tdSnr = document.createElement("td");
+      tdSnr.className = "num-cell";
+      tdSnr.textContent = m.snr !== null ? (m.snr * 100).toFixed(1) : "—";
+
       const tdTn = document.createElement("td");
       tdTn.className = "num-cell";
       tdTn.textContent =
         m.cleanTn !== null ? (m.cleanTn * 100).toFixed(1) : "—";
 
-      tr.append(th, tdMode, tdComp, tdPass, tdTn);
+      tr.append(th, tdMode, tdComp, tdPass, tdSnr, tdTn);
       tbody.append(tr);
       rowByRunId.set(r.run_id, tr);
+    }
+
+    const series = this._baseChartSeries();
+    if (anySolverPoint) {
+      series.push({
+        key: "solver",
+        label: "Ответ Solver",
+        shortLabel: "Solver",
+        tone: "solver",
+        digits: 1,
+        suffix: "%",
+        diamond: true,
+      });
     }
 
     const targetPointIdx = points.findIndex((p) => p.runId === this.targetRunId);
@@ -1679,28 +2216,7 @@ export class EvalView {
       legendEl: document.getElementById("eval-trend-legend"),
       points,
       initialIndex: targetPointIdx >= 0 ? targetPointIdx : points.length - 1,
-      series: [
-        { key: "composite", label: "Composite", tone: "accent", digits: 2 },
-        {
-          key: "pass",
-          label: "Pass",
-          tone: "ok",
-          digits: 1,
-          suffix: "%",
-          dashed: true,
-          overlapOffsetPx: -3.2,
-        },
-        {
-          key: "tn",
-          label: "Clean TN",
-          tone: "tn",
-          digits: 1,
-          suffix: "%",
-          dotted: true,
-          ringDot: true,
-          overlapOffsetPx: 2.6,
-        },
-      ],
+      series,
       yLabel: "Балл / %",
       emptyMessage: "Для выбранного профиля пока нет сохранённых прогонов.",
       onActiveIndexChange: (idx) => {
@@ -1713,15 +2229,14 @@ export class EvalView {
   }
 
   _renderSweepChart() {
-    const metaEl = document.getElementById("eval-sweep-meta");
     const tbody = document.getElementById("eval-sweep-tbody");
     const sw = this.sweepData;
 
     if (!sw || !Array.isArray(sw.points)) {
-      metaEl.textContent = "";
       tbody.replaceChildren();
       document.getElementById("eval-sweep-chart-wrap").replaceChildren();
       document.getElementById("eval-sweep-hover-bar").replaceChildren();
+      document.getElementById("eval-sweep-legend").replaceChildren();
       return;
     }
 
@@ -1729,23 +2244,36 @@ export class EvalView {
     const sampleProfiles = sw.points[0] && sw.points[0].profiles ? Object.keys(sw.points[0].profiles) : [];
     const effProf = sampleProfiles.includes(prof) ? prof : sampleProfiles[0] || prof;
 
-    const dt = formatShortDate(sw.created_at);
-    metaEl.textContent = `${sw.points.length} т.${dt ? ` · ${dt}` : ""}`;
+    // Uniform decimal precision for numeric 1D sweep X ticks (e.g. 0.30, 0.38, 0.45, 0.60)
+    const numericDecimals = sw.points.reduce((maxD, pt) => {
+      if (typeof pt.value === "number" && Number.isFinite(pt.value) && !Number.isInteger(pt.value)) {
+        const dec = String(pt.value).split(".")[1] || "";
+        return Math.max(maxD, Math.min(3, dec.length));
+      }
+      return maxD;
+    }, 0);
+    const fmtSweepVal = (v) =>
+      typeof v === "number" && Number.isFinite(v) && numericDecimals > 0
+        ? v.toFixed(numericDecimals)
+        : String(v);
 
     const points = sw.points.map((pt) => {
       const pd = (pt.profiles && pt.profiles[effProf]) || {};
       const pos =
         effProf === "blind_spot_pending" ? pd.recall_bs || {} : pd.recall_long || {};
       const passRate = typeof pos.pass_prompt_rate === "number" ? pos.pass_prompt_rate * 100 : null;
+      const snrRate = typeof pos.mean_snr === "number" ? pos.mean_snr * 100 : null;
       const tnRate = typeof pd.absent_zero_inject === "number" ? pd.absent_zero_inject * 100 : null;
       const margin = typeof pd.margin === "number" ? pd.margin : null;
+      const valStr = fmtSweepVal(pt.value);
       return {
-        xLabel: String(pt.value),
-        fullLabel: `${sw.param_name} = ${pt.value}`,
+        xLabel: valStr,
+        fullLabel: `${sw.param_name} = ${valStr}`,
         values: {
           composite: typeof pd.composite_score === "number" ? pd.composite_score : null,
           pass: passRate,
           tn: tnRate,
+          snr: snrRate,
         },
         extraText: margin !== null ? `margin ${margin >= 0 ? "+" : "−"}${Math.abs(margin).toFixed(3)}` : "",
         _raw: { value: pt.value, pd, pos },
@@ -1774,6 +2302,11 @@ export class EvalView {
           ? (pos.pass_prompt_rate * 100).toFixed(1)
           : "—";
 
+      const tdSnr = document.createElement("td");
+      tdSnr.className = "num-cell";
+      tdSnr.textContent =
+        typeof pos.mean_snr === "number" ? (pos.mean_snr * 100).toFixed(1) : "—";
+
       const tdTn = document.createElement("td");
       tdTn.className = "num-cell";
       tdTn.textContent =
@@ -1788,7 +2321,7 @@ export class EvalView {
           ? `${pd.margin >= 0 ? "+" : "−"}${Math.abs(pd.margin).toFixed(3)}`
           : "—";
 
-      tr.append(th, tdComp, tdPass, tdTn, tdMargin);
+      tr.append(th, tdComp, tdPass, tdSnr, tdTn, tdMargin);
       tbody.append(tr);
       sweepRows.push(tr);
     }
@@ -1798,28 +2331,7 @@ export class EvalView {
       hoverBarEl: document.getElementById("eval-sweep-hover-bar"),
       legendEl: document.getElementById("eval-sweep-legend"),
       points,
-      series: [
-        { key: "composite", label: "Composite", tone: "accent", digits: 2 },
-        {
-          key: "pass",
-          label: "Pass",
-          tone: "ok",
-          digits: 1,
-          suffix: "%",
-          dashed: true,
-          overlapOffsetPx: -3.2,
-        },
-        {
-          key: "tn",
-          label: "Clean TN",
-          tone: "tn",
-          digits: 1,
-          suffix: "%",
-          dotted: true,
-          ringDot: true,
-          overlapOffsetPx: 2.6,
-        },
-      ],
+      series: this._baseChartSeries(),
       yLabel: "Балл / %",
       emptyMessage: "В выбранном 1D-свипе нет точек для отображения.",
       onActiveIndexChange: (idx) => {
@@ -1838,15 +2350,19 @@ export class EvalView {
     const suite = this._currentSuite();
     const jobRunning = Boolean(this.activeJob && this.activeJob.status === "running");
 
-    // 1. Run tab
     const runProf = document.getElementById("eval-run-profile").value;
     const runMode = document.getElementById("eval-run-mode").value;
     const cpWrap = document.getElementById("eval-run-cp-wrap");
     const cpSel = document.getElementById("eval-run-checkpoint");
     const cpNote = document.getElementById("eval-run-cp-note");
     const solverLine = document.getElementById("eval-solver-llm-line");
+    const profHint = document.getElementById("eval-run-profile-hint");
     const runHint = document.getElementById("eval-run-disabled-hint");
     const runSubmit = document.getElementById("eval-run-submit");
+
+    if (profHint) {
+      profHint.textContent = PROFILE_RUN_HINTS[runProf] || "";
+    }
 
     const needCp = runProf !== "blind_spot_pending";
     const prevSelectedCp = cpSel.value;
@@ -1864,7 +2380,7 @@ export class EvalView {
       for (const cp of completeCps) {
         const opt = document.createElement("option");
         opt.value = cp.fingerprint;
-        const dt = formatShortDate(cp.updated_at);
+        const dt = formatShortDateTime(cp.updated_at);
         const tag = cp.matches_current_config ? "текущий конфиг" : "сохранённый";
         opt.textContent = `${cp.fingerprint.slice(0, 12)} · ${cp.cases_done}/${cp.cases_total}${dt ? ` · ${dt}` : ""} (${tag})`;
         cpSel.append(opt);
@@ -1872,7 +2388,6 @@ export class EvalView {
       if (prevSelectedCp && completeCps.some((c) => c.fingerprint === prevSelectedCp)) {
         cpSel.value = prevSelectedCp;
       } else {
-        // Auto-select matching current config first, else newest complete checkpoint
         const best = completeCps.find((c) => c.matches_current_config) || completeCps[0];
         cpSel.value = best.fingerprint;
       }
@@ -1883,9 +2398,9 @@ export class EvalView {
 
     const chosenCpObj = completeCps.find((c) => c.fingerprint === cpSel.value) || null;
     if (!needCp) {
-      cpNote.textContent = "Для профиля «До сна» (blind_spot_pending) чекпоинты L1 не требуются.";
+      cpNote.textContent = "Для профиля «До сна» чекпоинты графа L1 не требуются.";
     } else if (!chosenCpObj) {
-      cpNote.textContent = "Соберите чекпоинты на вкладке «Чекпоинты» или выберите «До сна».";
+      cpNote.textContent = "Соберите чекпоинты на вкладке «Чекпоинты L1» или выберите «До сна».";
     } else if (!chosenCpObj.matches_current_config) {
       cpNote.textContent =
         "Используется готовый чекпоинт от предыдущей версии сна — пересборка для 0-LLM оценки не требуется.";
@@ -1903,7 +2418,7 @@ export class EvalView {
         extChk.checked = false;
         extChk.disabled = true;
         if (extHint) {
-          extHint.textContent = "В этом наборе нет external-кейсов.";
+          extHint.textContent = "ⓘ В этом наборе нет external-кейсов.";
           extHint.hidden = false;
         }
       } else if (needCp && chosenCpObj && !chosenCpObj.include_external) {
@@ -1911,7 +2426,7 @@ export class EvalView {
         extChk.disabled = true;
         if (extHint) {
           extHint.textContent =
-            "Выбранный чекпоинт собран без external-кейсов — пересоберите на вкладке «Чекпоинты» с этой опцией.";
+            "ⓘ Недоступно: выбранный чекпоинт собран без external-кейсов (можно пересобрать на вкладке «Чекпоинты L1»).";
           extHint.hidden = false;
         }
       } else {
@@ -1933,9 +2448,9 @@ export class EvalView {
         const ext = solverInfo.is_loopback ? "" : " · внешний HTTPS";
         const histInfo =
           runProf === "memory_only"
-            ? " · без истории (0 ток.)"
+            ? " · окно истории: 0 ток."
             : typeof this.maxHistoryTokens === "number"
-              ? ` · история ≤ ${formatInt(this.maxHistoryTokens)} ток.`
+              ? ` · окно истории ≤ ${formatInt(this.maxHistoryTokens)} ток.`
               : "";
         solverLine.textContent = `Solver: ${solverInfo.model} · ${solverInfo.base_url}${histInfo}${ext}`;
         solverLine.classList.toggle("is-warn", !solverInfo.is_loopback);
@@ -1956,7 +2471,7 @@ export class EvalView {
       runBlockReason = "Сначала выберите набор бенчмарка.";
     } else if (!runBlockReason && needCp && !chosenCpObj) {
       runBlockReason =
-        "Нет готовых чекпоинтов L1 — соберите их на вкладке «Чекпоинты» или выберите «До сна».";
+        "Нет готовых чекпоинтов графа L1 — соберите их на вкладке «Чекпоинты L1» или выберите «До сна».";
     } else if (!runBlockReason && jobRunning) {
       runBlockReason = "Дождитесь завершения текущей фоновой задачи.";
     }
@@ -2057,7 +2572,7 @@ export class EvalView {
       document.getElementById("eval-run-note").value = "";
       this.onJobStarted(res.job);
     } catch (err) {
-      this.onToast(`Не удалось запустить оценку: ${err.message}`, "error");
+      this.onToast(`Не удалось запустить прогон: ${err.message}`, "error");
     } finally {
       this.submittingRun = false;
       this._syncLaunchPopover();
@@ -2163,11 +2678,11 @@ export class EvalView {
       const batchStr =
         p.batches_total > 0 ? `батч ${p.batches_done || 0}/${p.batches_total}` : "подготовка";
       const phaseStr = p.phase ? ` · ${p.phase}` : "";
-      labelEl.textContent = `Сборка чекпоинтов · ${batchStr}${phaseStr}`;
+      labelEl.textContent = `Сборка чекпоинтов L1 · ${batchStr}${phaseStr}`;
     } else {
       const profLbl = PROFILE_LABELS[p.profile] || p.profile || "";
       const cStr = p.cases_total > 0 ? `${p.cases_done || 0}/${p.cases_total}` : "подготовка";
-      labelEl.textContent = `Оценка бенчмарка${profLbl ? ` · ${profLbl}` : ""} · ${cStr}`;
+      labelEl.textContent = `Прогон бенчмарка${profLbl ? ` · ${profLbl}` : ""} · ${cStr}`;
     }
 
     const parts = [];
@@ -2209,7 +2724,7 @@ export class EvalView {
     const kindLabel =
       this.lastJobError.kind === "eval_build_checkpoints"
         ? "Ошибка сборки чекпоинтов"
-        : "Ошибка оценки бенчмарка";
+        : "Ошибка прогона бенчмарка";
     const dt = this.lastJobError.finishedAt ? ` · ${formatDateTime(this.lastJobError.finishedAt)}` : "";
     titleEl.textContent = `${kindLabel}${dt}`;
     textEl.textContent = this.lastJobError.message;
@@ -2276,7 +2791,7 @@ export class EvalView {
       if (job.status === "completed" && job.result && job.result.run_id) {
         const res = job.result;
         this.onToast(
-          `Оценка завершена: ${res.run_id} (${Number(res.duration_sec || 0).toFixed(1)} с)`,
+          `Прогон завершён: ${res.run_id} (${Number(res.duration_sec || 0).toFixed(1)} с)`,
           "ok"
         );
         if (res.suite_id === this.selectedSuiteId || !this.selectedSuiteId) {
@@ -2305,10 +2820,10 @@ export class EvalView {
           await this._refreshSuitesMetadataQuiet();
         }
       } else if (job.status === "cancelled") {
-        this.onToast("Оценка остановлена — существующие прогоны не затронуты", "warn");
+        this.onToast("Прогон остановлен — существующие результаты не затронуты", "warn");
       } else if (job.status === "failed") {
-        const msg = (job.error && job.error.message) || "Сбой оценки бенчмарка";
-        this._setJobError(job, "Сбой оценки бенчмарка");
+        const msg = (job.error && job.error.message) || "Сбой прогона бенчмарка";
+        this._setJobError(job, "Сбой прогона бенчмарка");
         this.onToast(msg, "error");
       }
       return;
@@ -2335,7 +2850,138 @@ export class EvalView {
   }
 
   // ---------------------------------------------------------------------------
-  // Case Inspector <dialog> (stacks cleanly beneath read-only NodeDrawer)
+  // Visual Gate Score gauge (0.00..1.00) & Candidate score bar SVG helpers
+  // ---------------------------------------------------------------------------
+
+  _buildGateGauge(score, threshold, passed) {
+    const wrap = document.createElement("div");
+    wrap.className = "eval-gate-gauge-wrap";
+
+    const rawScore = Number(score ?? 0);
+    const clamped = Number.isFinite(rawScore) ? Math.max(0, Math.min(1, rawScore)) : 0;
+    const rawThresh = Number(threshold ?? 0.45);
+    const thresh = Number.isFinite(rawThresh) ? Math.max(0, Math.min(1, rawThresh)) : 0.45;
+    const margin = clamped - thresh;
+
+    const head = document.createElement("div");
+    head.className = "eval-gate-gauge-head";
+
+    const scoreLbl = document.createElement("span");
+    scoreLbl.className = "eval-gate-score-num";
+    scoreLbl.textContent = `Gate Score: ${clamped.toFixed(3)}`;
+
+    const statusBadge = document.createElement("span");
+    statusBadge.className = passed ? "eval-gate-status is-ok" : "eval-gate-status is-muted";
+    const marginSign = margin >= 0 ? "+" : "−";
+    statusBadge.textContent = passed
+      ? `✓ Открыт · запас ${marginSign}${Math.abs(margin).toFixed(2)} от τ=${thresh.toFixed(2)}`
+      : `✕ Закрыт · ${marginSign}${Math.abs(margin).toFixed(2)} от τ=${thresh.toFixed(2)}`;
+
+    head.append(scoreLbl, statusBadge);
+
+    const W = 420;
+    const padX = 6;
+    const trackW = W - padX * 2;
+    const xVal = padX + clamped * trackW;
+    const xTau = padX + thresh * trackW;
+
+    const svg = svgEl("svg", {
+      viewBox: `0 0 ${W} 34`,
+      class: "eval-gate-svg",
+      role: "img",
+      "aria-label": `Gate Score ${clamped.toFixed(3)} из 1.00, порог ${thresh.toFixed(2)}`,
+    });
+
+    svg.append(
+      svgEl("rect", {
+        x: padX,
+        y: 8,
+        width: trackW,
+        height: 10,
+        rx: 5,
+        class: "gauge-track",
+      })
+    );
+    if (clamped > 0.001) {
+      svg.append(
+        svgEl("rect", {
+          x: padX,
+          y: 8,
+          width: Math.max(4, clamped * trackW).toFixed(1),
+          height: 10,
+          rx: 5,
+          class: passed ? "gauge-fill is-ok" : "gauge-fill is-warn",
+        })
+      );
+    }
+    svg.append(
+      svgEl("line", {
+        x1: xTau.toFixed(1),
+        y1: 3,
+        x2: xTau.toFixed(1),
+        y2: 22,
+        class: "gauge-thresh",
+      })
+    );
+    svg.append(
+      svgEl("circle", {
+        cx: xVal.toFixed(1),
+        cy: 13,
+        r: 4.5,
+        class: passed ? "gauge-marker is-ok" : "gauge-marker is-warn",
+      })
+    );
+
+    const t0 = svgEl("text", { x: padX, y: 32, class: "gauge-lbl", "text-anchor": "start" });
+    t0.textContent = "0.00";
+    const tTau = svgEl("text", { x: xTau.toFixed(1), y: 32, class: "gauge-lbl is-tau", "text-anchor": "middle" });
+    tTau.textContent = `τ ${thresh.toFixed(2)}`;
+    const t1 = svgEl("text", { x: W - padX, y: 32, class: "gauge-lbl", "text-anchor": "end" });
+    t1.textContent = "1.00";
+    svg.append(t0, tTau, t1);
+
+    wrap.append(head, svg);
+    return wrap;
+  }
+
+  _buildCandidateBar(score, seedMin) {
+    const rawScore = Number(score ?? 0);
+    const clamped = Number.isFinite(rawScore) ? Math.max(0, Math.min(1, rawScore)) : 0;
+    const rawSeed = Number(seedMin ?? 0.35);
+    const seed = Number.isFinite(rawSeed) ? Math.max(0, Math.min(1, rawSeed)) : 0.35;
+    const W = 76;
+    const svg = svgEl("svg", {
+      viewBox: `0 0 ${W} 10`,
+      class: "eval-cand-bar-svg",
+      "aria-hidden": "true",
+    });
+    svg.append(svgEl("rect", { x: 0, y: 2, width: W, height: 6, rx: 3, class: "gauge-track" }));
+    if (clamped > 0.001) {
+      svg.append(
+        svgEl("rect", {
+          x: 0,
+          y: 2,
+          width: Math.max(2, clamped * W).toFixed(1),
+          height: 6,
+          rx: 3,
+          class: clamped >= seed ? "gauge-fill is-accent" : "gauge-fill is-muted",
+        })
+      );
+    }
+    svg.append(
+      svgEl("line", {
+        x1: (seed * W).toFixed(1),
+        y1: 0,
+        x2: (seed * W).toFixed(1),
+        y2: 10,
+        class: "gauge-thresh",
+      })
+    );
+    return svg;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Case Inspector <dialog> (lazy node previews + visual gate + NodeDrawer stack)
   // ---------------------------------------------------------------------------
 
   _openCaseDialog(row) {
@@ -2355,7 +3001,11 @@ export class EvalView {
     if (row.absent_subtype) {
       metaParts.push(SUBTYPE_LABELS[row.absent_subtype] || row.absent_subtype);
     }
-    if (row.distance && typeof row.distance.distance_tokens === "number") {
+    if (
+      this.selectedProfile !== "memory_only" &&
+      row.distance &&
+      typeof row.distance.distance_tokens === "number"
+    ) {
       metaParts.push(`глубина: ${formatInt(row.distance.distance_tokens)} ток.`);
     }
     if (row.distance && typeof row.distance.distance_turns === "number") {
@@ -2367,18 +3017,62 @@ export class EvalView {
       this.targetRunData && this.targetRunData.checkpoint_fingerprint
         ? String(this.targetRunData.checkpoint_fingerprint)
         : "";
-    // Strictly block NodeDrawer links on blind_spot_pending or when checkpoint_fingerprint is absent
     const canOpenCheckpointNode =
       Boolean(checkpointFp) && this.selectedProfile !== "blind_spot_pending";
 
-    const makeNodeChip = (nodeId, labelPrefix = "") => {
+    const cacheKey = `${this.selectedSuiteId}:${checkpointFp}:${row.case_id}`;
+    const previewMap = this._nodePreviewCache.get(cacheKey) || {};
+    const nodeChipsById = new Map();
+
+    const applyPreviewToChip = (chipEl, nodeId, info) => {
+      if (!info) return;
+      if (info.title) {
+        chipEl.textContent = truncateText(info.title, 64);
+        chipEl.classList.add("has-title");
+      }
+      bindPreviewPopover(chipEl, () => {
+        const sections = [];
+        if (info.n2_summary) {
+          sections.push({ label: "Сводка (N2)", text: info.n2_summary });
+        }
+        if (info.n1_preview) {
+          sections.push({ label: "Карточка (N1)", text: info.n1_preview });
+        }
+        if (info.beacon) {
+          sections.push({ label: "Маяк", text: info.beacon });
+        }
+        const spec = {
+          title: info.title || nodeId,
+          badge: TIER_LABELS[info.trust_tier] || info.trust_tier || nodeId,
+          sections,
+        };
+        if (canOpenCheckpointNode && typeof this.onOpenCheckpointNode === "function") {
+          spec.actionBtn = {
+            label: "Открыть в боковой панели",
+            onClick: () => {
+              this.onOpenCheckpointNode({
+                suiteId: this.selectedSuiteId,
+                fingerprint: checkpointFp,
+                caseId: row.case_id,
+                nodeId,
+              });
+            },
+          };
+        }
+        return spec;
+      });
+    };
+
+    const makeNodeChip = (nodeId) => {
+      let el;
       if (canOpenCheckpointNode && typeof this.onOpenCheckpointNode === "function") {
-        const btn = document.createElement("button");
-        btn.type = "button";
-        btn.className = "eval-node-chip";
-        btn.textContent = labelPrefix ? `${labelPrefix} ${nodeId}` : nodeId;
-        btn.title = `Открыть узел ${nodeId} из чекпоинта (только чтение)`;
-        btn.addEventListener("click", () => {
+        el = document.createElement("button");
+        el.type = "button";
+        el.className = "eval-node-chip";
+        el.textContent = nodeId;
+        el.title = `Открыть узел ${nodeId} в боковой панели`;
+        el.addEventListener("click", () => {
+          hideHelpPopover();
           this.onOpenCheckpointNode({
             suiteId: this.selectedSuiteId,
             fingerprint: checkpointFp,
@@ -2386,29 +3080,42 @@ export class EvalView {
             nodeId,
           });
         });
-        return btn;
+      } else {
+        el = document.createElement("span");
+        el.className = "eval-node-chip is-static";
+        el.textContent = nodeId;
       }
-      const span = document.createElement("span");
-      span.className = "eval-node-chip is-static";
-      span.textContent = labelPrefix ? `${labelPrefix} ${nodeId}` : nodeId;
-      return span;
+      if (!nodeChipsById.has(nodeId)) {
+        nodeChipsById.set(nodeId, []);
+      }
+      nodeChipsById.get(nodeId).push(el);
+      if (previewMap[nodeId]) {
+        applyPreviewToChip(el, nodeId, previewMap[nodeId]);
+      }
+      return el;
     };
 
     bodyEl.replaceChildren();
 
-    const addSection = (heading) => {
+    const addSection = (heading, helpTopic = null) => {
       const sec = document.createElement("section");
       sec.className = "drawer-section";
+      const hRow = document.createElement("div");
+      hRow.className = "drawer-section-head";
       const h = document.createElement("h2");
       h.className = "drawer-section-title";
       h.textContent = heading;
-      sec.append(h);
+      hRow.append(h);
+      if (helpTopic) {
+        hRow.append(createHelpBtn(helpTopic, { subtle: true }));
+      }
+      sec.append(hRow);
       bodyEl.append(sec);
       return sec;
     };
 
-    // 1. User query prompt (T_0)
-    const secQuery = addSection("Запрос пользователя (T₀)");
+    // 1. User query prompt
+    const secQuery = addSection("Запрос пользователя");
     const qBlock = document.createElement("blockquote");
     qBlock.className = "eval-prompt-quote";
     qBlock.textContent = row.query_prompt || "—";
@@ -2416,12 +3123,12 @@ export class EvalView {
 
     // 2. Recalled memory layers (L0, N1, N2, Beacons, Pending)
     const tr = row.trace || {};
-    const secMem = addSection("Попало в контекст памяти");
+    const secMem = addSection("Попало в контекст памяти", "projection_mode");
     const layerSpecs = [
-      { label: "L0", ids: tr.l0_ids || [] },
-      { label: "N1", ids: tr.n1_ids || [] },
-      { label: "N2", ids: tr.n2_ids || [] },
-      { label: "Маяки", ids: tr.beacon_ids || [] },
+      { label: "L0", topic: "l0", ids: tr.l0_ids || [] },
+      { label: "N1", topic: "n1", ids: tr.n1_ids || [] },
+      { label: "N2", topic: "n2", ids: tr.n2_ids || [] },
+      { label: "Маяки", topic: "beacons", ids: tr.beacon_ids || [] },
     ];
     let anyMem = false;
     const layersWrap = document.createElement("div");
@@ -2433,11 +3140,13 @@ export class EvalView {
       line.className = "eval-layer-row";
       const lbl = document.createElement("span");
       lbl.className = "eval-layer-label";
-      lbl.textContent = `${ls.label}:`;
+      lbl.append(createHelpTerm(ls.label, ls.topic));
       const chips = document.createElement("div");
       chips.className = "drawer-tag-row";
       for (const nid of ls.ids) {
-        chips.append(makeNodeChip(nid));
+        const chip = makeNodeChip(nid);
+        chip.classList.add("is-layer-chip");
+        chips.append(chip);
       }
       line.append(lbl, chips);
       layersWrap.append(line);
@@ -2495,27 +3204,26 @@ export class EvalView {
       secMem.append(det);
     }
 
-    // 3. Gate & Candidates diagnostics
-    const secGate = addSection("Диагностика гейта и кандидатов");
-    const dl = document.createElement("dl");
-    dl.className = "drawer-metrics-grid";
-    const addMetric = (k, v) => {
-      const item = document.createElement("div");
-      item.className = "drawer-metric-item";
-      const dt = document.createElement("dt");
-      dt.textContent = k;
-      const dd = document.createElement("dd");
-      dd.textContent = String(v);
-      item.append(dt, dd);
-      dl.append(item);
-    };
-    addMetric("Gate score", Number(row.gate_score || 0).toFixed(4));
-    addMetric("Gate passed", row.gate_passed ? "да" : "нет");
-    addMetric("Причина гейта", tr.gate_reason || "—");
-    addMetric("Токенов памяти", formatInt(row.injected_tokens ?? 0));
-    secGate.append(dl);
+    // 3. Visual Zero-Inject Gate & Candidates diagnostics
+    const secGate = addSection("Диагностика Zero-Inject Gate и кандидатов", "gate_score");
+    const effTau =
+      this.selectedProfile === "blind_spot_pending"
+        ? this.retrievalThresholds.tau_pending
+        : this.retrievalThresholds.tau_gate;
+    secGate.append(this._buildGateGauge(row.gate_score, effTau, Boolean(row.gate_passed)));
+
+    const gateMeta = document.createElement("div");
+    gateMeta.className = "eval-gate-meta-strip";
+    const metaItems = [
+      `Причина: ${localizeGateReason(tr.gate_reason)}`,
+      `Передано памяти: ${formatInt(row.injected_tokens ?? 0)} ток.`,
+      `Порог семян: ${Number(this.retrievalThresholds.seed_min_score ?? 0.35).toFixed(2)}`,
+    ];
+    gateMeta.textContent = metaItems.join(" · ");
+    secGate.append(gateMeta);
 
     const topCands = Array.isArray(tr.top_candidates) ? tr.top_candidates : [];
+    const seedMin = Number(this.retrievalThresholds.seed_min_score ?? 0.35);
     if (topCands.length > 0) {
       const ul = document.createElement("ul");
       ul.className = "drawer-list eval-cands-list";
@@ -2532,10 +3240,14 @@ export class EvalView {
           mEl.textContent = matched;
           left.append(mEl);
         }
+        const right = document.createElement("div");
+        right.className = "eval-cand-right";
+        right.append(this._buildCandidateBar(c.score, seedMin));
         const scoreEl = document.createElement("span");
         scoreEl.className = "drawer-act-seq";
         scoreEl.textContent = Number(c.score || 0).toFixed(3);
-        li.append(left, scoreEl);
+        right.append(scoreEl);
+        li.append(left, right);
         ul.append(li);
       }
       secGate.append(ul);
@@ -2548,7 +3260,7 @@ export class EvalView {
       sumFts.className = "inline-details-summary";
       const sumT = document.createElement("span");
       sumT.className = "inline-details-title";
-      sumT.textContent = "Запрос FTS";
+      sumT.textContent = "Запрос FTS5";
       sumFts.append(sumT);
       const bodyFts = document.createElement("div");
       bodyFts.className = "inline-details-body";
@@ -2560,32 +3272,62 @@ export class EvalView {
       secGate.append(detFts);
     }
 
-    // 4. Required facts & evidence refs
+    // 4. Required facts & Reference evidence quotes (clearly split into 2 labeled sub-blocks)
     const reqFacts = Array.isArray(row.required_facts) ? row.required_facts : [];
     const evRefs = this.evidenceRefsByCase[row.case_id] || [];
     if (reqFacts.length > 0 || evRefs.length > 0) {
       const secFacts = addSection("Факты и доказательства");
       if (reqFacts.length > 0) {
+        const subHead1 = document.createElement("div");
+        subHead1.className = "eval-subblock-head";
+        const subLbl1 = document.createElement("span");
+        subLbl1.className = "eval-subblock-title";
+        subLbl1.textContent = "Обязательные факты (синонимы через «/»)";
+        subHead1.append(subLbl1, createHelpBtn("required_facts_block", { subtle: true }));
+        secFacts.append(subHead1);
+
         const directFlags = Array.isArray(row.fact_matches_direct) ? row.fact_matches_direct : [];
-        const expFlags = Array.isArray(row.fact_matches_expandable)
+        const expPotFlags = Array.isArray(row.fact_matches_expandable)
           ? row.fact_matches_expandable
           : [];
+        const afterExpFlags =
+          row.solver && Array.isArray(row.solver.fact_matches_after_expand)
+            ? row.solver.fact_matches_after_expand
+            : [];
+        const ansFlags =
+          row.solver && Array.isArray(row.solver.answer_fact_matches)
+            ? row.solver.answer_fact_matches
+            : [];
+
         const ul = document.createElement("ul");
         ul.className = "drawer-list";
         reqFacts.forEach((aliases, idx) => {
           const li = document.createElement("li");
           li.className = "eval-fact-row";
           const inDirect = Boolean(directFlags[idx]);
-          const inExp = Boolean(expFlags[idx]);
+          const inAfterExp = Boolean(afterExpFlags[idx]);
+          const inAns = Boolean(ansFlags[idx]);
+          const inPotExp = Boolean(expPotFlags[idx]);
+
+          let statusCls = "is-danger";
+          let statusTxt = "✕ пропущено";
+          if (inDirect) {
+            statusCls = "is-ok";
+            statusTxt = "✓ напрямую";
+          } else if (inAfterExp) {
+            statusCls = "is-ok";
+            statusTxt = "✓ после expand";
+          } else if (inAns) {
+            statusCls = "is-warn";
+            statusTxt = "◎ в ответе";
+          } else if (inPotExp) {
+            statusCls = "is-warn";
+            statusTxt = "◎ в маяке";
+          }
+
           const statusSpan = document.createElement("span");
-          statusSpan.className = `eval-fact-status ${
-            inDirect ? "is-ok" : inExp ? "is-warn" : "is-danger"
-          }`;
-          statusSpan.textContent = inDirect
-            ? "✓ напрямую"
-            : inExp
-              ? "◎ через expand"
-              : "✕ пропущено";
+          statusSpan.className = `eval-fact-status ${statusCls}`;
+          statusSpan.textContent = statusTxt;
           const txt = document.createElement("span");
           txt.className = "eval-fact-aliases";
           txt.textContent = Array.isArray(aliases) ? aliases.join(" / ") : String(aliases);
@@ -2596,14 +3338,23 @@ export class EvalView {
       }
 
       if (evRefs.length > 0) {
+        const subHead2 = document.createElement("div");
+        subHead2.className = "eval-subblock-head eval-subblock-head-sep";
+        const subLbl2 = document.createElement("span");
+        subLbl2.className = "eval-subblock-title";
+        subLbl2.textContent = "Эталонные цитаты из исходной переписки (L2)";
+        subHead2.append(subLbl2, createHelpBtn("evidence_quotes_block", { subtle: true }));
+        secFacts.append(subHead2);
+
         const ul = document.createElement("ul");
-        ul.className = "drawer-list eval-ev-list";
+        ul.className = "drawer-list";
         for (const ev of evRefs) {
           const li = document.createElement("li");
           li.className = "drawer-list-item";
           const meta = document.createElement("div");
           meta.className = "drawer-item-meta";
-          meta.textContent = `${ev.source_id}[${ev.msg_index}] · ${ev.role}`;
+          const roleRu = EVENT_ROLE_LABELS[ev.role] || ev.role;
+          meta.textContent = `${ev.source_id}[${ev.msg_index}] · ${roleRu}`;
           const quote = document.createElement("blockquote");
           quote.className = "drawer-quote";
           quote.textContent = `«${ev.quote}»`;
@@ -2616,13 +3367,34 @@ export class EvalView {
 
     // 5. Solver answer (only for retrieval_and_solver)
     if (row.solver) {
-      const secSolver = addSection("Ответ Solver (+LLM)");
+      const secSolver = addSection("Ответ Solver (+LLM)", "expand_node");
+      const s = row.solver;
+      const solverStatParts = [];
+      if (typeof s.fact_coverage_after_expand === "number") {
+        solverStatParts.push(`После expand_node: ${Math.round(s.fact_coverage_after_expand * 100)}% фактов`);
+      }
+      if (typeof s.answer_fact_coverage === "number") {
+        solverStatParts.push(`В ответе: ${Math.round(s.answer_fact_coverage * 100)}% фактов`);
+      }
+      if (s.rescued_by_expand) {
+        solverStatParts.push("✓ Спасён через expand_node");
+      }
+      if (row.category === "absent" && row.absent_subtype !== "small_talk") {
+        solverStatParts.push(s.refusal_detected ? "✓ Честный отказ модели" : "⚠ Отказ не распознан");
+      }
+      if (solverStatParts.length > 0) {
+        const statBar = document.createElement("div");
+        statBar.className = "eval-gate-meta-strip";
+        statBar.textContent = solverStatParts.join(" · ");
+        secSolver.append(statBar);
+      }
+
       const ans = document.createElement("p");
       ans.className = "drawer-field-value drawer-field-primary";
-      ans.textContent = row.solver.answer || "—";
+      ans.textContent = s.answer || "—";
       secSolver.append(ans);
 
-      if (Array.isArray(row.solver.expanded_node_ids) && row.solver.expanded_node_ids.length > 0) {
+      if (Array.isArray(s.expanded_node_ids) && s.expanded_node_ids.length > 0) {
         const rowExp = document.createElement("div");
         rowExp.className = "eval-layer-row";
         const lbl = document.createElement("span");
@@ -2630,21 +3402,21 @@ export class EvalView {
         lbl.textContent = "expand_node:";
         const chips = document.createElement("div");
         chips.className = "drawer-tag-row";
-        for (const nid of row.solver.expanded_node_ids) {
+        for (const nid of s.expanded_node_ids) {
           chips.append(makeNodeChip(nid));
         }
         rowExp.append(lbl, chips);
         secSolver.append(rowExp);
       }
 
-      if (row.solver.deterministic_outcome) {
+      if (s.deterministic_outcome) {
         const detOut = document.createElement("p");
         detOut.className = "verify-msg verify-msg-error";
-        detOut.textContent = `Детерминированный исход: ${row.solver.deterministic_outcome}`;
+        detOut.textContent = `Детерминированный исход: ${s.deterministic_outcome}`;
         secSolver.append(detOut);
       }
 
-      const hFlags = Array.isArray(row.solver.heuristic_flags) ? row.solver.heuristic_flags : [];
+      const hFlags = Array.isArray(s.heuristic_flags) ? s.heuristic_flags : [];
       if (hFlags.length > 0) {
         const warn = document.createElement("div");
         warn.className = "inline-notice notice-warn";
@@ -2691,6 +3463,34 @@ export class EvalView {
     if (!this._caseDialog.open) {
       this._caseDialog.showModal();
       titleEl.focus({ preventScroll: true });
+    }
+
+    // Lazy read-only fetch of readable node titles & summaries for chips in this inspector
+    const allIds = [...nodeChipsById.keys()];
+    const missingIds = allIds.filter((nid) => !previewMap[nid]);
+    if (canOpenCheckpointNode && missingIds.length > 0) {
+      const pSeq = ++this._casePreviewSeq;
+      getEvalCheckpointPreviews(
+        this.selectedSuiteId,
+        checkpointFp,
+        row.case_id,
+        missingIds
+      )
+        .then((res) => {
+          if (pSeq !== this._casePreviewSeq || !this._caseDialog.open) return;
+          const fetched = (res && res.previews) || {};
+          const merged = { ...(this._nodePreviewCache.get(cacheKey) || {}), ...fetched };
+          this._nodePreviewCache.set(cacheKey, merged);
+          for (const [nid, info] of Object.entries(fetched)) {
+            const els = nodeChipsById.get(nid) || [];
+            for (const chipEl of els) {
+              applyPreviewToChip(chipEl, nid, info);
+            }
+          }
+        })
+        .catch(() => {
+          // Graceful fallback: chips keep their node_id and stay clickable
+        });
     }
   }
 }

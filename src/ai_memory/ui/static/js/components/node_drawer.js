@@ -11,6 +11,9 @@ import {
   unpinNodeL0,
 } from "../api.js";
 import { confirmAction } from "./dialogs.js";
+import { createHelpBtn, createHelpTerm } from "./help_popover.js";
+
+const SVG_NS = "http://www.w3.org/2000/svg";
 
 const TIER_LABELS = {
   U: "Пользователь",
@@ -60,7 +63,7 @@ const L0_LABELS = {
 const ACT_KIND_LABELS = {
   expand_node: "Раскрыт моделью (expand_node)",
   used_in_answer: "Использован в ответе",
-  sleep_created: "Создан при консолидации (сон)",
+  sleep_created: "Создан во сне памяти",
   user_pinned: "Закреплён пользователем",
   manual_restore: "Восстановлен вручную",
 };
@@ -237,8 +240,10 @@ export class NodeDrawer {
 
   _renderDetail(data, readOnlyMode = false) {
     const n = data.node;
+    const graphMeta = data.graph_meta || {};
     const neighbors = data.neighbor_nodes || {};
     const isReadOnly = Boolean(readOnlyMode || data.read_only || (this._sessionOpts && this._sessionOpts.readOnly));
+    const isBridge = Boolean(n.is_bridge || graphMeta.is_bridge);
     this.titleEl.textContent = n.title || n.node_id;
 
     const metaParts = [
@@ -331,16 +336,34 @@ export class NodeDrawer {
 
     this.bodyEl.replaceChildren();
 
-    const addSection = (heading) => {
+    const addSection = (heading, helpTopic = null) => {
       const sec = document.createElement("section");
       sec.className = "drawer-section";
+      const hRow = document.createElement("div");
+      hRow.className = "drawer-section-head";
       const h = document.createElement("h3");
       h.className = "drawer-section-title";
       h.textContent = heading;
-      sec.append(h);
+      hRow.append(h);
+      if (helpTopic) {
+        hRow.append(createHelpBtn(helpTopic, { subtle: true }));
+      }
+      sec.append(hRow);
       this.bodyEl.append(sec);
       return sec;
     };
+
+    if (isBridge) {
+      const bridgeNote = document.createElement("div");
+      bridgeNote.className = "inline-notice notice-info drawer-bridge-banner";
+      const bTxt = document.createElement("span");
+      bTxt.textContent =
+        n.trust_tier === "A"
+          ? "Межкластерный мостик: замедленный распад ACT-R при забывании"
+          : "Межкластерный мостик: защищён от вытеснения при забывании ACT-R";
+      bridgeNote.append(bTxt, createHelpBtn("bridge_node", { subtle: true }));
+      this.bodyEl.append(bridgeNote);
+    }
 
     // Merged redirect notice
     if (n.status === "merged" && n.merged_into_node_id) {
@@ -422,7 +445,7 @@ export class NodeDrawer {
 
     // 3. Sources (L2 evidence quotes)
     const sources = Array.isArray(data.sources) ? data.sources : [];
-    const secSrc = addSection(`Источники L2 · ${sources.length}`);
+    const secSrc = addSection(`Источники L2 · ${sources.length}`, "l2");
     if (sources.length === 0) {
       const p = document.createElement("p");
       p.className = "drawer-empty";
@@ -459,10 +482,13 @@ export class NodeDrawer {
       secSrc.append(ul);
     }
 
-    // 4. Graph edges (outgoing + incoming)
+    // 4. Graph edges (outgoing + incoming) with Bayesian effective_weight, bridge flags & quotes
     const outEdges = Array.isArray(data.outgoing_edges) ? data.outgoing_edges : [];
     const inEdges = Array.isArray(data.incoming_edges) ? data.incoming_edges : [];
-    const secEdges = addSection(`Связи графа · ${outEdges.length + inEdges.length}`);
+    const secEdges = addSection(
+      `Связи графа L1 · ${outEdges.length + inEdges.length}`,
+      "edge_weights"
+    );
     if (outEdges.length === 0 && inEdges.length === 0) {
       const p = document.createElement("p");
       p.className = "drawer-empty";
@@ -472,10 +498,12 @@ export class NodeDrawer {
       const ul = document.createElement("ul");
       ul.className = "drawer-list";
       for (const e of outEdges) {
-        ul.append(this._makeEdgeRow("→", e.relation_type, e.dst_id, neighbors[e.dst_id], e));
+        const dir = e.relation_type === "relates_to" ? "↔" : "→";
+        ul.append(this._makeEdgeRow(dir, e.relation_type, e.dst_id, neighbors[e.dst_id], e));
       }
       for (const e of inEdges) {
-        ul.append(this._makeEdgeRow("←", e.relation_type, e.src_id, neighbors[e.src_id], e));
+        const dir = e.relation_type === "relates_to" ? "↔" : "←";
+        ul.append(this._makeEdgeRow(dir, e.relation_type, e.src_id, neighbors[e.src_id], e));
       }
       secEdges.append(ul);
     }
@@ -499,28 +527,52 @@ export class NodeDrawer {
 
     const dl = document.createElement("dl");
     dl.className = "drawer-kv-list";
-    const addMetric = (k, v, mono = false) => {
+    const addMetric = (k, v, { mono = false, helpTopic = null, extraEl = null } = {}) => {
       const item = document.createElement("div");
       item.className = "drawer-metric-item";
       const dt = document.createElement("dt");
-      dt.textContent = k;
+      dt.className = "drawer-metric-dt";
+      if (helpTopic) {
+        dt.append(createHelpTerm(k, helpTopic));
+      } else {
+        const kSpan = document.createElement("span");
+        kSpan.textContent = k;
+        dt.append(kSpan);
+      }
       const dd = document.createElement("dd");
-      if (mono) dd.className = "mono-val";
-      dd.textContent = String(v);
+      dd.className = mono ? "mono-val drawer-metric-dd" : "drawer-metric-dd";
+      const vSpan = document.createElement("span");
+      vSpan.textContent = String(v);
+      dd.append(vSpan);
+      if (extraEl) {
+        dd.append(extraEl);
+      }
       item.append(dt, dd);
       dl.append(item);
     };
-    addMetric("Идентификатор", n.node_id, true);
+
+    const decayVal = Number(n.decay_score || 0);
+    const bEvict = typeof graphMeta.b_evict === "number" ? graphMeta.b_evict : -2.2;
+    const actrScale = this._makeActrGauge(decayVal, bEvict);
+
+    addMetric("Идентификатор", n.node_id, { mono: true });
     if (isReadOnly && this._sessionOpts && this._sessionOpts.sourceLabel) {
-      addMetric("Источник снимка", this._sessionOpts.sourceLabel, false);
+      addMetric("Источник версии L1", this._sessionOpts.sourceLabel, { mono: true });
     }
-    addMetric("Активаций", n.activation_count);
-    addMetric("Свежесть (ACT-R)", Number(n.decay_score || 0).toFixed(2));
-    addMetric("Циклов сна", n.sleep_cycles_survived);
-    addMetric("Кластер", n.cluster_id || "—");
-    addMetric("Профиль сжатия", n.compression_profile || "—", Boolean(n.compression_profile));
-    addMetric("Создан (ход)", n.created_event_seq);
-    addMetric("Последнее обращение", n.last_activated_event_seq);
+    addMetric("Активаций", n.activation_count, { helpTopic: "node_activations" });
+    addMetric(
+      "Свежесть (ACT-R)",
+      `${decayVal.toFixed(2)} (порог ${bEvict.toFixed(1)})`,
+      { helpTopic: "node_actr_freshness", extraEl: actrScale }
+    );
+    addMetric("Циклов сна", n.sleep_cycles_survived, { helpTopic: "node_sleep_cycles" });
+    addMetric("Кластер", n.cluster_id || "—", { helpTopic: "node_cluster" });
+    addMetric("Профиль сжатия", n.compression_profile || "—", {
+      mono: Boolean(n.compression_profile),
+      helpTopic: "node_compression_profile",
+    });
+    addMetric("Создан (ход)", n.created_event_seq, { helpTopic: "node_created_seq" });
+    addMetric("Последнее обращение", n.last_activated_event_seq, { helpTopic: "node_last_seq" });
     techBody.append(dl);
 
     if (acts.length > 0) {
@@ -556,22 +608,139 @@ export class NodeDrawer {
     return btn;
   }
 
+  _makeActrGauge(bVal, bEvict) {
+    // Visual bar from -3.0 .. +1.5 showing current B_i against B_evict threshold
+    const minB = Math.min(-3.0, bEvict - 1.0);
+    const maxB = 1.5;
+    const span = maxB - minB;
+    const clampX = (v) => Math.max(0, Math.min(100, ((v - minB) / span) * 100));
+    const fillPct = clampX(bVal);
+    const threshPct = clampX(bEvict);
+
+    const svg = document.createElementNS(SVG_NS, "svg");
+    svg.setAttribute("viewBox", "0 0 100 10");
+    svg.setAttribute("class", "drawer-mini-gauge");
+    svg.setAttribute("aria-hidden", "true");
+
+    const bg = document.createElementNS(SVG_NS, "rect");
+    bg.setAttribute("x", "0");
+    bg.setAttribute("y", "2");
+    bg.setAttribute("width", "100");
+    bg.setAttribute("height", "6");
+    bg.setAttribute("rx", "3");
+    bg.setAttribute("class", "gauge-track");
+
+    const fill = document.createElementNS(SVG_NS, "rect");
+    fill.setAttribute("x", "0");
+    fill.setAttribute("y", "2");
+    fill.setAttribute("width", fillPct.toFixed(1));
+    fill.setAttribute("height", "6");
+    fill.setAttribute("rx", "3");
+    fill.setAttribute("class", bVal >= bEvict ? "gauge-fill is-ok" : "gauge-fill is-danger");
+
+    const thresh = document.createElementNS(SVG_NS, "line");
+    thresh.setAttribute("x1", threshPct.toFixed(1));
+    thresh.setAttribute("y1", "0");
+    thresh.setAttribute("x2", threshPct.toFixed(1));
+    thresh.setAttribute("y2", "10");
+    thresh.setAttribute("class", "gauge-thresh");
+
+    svg.append(bg, fill, thresh);
+    return svg;
+  }
+
+  _makeWeightBar(weight) {
+    const pct = Math.max(0, Math.min(100, Number(weight || 0) * 100));
+    const svg = document.createElementNS(SVG_NS, "svg");
+    svg.setAttribute("viewBox", "0 0 48 6");
+    svg.setAttribute("class", "drawer-edge-bar");
+    svg.setAttribute("aria-hidden", "true");
+
+    const bg = document.createElementNS(SVG_NS, "rect");
+    bg.setAttribute("x", "0");
+    bg.setAttribute("y", "0");
+    bg.setAttribute("width", "48");
+    bg.setAttribute("height", "6");
+    bg.setAttribute("rx", "3");
+    bg.setAttribute("class", "gauge-track");
+
+    const fill = document.createElementNS(SVG_NS, "rect");
+    fill.setAttribute("x", "0");
+    fill.setAttribute("y", "0");
+    fill.setAttribute("width", ((pct / 100) * 48).toFixed(1));
+    fill.setAttribute("height", "6");
+    fill.setAttribute("rx", "3");
+    fill.setAttribute("class", "gauge-fill is-accent");
+
+    svg.append(bg, fill);
+    return svg;
+  }
+
   _makeEdgeRow(arrow, relType, targetId, targetSummary, edge) {
     const li = document.createElement("li");
     li.className = "drawer-edge-row";
+
+    const topLine = document.createElement("div");
+    topLine.className = "drawer-edge-top";
+
     const rel = document.createElement("span");
     rel.className = "drawer-edge-rel";
     rel.textContent = `${arrow} ${REL_TYPE_LABELS[relType] || relType}`;
     rel.title = relType;
+    topLine.append(rel);
+
+    const effW =
+      typeof edge.effective_weight === "number"
+        ? edge.effective_weight
+        : typeof edge.prior_weight === "number"
+          ? edge.prior_weight
+          : null;
+    if (effW !== null) {
+      const strength = document.createElement("span");
+      strength.className = "drawer-edge-strength";
+      strength.title = `Байесовский вес: ${effW.toFixed(2)} (базовый prior: ${Number(edge.prior_weight || 0).toFixed(2)})`;
+      strength.append(this._makeWeightBar(effW));
+      const wTxt = document.createElement("span");
+      wTxt.textContent = effW.toFixed(2);
+      strength.append(wTxt);
+      topLine.append(strength);
+    }
+
+    if (edge.is_cross_cluster) {
+      const brBadge = document.createElement("span");
+      brBadge.className = "drawer-edge-bridge";
+      brBadge.textContent = "мостик";
+      brBadge.title = "Связь между разными кластерами (защита при забывании)";
+      topLine.append(brBadge);
+    }
+
     const link = this._makeNodeLink(targetId, targetSummary);
+
     const meta = document.createElement("span");
     meta.className = "drawer-edge-meta";
     const metaParts = [TIER_LABELS[edge.trust_tier] || edge.trust_tier];
     if (edge.status !== "active") metaParts.push(edge.status);
-    if (edge.co_activation_count > 0) metaParts.push(`совм.: ${edge.co_activation_count}`);
+    if (edge.co_activation_count > 0) {
+      metaParts.push(`совм. активаций: ${edge.co_activation_count}`);
+    }
+    if (edge.transition_count > 0) {
+      metaParts.push(`раскрытий: ${edge.transition_count}`);
+    }
+    if (targetSummary && targetSummary.cluster_id) {
+      metaParts.push(`кластер: ${targetSummary.cluster_id}`);
+    }
     meta.textContent = metaParts.join(" · ");
     meta.title = TIER_TITLES[edge.trust_tier] || edge.trust_tier;
-    li.append(rel, link, meta);
+
+    li.append(topLine, link, meta);
+
+    if (edge.evidence_quote && String(edge.evidence_quote).trim()) {
+      const q = document.createElement("blockquote");
+      q.className = "drawer-quote drawer-edge-quote";
+      q.textContent = `«${String(edge.evidence_quote).trim()}»`;
+      li.append(q);
+    }
+
     return li;
   }
 }

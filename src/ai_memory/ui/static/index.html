@@ -774,9 +774,15 @@
               <select id="eval-suite-select" class="select-compact eval-suite-select" title="Набор бенчмарка"></select>
 
               <div id="eval-profile-tabs" class="segmented" role="tablist" aria-label="Профиль оценки">
-                <button type="button" class="segmented-btn is-active" role="tab" aria-selected="true" data-eval-profile="realistic_post_sleep" title="realistic_post_sleep">Пост-сонный</button>
-                <button type="button" class="segmented-btn" role="tab" aria-selected="false" data-eval-profile="memory_only" title="memory_only">Только память</button>
-                <button type="button" class="segmented-btn" role="tab" aria-selected="false" data-eval-profile="blind_spot_pending" title="blind_spot_pending">До сна</button>
+                <span class="eval-profile-tab-wrap" role="none" data-help-topic="profile_post_sleep">
+                  <button type="button" class="segmented-btn is-active" role="tab" aria-selected="true" data-eval-profile="realistic_post_sleep">Пост-сонный</button>
+                </span>
+                <span class="eval-profile-tab-wrap" role="none" data-help-topic="profile_memory_only">
+                  <button type="button" class="segmented-btn" role="tab" aria-selected="false" data-eval-profile="memory_only">Только память</button>
+                </span>
+                <span class="eval-profile-tab-wrap" role="none" data-help-topic="profile_blind_spot">
+                  <button type="button" class="segmented-btn" role="tab" aria-selected="false" data-eval-profile="blind_spot_pending">До сна</button>
+                </span>
               </div>
             </div>
 
@@ -794,17 +800,17 @@
                 type="button"
                 class="btn btn-primary btn-sm"
                 popovertarget="eval-run-popover"
-              >Новый прогон</button>
+              >Запустить прогон</button>
 
               <div id="eval-run-popover" popover="auto" class="popover-panel eval-run-popover">
                 <div class="popover-head">
-                  <span class="popover-title">Запуск бенчмарка</span>
+                  <span class="popover-title">Запуск прогона бенчмарка</span>
                   <button type="button" class="popover-close" popovertarget="eval-run-popover" popovertargetaction="hide" aria-label="Закрыть">×</button>
                 </div>
 
                 <div class="segmented eval-pop-tabs" role="tablist" aria-label="Режим запуска бенчмарка">
-                  <button type="button" class="segmented-btn is-active" role="tab" aria-selected="true" data-eval-pop-tab="run">Оценка</button>
-                  <button type="button" class="segmented-btn" role="tab" aria-selected="false" data-eval-pop-tab="checkpoints">Чекпоинты</button>
+                  <button type="button" class="segmented-btn is-active" role="tab" aria-selected="true" data-eval-pop-tab="run">Запуск прогона</button>
+                  <button type="button" class="segmented-btn" role="tab" aria-selected="false" data-eval-pop-tab="checkpoints">Чекпоинты L1</button>
                 </div>
 
                 <form id="eval-run-form" class="sleep-form" novalidate data-eval-pop-panel="run">
@@ -828,6 +834,7 @@
                   </div>
 
                   <p id="eval-solver-llm-line" class="eval-llm-line" hidden></p>
+                  <p id="eval-run-profile-hint" class="field-hint eval-profile-hint"></p>
 
                   <div id="eval-run-cp-wrap" class="field">
                     <label for="eval-run-checkpoint">Чекпоинт графа L1</label>
@@ -837,25 +844,29 @@
 
                   <div class="field-row field-row-2">
                     <div class="field">
-                      <label for="eval-run-label">Метка</label>
-                      <input id="eval-run-label" type="text" maxlength="64" placeholder="например, tau-045">
+                      <div class="label-row">
+                        <label for="eval-run-label">Имя прогона (необяз.)</label>
+                        <button type="button" class="help-trigger is-subtle" data-help-topic="run_label_note" aria-expanded="false" aria-label="Справка: Имя прогона и комментарий">?</button>
+                      </div>
+                      <input id="eval-run-label" type="text" maxlength="64" placeholder="Авто по версии Git">
                     </div>
                     <div class="field">
-                      <label for="eval-run-note">Заметка</label>
-                      <input id="eval-run-note" type="text" maxlength="500" placeholder="опционально">
+                      <label for="eval-run-note">Комментарий (необяз.)</label>
+                      <input id="eval-run-note" type="text" maxlength="500" placeholder="Заметка к эксперименту">
                     </div>
                   </div>
 
                   <div class="checkbox-row">
                     <input id="eval-run-include-external" type="checkbox">
                     <label for="eval-run-include-external">Включить external-кейсы</label>
+                    <button type="button" class="help-trigger is-subtle" data-help-topic="external_cases" aria-expanded="false" aria-label="Справка: внешние кейсы">?</button>
                   </div>
-                  <span id="eval-run-ext-hint" class="field-hint" hidden></span>
+                  <p id="eval-run-ext-hint" class="eval-ext-hint" hidden></p>
 
                   <p id="eval-run-disabled-hint" class="field-hint eval-disabled-hint" hidden></p>
 
                   <div class="sleep-form-footer">
-                    <button id="eval-run-submit" type="submit" class="btn btn-primary btn-sm">Запустить оценку</button>
+                    <button id="eval-run-submit" type="submit" class="btn btn-primary btn-sm">Запустить прогон</button>
                   </div>
                 </form>
 
@@ -943,6 +954,7 @@
               <path d="M10 8V11.3M10 13.8V14" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
             </svg>
             <span id="eval-compare-warn-text"></span>
+            <button id="eval-compare-warn-help" type="button" class="help-trigger is-subtle" data-help-topic="dirty_repo" aria-expanded="false" aria-label="Подробнее о предупреждении" hidden>?</button>
           </div>
 
           <div id="eval-job-error" class="inline-notice notice-danger eval-job-error" hidden role="alert">
@@ -972,35 +984,45 @@
 
           <div id="eval-no-runs-notice" class="empty-state" hidden>
             <p class="empty-state-title">Сохранённых прогонов пока нет</p>
-            <p class="empty-state-desc">Нажмите «Запустить…», чтобы выполнить быструю 0-LLM оценку ретривера или собрать чекпоинты.</p>
+            <p class="empty-state-desc">Нажмите «Запустить прогон», чтобы выполнить быструю 0-LLM оценку ретривера или собрать чекпоинты графа L1.</p>
           </div>
 
           <div id="eval-kpi-grid" class="eval-kpi-grid" aria-live="polite"></div>
+          <div id="eval-kpi-legend" class="eval-kpi-legend" hidden></div>
 
           <details id="eval-trends-details" class="inline-details eval-trends-details">
             <summary class="inline-details-summary">
-              <span class="inline-details-title">Динамика версий и кривые 1D</span>
+              <span class="inline-details-title">Графики: динамика версий и чувствительность настроек</span>
               <span id="eval-trends-hint" class="inline-details-hint"></span>
             </summary>
             <div class="inline-details-body eval-trends-body">
               <div class="eval-trends-grid">
                 <section class="eval-chart-box" aria-labelledby="eval-trend-title">
                   <div class="eval-chart-head">
-                    <h3 id="eval-trend-title" class="subsection-title">Тренд версий</h3>
-                    <span id="eval-trend-period" class="card-unit-hint"></span>
+                    <div class="eval-chart-title-group">
+                      <h3 id="eval-trend-title" class="subsection-title">Тренд версий</h3>
+                      <span id="eval-trend-period" class="card-unit-hint"></span>
+                    </div>
+                    <div class="segmented segmented-xs" role="tablist" aria-label="Вид тренда версий">
+                      <button type="button" class="segmented-btn is-active" role="tab" aria-selected="true" data-eval-trend-view="chart">График</button>
+                      <button type="button" class="segmented-btn" role="tab" aria-selected="false" data-eval-trend-view="table">Таблица</button>
+                    </div>
                   </div>
-                  <div id="eval-trend-hover-bar" class="eval-chart-hover-bar" aria-live="polite"></div>
-                  <div id="eval-trend-chart-wrap" class="eval-svg-wrap"></div>
-                  <div id="eval-trend-legend" class="eval-chart-legend" hidden></div>
-                  <div class="table-wrapper eval-mini-table-wrap" tabindex="0" role="region" aria-label="История прогонов">
+                  <div id="eval-trend-chart-panel">
+                    <div id="eval-trend-hover-bar" class="eval-chart-hover-bar" aria-live="polite"></div>
+                    <div id="eval-trend-chart-wrap" class="eval-svg-wrap"></div>
+                    <div id="eval-trend-legend" class="eval-chart-legend"></div>
+                  </div>
+                  <div id="eval-trend-table-panel" class="table-wrapper eval-mini-table-wrap" tabindex="0" role="region" aria-label="История прогонов" hidden>
                     <table class="history-table eval-mini-table">
                       <thead>
                         <tr>
-                          <th scope="col">Версия / метка</th>
+                          <th scope="col">Версия / имя</th>
                           <th scope="col">Режим</th>
                           <th scope="col" class="num-col">Composite</th>
                           <th scope="col" class="num-col">Pass, %</th>
-                          <th scope="col" class="num-col">Clean TN, %</th>
+                          <th scope="col" class="num-col">S/N, %</th>
+                          <th scope="col" class="num-col">Без вбр., %</th>
                         </tr>
                       </thead>
                       <tbody id="eval-runs-history-tbody"></tbody>
@@ -1010,27 +1032,38 @@
 
                 <section class="eval-chart-box" aria-labelledby="eval-sweep-title">
                   <div class="eval-chart-head">
-                    <h3 id="eval-sweep-title" class="subsection-title">1D-кривая</h3>
+                    <div class="eval-chart-title-group">
+                      <h3 id="eval-sweep-title" class="subsection-title">1D-кривая</h3>
+                      <button type="button" class="help-trigger is-subtle" data-help-topic="sweep_param" aria-expanded="false" aria-label="Справка: 1D-кривая чувствительности">?</button>
+                    </div>
                     <div class="eval-sweep-head-right">
                       <label for="eval-sweep-select" class="sr-only">Выбор 1D-свипа</label>
                       <select id="eval-sweep-select" class="select-compact eval-sweep-select" hidden></select>
-                      <span id="eval-sweep-meta" class="card-unit-hint"></span>
+                      <div class="segmented segmented-xs" role="tablist" aria-label="Вид 1D-кривой">
+                        <button type="button" class="segmented-btn is-active" role="tab" aria-selected="true" data-eval-sweep-view="chart">График</button>
+                        <button type="button" class="segmented-btn" role="tab" aria-selected="false" data-eval-sweep-view="table">Таблица</button>
+                      </div>
                     </div>
                   </div>
                   <p id="eval-sweep-empty" class="review-empty" hidden>Сохранённых 1D-свипов (sweeps/) в этом наборе пока нет.</p>
                   <div id="eval-sweep-content" hidden>
-                    <div id="eval-sweep-hover-bar" class="eval-chart-hover-bar" aria-live="polite"></div>
-                    <div id="eval-sweep-chart-wrap" class="eval-svg-wrap"></div>
-                    <div id="eval-sweep-legend" class="eval-chart-legend" hidden></div>
-                    <div class="table-wrapper eval-mini-table-wrap" tabindex="0" role="region" aria-label="Точки 1D-свипа">
+                    <div id="eval-sweep-chart-panel">
+                      <div id="eval-sweep-hover-bar" class="eval-chart-hover-bar" aria-live="polite"></div>
+                      <div id="eval-sweep-chart-wrap" class="eval-svg-wrap"></div>
+                      <div id="eval-sweep-legend" class="eval-chart-legend"></div>
+                    </div>
+                    <div id="eval-sweep-table-panel" class="table-wrapper eval-mini-table-wrap" tabindex="0" role="region" aria-label="Точки 1D-свипа" hidden>
                       <table class="history-table eval-mini-table">
                         <thead>
                           <tr>
                             <th scope="col">Значение</th>
                             <th scope="col" class="num-col">Composite</th>
                             <th scope="col" class="num-col">Pass, %</th>
-                            <th scope="col" class="num-col">Clean TN, %</th>
-                            <th scope="col" class="num-col">Margin</th>
+                            <th scope="col" class="num-col">S/N, %</th>
+                            <th scope="col" class="num-col">Без вбр., %</th>
+                            <th scope="col" class="num-col">
+                              <span class="th-with-help">Margin <button type="button" class="help-trigger is-subtle" data-help-topic="sweep_margin" aria-expanded="false" aria-label="Справка: Margin">?</button></span>
+                            </th>
                           </tr>
                         </thead>
                         <tbody id="eval-sweep-tbody"></tbody>
@@ -1083,13 +1116,13 @@
             <table class="history-table eval-cases-table">
               <thead>
                 <tr>
-                  <th scope="col">Кейс</th>
-                  <th scope="col">Группа</th>
-                  <th scope="col" class="num-col">Глубина, ток.</th>
-                  <th scope="col">Исход / Причина</th>
-                  <th scope="col" class="num-col">Факты, %</th>
-                  <th scope="col" class="num-col">Токены</th>
-                  <th scope="col" id="eval-delta-col-th">Δ vs база</th>
+                  <th scope="col"><button type="button" class="help-term" data-help-topic="col_case" aria-expanded="false">Кейс</button></th>
+                  <th scope="col"><button type="button" class="help-term" data-help-topic="col_bucket" aria-expanded="false">Группа</button></th>
+                  <th scope="col" id="eval-depth-col-th" class="num-col"><button type="button" class="help-term" data-help-topic="col_depth" aria-expanded="false">Глубина, ток.</button></th>
+                  <th scope="col"><button type="button" class="help-term" data-help-topic="col_outcome" aria-expanded="false">Исход / Причина</button></th>
+                  <th scope="col" class="num-col"><button id="eval-facts-col-btn" type="button" class="help-term" data-help-topic="col_facts" aria-expanded="false">Факты, %</button></th>
+                  <th scope="col" class="num-col"><button type="button" class="help-term" data-help-topic="col_tokens" aria-expanded="false">Токены</button></th>
+                  <th scope="col" id="eval-delta-col-th" class="num-col"><button type="button" class="help-term" data-help-topic="col_delta" aria-expanded="false">Δ vs база</button></th>
                 </tr>
               </thead>
               <tbody id="eval-cases-tbody"></tbody>
@@ -1537,6 +1570,8 @@
     <div id="node-drawer-actions" class="node-drawer-actions"></div>
     <div id="node-drawer-body" class="node-drawer-body"></div>
   </dialog>
+
+  <div id="help-popover" class="help-rich-popover" popover="manual" role="dialog" aria-label="Справка"></div>
 
   <div id="status-toast" class="status-toast" popover="manual" role="status" aria-live="polite">
     <div class="status-toast-row">

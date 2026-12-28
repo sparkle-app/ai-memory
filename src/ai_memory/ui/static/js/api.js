@@ -540,6 +540,26 @@ export function getEvalCheckpointNodeDetail(
   );
 }
 
+export function getEvalCheckpointPreviews(
+  suiteId,
+  fingerprint,
+  caseId,
+  nodeIds,
+  { signal } = {}
+) {
+  const ids = Array.isArray(nodeIds) ? [...new Set(nodeIds.filter(Boolean))] : [];
+  if (ids.length === 0) {
+    return Promise.resolve({ ok: true, previews: {} });
+  }
+  const qs = new URLSearchParams({ ids: ids.slice(0, 100).join(",") });
+  return apiRequest(
+    "GET",
+    `/api/v1/eval/suites/${encodeURIComponent(suiteId)}/checkpoints/${encodeURIComponent(fingerprint)}/${encodeURIComponent(caseId)}/previews?${qs.toString()}`,
+    undefined,
+    { signal }
+  );
+}
+
 export function startEvalRun(suiteId, payload) {
   return apiRequest(
     "POST",

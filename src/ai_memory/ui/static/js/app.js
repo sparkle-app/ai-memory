@@ -10,6 +10,7 @@ import {
   getStatus,
   initProfile,
 } from "./api.js";
+import { initHelpPopovers } from "./components/help_popover.js";
 import { NodeDrawer } from "./components/node_drawer.js";
 import { BackupImportView } from "./views/backup_import.js";
 import { ChatView } from "./views/chat.js";
@@ -267,6 +268,7 @@ function readStoredTheme() {
 
 function applyThemeChoice(choice, { persist = true } = {}) {
   const normalized = choice === "light" || choice === "dark" ? choice : "system";
+  document.documentElement.classList.add("is-theme-switching");
   const meta = document.querySelector('meta[name="color-scheme"]');
   if (meta) {
     meta.setAttribute("content", normalized === "system" ? "light dark" : normalized);
@@ -276,6 +278,11 @@ function applyThemeChoice(choice, { persist = true } = {}) {
   } else {
     document.documentElement.setAttribute("data-theme", normalized);
   }
+  window.requestAnimationFrame(() => {
+    window.requestAnimationFrame(() => {
+      document.documentElement.classList.remove("is-theme-switching");
+    });
+  });
   if (persist) {
     try {
       if (normalized === "system") {
@@ -424,6 +431,7 @@ function renderHeaderJobBadge(job, activeView = "chat") {
 async function bootstrap() {
   initThemeControls();
   initPopoverFallback();
+  initHelpPopovers();
 
   let settingsView = null;
   let backupImportView = null;

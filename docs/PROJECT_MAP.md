@@ -65,7 +65,7 @@
 - `src/ai_memory/ui/handlers/chat_sleep.py` — `jobs/*`, `sessions`, `chat/turns`, `traces`, `sleep/plan`, `sleep/start`.
 - `src/ai_memory/ui/handlers/review.py` — `l0`, `nodes` + `serialize_ui_node_detail`, `conflicts`, `history`, `diff`, `rollback`.
 - `src/ai_memory/ui/handlers/eval.py` — Маршруты `/api/v1/eval/...` (`suites`, `runs`, `compare`, `sweeps`, read-only checkpoint nodes/previews, `run`, `checkpoints/build`, sync `kv_state`).
-- `src/ai_memory/ui/static/` — `index.html`, `styles.css`, `forced-colors.css`, `favicon.svg`, `js/api.js`, `js/app.js`, `js/theme-init.js`, `js/components/dialogs.js`, `js/components/node_drawer.js`, `js/views/settings.js`, `js/views/backup_import.js`, `js/views/chat.js`, `js/views/review.js`, `js/views/eval.js`.
+- `src/ai_memory/ui/static/` — `index.html`, `styles.css`, `forced-colors.css`, `favicon.svg`, `js/api.js`, `js/app.js`, `js/theme-init.js`, `js/components/dialogs.js`, `js/components/help_popover.js`, `js/components/node_drawer.js`, `js/views/settings.js`, `js/views/backup_import.js`, `js/views/chat.js`, `js/views/review.js`, `js/views/eval.js`.
 
 ---
 
