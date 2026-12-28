@@ -589,3 +589,85 @@ def test_u4_uninitialized_readonly_csrf_and_schema_version_guard(tmp_path: Path)
                 r = client.get(path)
                 assert r.status_code == 409
                 assert r.json()["code"] == "unsupported_schema_version"
+
+
+def test_step41_node_detail_edge_effective_weights_and_bridge_meta(
+    tmp_path: Path,
+) -> None:
+    """GET /api/v1/nodes/{id} exposes Bayesian effective_weight, is_cross_cluster, is_bridge, and b_evict."""
+    from ai_memory.storage.sqlite_store import SQLiteStore
+
+    data_dir = tmp_path / "prof_bridge"
+    cfg = MemoryConfig(data_dir=data_dir)
+    with SQLiteStore(data_dir) as st:
+        st.init_profile_metadata()
+        now = "2026-12-28T00:00:00Z"
+        for nid, title, cid in (
+            ("n_hub", "Узел-мостик", "cluster_a"),
+            ("n_a", "Сосед A", "cluster_a"),
+            ("n_b", "Сосед B", "cluster_b"),
+        ):
+            st.conn.execute(
+                """
+                INSERT INTO nodes (
+                    node_id, node_type, title, beacon, n2_summary, n1_full,
+                    compression_profile, trust_tier, epistemic_status, status,
+                    l0_status, cluster_id, activation_count, decay_score,
+                    created_event_seq, last_activated_event_seq, sleep_cycles_survived,
+                    created_at, updated_at
+                ) VALUES (?, 'fact', ?, 'маяк', 'резюме', 'полный текст',
+                          'default_k3', 'U', 'confirmed', 'active',
+                          'none', ?, 5, -0.4, 1, 5, 1, ?, ?)
+                """,
+                (nid, title, cid, now, now),
+            )
+        st.conn.execute(
+            """
+            INSERT INTO edges (
+                src_id, dst_id, relation_type, trust_tier, prior_weight,
+                co_activation_count, transition_count, evidence_quote, status,
+                created_at, updated_at
+            ) VALUES
+                ('n_hub', 'n_a', 'relates_to', 'U', 0.7, 3, 1, 'связь внутри A', 'active', ?, ?),
+                ('n_hub', 'n_b', 'depends_on', 'U', 0.85, 0, 2, 'связь в кластер B', 'active', ?, ?)
+            """,
+            (now, now, now, now),
+        )
+        st.conn.commit()
+
+    with AIMemoryUIServer(
+        cfg, config_path=data_dir / "ai-memory.toml", host="127.0.0.1", port=0
+    ) as srv:
+        with httpx.Client(base_url=srv.url, timeout=10.0) as client:
+            r = client.get("/api/v1/nodes/n_hub")
+            assert r.status_code == 200
+            d = r.json()
+            assert d["node"]["is_bridge"] is True
+            assert d["graph_meta"]["is_bridge"] is True
+            assert d["graph_meta"]["b_evict"] == cfg.forgetting.b_evict
+            assert d["graph_meta"]["deg_traversable"] == 2
+            edges = {e["dst_id"]: e for e in d["outgoing_edges"]}
+            assert edges["n_a"]["is_cross_cluster"] is False
+            assert edges["n_b"]["is_cross_cluster"] is True
+            assert 0.0 < edges["n_a"]["effective_weight"] <= 1.0
+            assert 0.0 < edges["n_b"]["effective_weight"] <= 1.0
+            assert edges["n_b"]["transition_count"] == 2
+            assert edges["n_b"]["evidence_quote"] == "связь в кластер B"
+
+    # Regression (MINOR-3): reverse_asymmetric_factor=0.0 excludes asymmetric incoming edges from deg_traversable
+    from ai_memory.config import RetrievalConfig
+    from ai_memory.storage.sqlite_store import read_ui_node_detail_readonly
+    from ai_memory.ui.handlers.review import serialize_ui_node_detail
+
+    nb_detail = read_ui_node_detail_readonly(data_dir / "memory.db", "n_b")
+    assert nb_detail is not None
+    ser_zero = serialize_ui_node_detail(
+        nb_detail, retrieval_cfg=RetrievalConfig(reverse_asymmetric_factor=0.0)
+    )
+    assert ser_zero["graph_meta"]["deg_traversable"] == 0
+    ser_pos = serialize_ui_node_detail(
+        nb_detail, retrieval_cfg=RetrievalConfig(reverse_asymmetric_factor=0.45)
+    )
+    assert ser_pos["graph_meta"]["deg_traversable"] == 1
+
+

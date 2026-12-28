@@ -5,7 +5,9 @@ from __future__ import annotations
 import re
 from collections import Counter, defaultdict
 from collections.abc import Mapping, Sequence
+from copy import deepcopy
 from functools import lru_cache
+from pathlib import Path
 from typing import Any
 
 from ai_memory.config import ProjectionConfig
@@ -292,14 +294,35 @@ def evaluate_case_result(
             snr = 0.0
 
         solver_heuristic_flags: list[str] = []
+        solver_block: dict[str, Any] | None = None
         if solver_answer is not None:
-            if not _REFUSAL_CUES_RE.search(solver_answer):
+            refusal_detected = bool(_REFUSAL_CUES_RE.search(solver_answer))
+            if not refusal_detected:
                 # Only flag FP_HALLUCINATION heuristic on natural_absent/hard_negative/external
                 # (small_talk replies naturally don't say "нет в памяти").
                 if case.absent_subtype != "small_talk":
                     solver_heuristic_flags.append("FP_HALLUCINATION")
+            solver_block = {
+                "answer": solver_answer,
+                "expanded_node_ids": list(solver_expanded_node_ids),
+                "deterministic_outcome": None,
+                "heuristic_flags": list(solver_heuristic_flags),
+                "heuristic_note": (
+                    "MISS_SOLVER_IGNORED_MEMORY и FP_HALLUCINATION являются эвристиками — "
+                    "проверяйте ответ Solver глазами рядом с reference_aftermath."
+                ),
+                "fact_coverage_after_expand": None,
+                "fact_matches_after_expand": [],
+                "answer_fact_coverage": None,
+                "answer_fact_matches": [],
+                "delivery_score_after_expand": None,
+                "pass_after_expand": None,
+                "answer_passed": None,
+                "rescued_by_expand": False,
+                "refusal_detected": refusal_detected,
+            }
 
-        return {
+        res_neg: dict[str, Any] = {
             "case_id": case.case_id,
             "title": case.title,
             "category": case.category,
@@ -331,6 +354,9 @@ def evaluate_case_result(
             "solver_outcome": None,
             "solver_heuristic_flags": solver_heuristic_flags,
         }
+        if solver_block is not None:
+            res_neg["solver"] = solver_block
+        return res_neg
 
     # ------------------------------------------------------------------
     # 2. Blind-spot pending bucket (`recall-bs`)
@@ -350,12 +376,34 @@ def evaluate_case_result(
             else (1.0 if passed else 0.0)
         )
         solver_heuristic_flags = []
-        if solver_answer is not None and passed and req_facts:
-            ans_cov, _ = compute_fact_coverage(solver_answer, req_facts, analyzer)
-            if ans_cov < 0.50:
+        solver_block_bs: dict[str, Any] | None = None
+        if solver_answer is not None:
+            ans_cov, ans_matches = compute_fact_coverage(
+                solver_answer, req_facts, analyzer
+            )
+            if passed and req_facts and ans_cov < 0.50:
                 solver_heuristic_flags.append("MISS_SOLVER_IGNORED_MEMORY")
+            solver_block_bs = {
+                "answer": solver_answer,
+                "expanded_node_ids": list(solver_expanded_node_ids),
+                "deterministic_outcome": None,
+                "heuristic_flags": list(solver_heuristic_flags),
+                "heuristic_note": (
+                    "MISS_SOLVER_IGNORED_MEMORY и FP_HALLUCINATION являются эвристиками — "
+                    "проверяйте ответ Solver глазами рядом с reference_aftermath."
+                ),
+                "fact_coverage_after_expand": cov_direct,
+                "fact_matches_after_expand": list(matches_direct),
+                "answer_fact_coverage": ans_cov,
+                "answer_fact_matches": ans_matches,
+                "delivery_score_after_expand": delivery,
+                "pass_after_expand": passed,
+                "answer_passed": (not req_facts) or (ans_cov >= 0.50),
+                "rescued_by_expand": False,
+                "refusal_detected": bool(_REFUSAL_CUES_RE.search(solver_answer)),
+            }
 
-        return {
+        res_bs: dict[str, Any] = {
             "case_id": case.case_id,
             "title": case.title,
             "category": case.category,
@@ -387,6 +435,9 @@ def evaluate_case_result(
             "solver_outcome": None,
             "solver_heuristic_flags": solver_heuristic_flags,
         }
+        if solver_block_bs is not None:
+            res_bs["solver"] = solver_block_bs
+        return res_bs
 
     # ------------------------------------------------------------------
     # 3. Post-sleep L0/L1 recall buckets (`recall-long`, `recall-short`)
@@ -616,17 +667,78 @@ def evaluate_case_result(
     else:
         snr = round(min(1.0, rel_tokens / total_node_tokens), 4)
 
-    # +Solver evaluation overlay (deterministic MISS_SOLVER_NO_EXPAND + heuristic ignored)
+    # +Solver evaluation overlay (honest post-expand_node & answer coverage + deterministic checks)
     solver_outcome: str | None = None
     solver_heuristic_flags = []
+    solver_block_pos: dict[str, Any] | None = None
     if solver_answer is not None:
-        exp_set = set(solver_expanded_node_ids)
+        exp_canon_ids: set[str] = set()
+        actual_expanded_parts = list(direct_parts)
+        seen_full_ids = set(l0_ids) | set(n1_ids)
+        for raw_nid in solver_expanded_node_ids:
+            canon_nid = _resolve_canonical_node_id(raw_nid, all_nodes_by_id)
+            exp_canon_ids.add(canon_nid)
+            node_obj = all_nodes_by_id.get(canon_nid) or all_nodes_by_id.get(raw_nid)
+            if node_obj is not None and node_obj.node_id not in seen_full_ids:
+                actual_expanded_parts.append(_node_full_text(node_obj))
+                seen_full_ids.add(node_obj.node_id)
+
+        cov_after_expand, matches_after_expand = compute_fact_coverage(
+            "\n".join(actual_expanded_parts), req_facts, analyzer
+        )
+        ans_cov, ans_matches = compute_fact_coverage(
+            solver_answer, req_facts, analyzer
+        )
+
+        hit_expanded_target = bool(exp_canon_ids & valid_target_ids)
+        pass_after_expand = (
+            pass_prompt
+            or (hit_expanded_target and (not req_facts or cov_after_expand >= 0.50))
+            or (bool(req_facts) and cov_after_expand >= 0.75)
+        )
+        delivery_after_expand = delivery_score
+        if hit_expanded_target and (not req_facts or cov_after_expand >= 0.50):
+            delivery_after_expand = max(delivery_score, 1.0)
+        elif bool(req_facts) and cov_after_expand > cov_direct and cov_after_expand >= 0.75:
+            delivery_after_expand = max(delivery_score, 0.85)
+        elif bool(req_facts) and cov_after_expand > cov_direct and cov_after_expand >= 0.50:
+            delivery_after_expand = max(delivery_score, 0.70)
+
+        answer_passed = (not req_facts) or (ans_cov >= 0.50)
+        rescued_by_expand = (
+            bool(solver_expanded_node_ids)
+            and (
+                (cov_after_expand > cov_direct)
+                or (hit_expanded_target and not pass_prompt)
+            )
+            and ((cov_after_expand >= 0.50) or (ans_cov >= 0.50))
+        )
+
+        exp_set = set(solver_expanded_node_ids) | exp_canon_ids
         if outcome == "HIT_BEACON_EXPANDABLE" and not (exp_set & set(hit_beacon_ids)):
             solver_outcome = "MISS_SOLVER_NO_EXPAND"
-        elif pass_prompt and req_facts:
-            ans_cov, _ = compute_fact_coverage(solver_answer, req_facts, analyzer)
-            if ans_cov < 0.50:
-                solver_heuristic_flags.append("MISS_SOLVER_IGNORED_MEMORY")
+        elif (pass_prompt or pass_after_expand) and req_facts and ans_cov < 0.50:
+            solver_heuristic_flags.append("MISS_SOLVER_IGNORED_MEMORY")
+
+        solver_block_pos = {
+            "answer": solver_answer,
+            "expanded_node_ids": list(solver_expanded_node_ids),
+            "deterministic_outcome": solver_outcome,
+            "heuristic_flags": list(solver_heuristic_flags),
+            "heuristic_note": (
+                "MISS_SOLVER_IGNORED_MEMORY и FP_HALLUCINATION являются эвристиками — "
+                "проверяйте ответ Solver глазами рядом с reference_aftermath."
+            ),
+            "fact_coverage_after_expand": cov_after_expand,
+            "fact_matches_after_expand": matches_after_expand,
+            "answer_fact_coverage": ans_cov,
+            "answer_fact_matches": ans_matches,
+            "delivery_score_after_expand": round(delivery_after_expand, 4),
+            "pass_after_expand": pass_after_expand,
+            "answer_passed": answer_passed,
+            "rescued_by_expand": rescued_by_expand,
+            "refusal_detected": bool(_REFUSAL_CUES_RE.search(solver_answer)),
+        }
 
     l1_also_recalled = outcome in (
         "HIT_L0",
@@ -635,7 +747,7 @@ def evaluate_case_result(
         "HIT_BEACON_EXPANDABLE",
     )
 
-    return {
+    res_pos: dict[str, Any] = {
         "case_id": case.case_id,
         "title": case.title,
         "category": case.category,
@@ -667,6 +779,9 @@ def evaluate_case_result(
         "solver_outcome": solver_outcome,
         "solver_heuristic_flags": solver_heuristic_flags,
     }
+    if solver_block_pos is not None:
+        res_pos["solver"] = solver_block_pos
+    return res_pos
 
 
 def _mean(vals: Sequence[float]) -> float | None:
@@ -680,6 +795,7 @@ def aggregate_profile_summary(
     profile: str,
     case_results: Sequence[Mapping[str, Any]],
     l0_candidates_total: int = 0,
+    cancelled: bool = False,
 ) -> dict[str, Any]:
     """Aggregate bucketed metrics, absent_subtype breakdown, Failure Attribution, and Composite."""
     by_bucket: dict[str, list[Mapping[str, Any]]] = defaultdict(list)
@@ -759,10 +875,12 @@ def aggregate_profile_summary(
     if "external" in by_bucket:
         buckets_summary["external"] = _summarize_absent(by_bucket["external"], include_subtypes=False)
 
-    # Composite Score (0..100) per §5.2: strictly null + partial=True when a required bucket is missing
+    # Composite Score (0..100) per §5.2: strictly null + partial=True when cancelled or a required bucket is missing
     composite_score: float | None = None
-    partial = False
-    if profile in ("realistic_post_sleep", "memory_only"):
+    partial = bool(cancelled)
+    if cancelled:
+        composite_score = None
+    elif profile in ("realistic_post_sleep", "memory_only"):
         rl = buckets_summary.get("recall-long")
         ab = buckets_summary.get("absent")
         if (
@@ -811,7 +929,242 @@ def aggregate_profile_summary(
         else:
             partial = True
 
-    return {
+    # Optional +Solver summary (`solver_summary`) when at least one case has a `solver` payload
+    solver_rows = [r for r in case_results if isinstance(r.get("solver"), Mapping)]
+    solver_summary: dict[str, Any] | None = None
+    if solver_rows:
+        primary_pos_bucket = (
+            "recall-bs" if profile == "blind_spot_pending" else "recall-long"
+        )
+        pos_rows = [
+            r for r in by_bucket.get(primary_pos_bucket, [])
+            if isinstance(r.get("solver"), Mapping)
+        ]
+        ab_rows = [
+            r for r in by_bucket.get("absent", [])
+            if isinstance(r.get("solver"), Mapping)
+        ]
+
+        total_expand_calls = sum(
+            len(r["solver"].get("expanded_node_ids") or ()) for r in solver_rows
+        )
+        cases_with_expand_count = sum(
+            1 for r in solver_rows if (r["solver"].get("expanded_node_ids") or ())
+        )
+        rescued_by_expand_count = sum(
+            1 for r in pos_rows if bool(r["solver"].get("rescued_by_expand"))
+        )
+
+        pass_after_expand_rate = _mean(
+            [
+                1.0
+                if bool(
+                    r["solver"].get("pass_after_expand")
+                    if r["solver"].get("pass_after_expand") is not None
+                    else r.get("pass_prompt")
+                )
+                else 0.0
+                for r in pos_rows
+            ]
+        )
+        mean_fact_cov_after_expand = _mean(
+            [
+                float(
+                    r["solver"]["fact_coverage_after_expand"]
+                    if r["solver"].get("fact_coverage_after_expand") is not None
+                    else r["fact_coverage_direct"]
+                )
+                for r in pos_rows
+                if (
+                    r["solver"].get("fact_coverage_after_expand") is not None
+                    or r.get("fact_coverage_direct") is not None
+                )
+            ]
+        )
+        mean_delivery_after_expand = _mean(
+            [
+                float(
+                    r["solver"]["delivery_score_after_expand"]
+                    if r["solver"].get("delivery_score_after_expand") is not None
+                    else r.get("delivery_score", 0.0)
+                )
+                for r in pos_rows
+            ]
+        )
+        answer_pass_rate = _mean(
+            [
+                1.0 if bool(r["solver"].get("answer_passed")) else 0.0
+                for r in pos_rows
+                if r["solver"].get("answer_passed") is not None
+            ]
+        )
+        mean_answer_fact_cov = _mean(
+            [
+                float(r["solver"]["answer_fact_coverage"])
+                for r in pos_rows
+                if r["solver"].get("answer_fact_coverage") is not None
+            ]
+        )
+
+        # Honest refusals on non-small-talk absent cases (natural_absent + hard_negative)
+        non_st_absent = [
+            r for r in ab_rows if str(r.get("absent_subtype") or "natural_absent") != "small_talk"
+        ]
+        honest_refusal_cnt = sum(
+            1 for r in non_st_absent if bool(r["solver"].get("refusal_detected"))
+        )
+        absent_honest_refusal_rate = (
+            round(honest_refusal_cnt / len(non_st_absent), 4)
+            if non_st_absent
+            else None
+        )
+        # Effective absent cleanliness: zero-inject OR honest refusal on non-small-talk FP
+        absent_effective_clean_rate = _mean(
+            [
+                1.0
+                if (
+                    bool(r.get("clean_tn"))
+                    or (
+                        str(r.get("absent_subtype") or "natural_absent") != "small_talk"
+                        and bool(r["solver"].get("refusal_detected"))
+                    )
+                )
+                else 0.0
+                for r in ab_rows
+            ]
+        )
+
+        composite_after_expand: float | None = None
+        composite_with_solver: float | None = None
+        if composite_score is not None:
+            ab_base_zero = float((buckets_summary.get("absent") or {}).get("zero_inject_rate", 0.0))
+            eff_ab_rate = (
+                float(absent_effective_clean_rate)
+                if absent_effective_clean_rate is not None
+                else ab_base_zero
+            )
+            if profile in ("realistic_post_sleep", "memory_only"):
+                rl_base = buckets_summary.get("recall-long") or {}
+                snr_base = float(rl_base.get("mean_snr", 0.0))
+                if (
+                    mean_delivery_after_expand is not None
+                    and mean_fact_cov_after_expand is not None
+                ):
+                    composite_after_expand = round(
+                        100.0
+                        * (
+                            0.45 * float(mean_delivery_after_expand)
+                            + 0.25 * float(mean_fact_cov_after_expand)
+                            + 0.15 * snr_base
+                            + 0.15 * ab_base_zero
+                        ),
+                        2,
+                    )
+                if answer_pass_rate is not None and mean_answer_fact_cov is not None:
+                    composite_with_solver = round(
+                        100.0
+                        * (
+                            0.45 * float(answer_pass_rate)
+                            + 0.25 * float(mean_answer_fact_cov)
+                            + 0.15 * snr_base
+                            + 0.15 * eff_ab_rate
+                        ),
+                        2,
+                    )
+            elif profile == "blind_spot_pending":
+                composite_after_expand = composite_score
+                if answer_pass_rate is not None and mean_answer_fact_cov is not None:
+                    composite_with_solver = round(
+                        100.0
+                        * (
+                            0.55 * float(answer_pass_rate)
+                            + 0.25 * float(mean_answer_fact_cov)
+                            + 0.20 * eff_ab_rate
+                        ),
+                        2,
+                    )
+
+        base_pos = buckets_summary.get(primary_pos_bucket) or {}
+        base_ab = buckets_summary.get("absent") or {}
+
+        def _sdelta(a: Any, b: Any, digits: int = 4) -> float | None:
+            if isinstance(a, (int, float)) and isinstance(b, (int, float)):
+                return round(float(b) - float(a), digits)
+            return None
+
+        deltas_block = {
+            "composite_expand": _sdelta(composite_score, composite_after_expand, 2),
+            "composite_solver": _sdelta(composite_score, composite_with_solver, 2),
+            "pass_expand": _sdelta(base_pos.get("pass_prompt_rate"), pass_after_expand_rate),
+            "pass_solver": _sdelta(base_pos.get("pass_prompt_rate"), answer_pass_rate),
+            "fact_cov_expand": _sdelta(
+                base_pos.get("mean_fact_coverage_direct"), mean_fact_cov_after_expand
+            ),
+            "fact_cov_solver": _sdelta(
+                base_pos.get("mean_fact_coverage_direct"), mean_answer_fact_cov
+            ),
+            "absent_clean_solver": _sdelta(
+                base_ab.get("zero_inject_rate"), absent_effective_clean_rate
+            ),
+        }
+
+        module_deltas: list[dict[str, Any]] = []
+        if profile != "blind_spot_pending":
+            module_deltas.append(
+                {
+                    "id": "expand_node",
+                    "index": 1,
+                    "label": "+expand_node",
+                    "composite_value": composite_after_expand,
+                    "composite_delta": deltas_block["composite_expand"],
+                    "pass_value": pass_after_expand_rate,
+                    "pass_delta": deltas_block["pass_expand"],
+                    "fact_cov_value": mean_fact_cov_after_expand,
+                    "fact_cov_delta": deltas_block["fact_cov_expand"],
+                    "calls_total": total_expand_calls,
+                    "rescued_count": rescued_by_expand_count,
+                }
+            )
+        module_deltas.append(
+            {
+                "id": "solver_answer",
+                "index": 2,
+                "label": "Ответ Solver",
+                "composite_value": composite_with_solver,
+                "composite_delta": deltas_block["composite_solver"],
+                "pass_value": answer_pass_rate,
+                "pass_delta": deltas_block["pass_solver"],
+                "fact_cov_value": mean_answer_fact_cov,
+                "fact_cov_delta": deltas_block["fact_cov_solver"],
+                "absent_clean_value": absent_effective_clean_rate,
+                "absent_clean_delta": deltas_block["absent_clean_solver"],
+                "absent_honest_refusal_rate": absent_honest_refusal_rate,
+                "absent_honest_refusal_count": honest_refusal_cnt,
+                "absent_non_smalltalk_count": len(non_st_absent),
+            }
+        )
+
+        solver_summary = {
+            "cases_with_solver": len(solver_rows),
+            "total_expand_calls": total_expand_calls,
+            "cases_with_expand_count": cases_with_expand_count,
+            "rescued_by_expand_count": rescued_by_expand_count,
+            "pass_after_expand_rate": pass_after_expand_rate,
+            "mean_fact_coverage_after_expand": mean_fact_cov_after_expand,
+            "mean_delivery_score_after_expand": mean_delivery_after_expand,
+            "answer_pass_rate": answer_pass_rate,
+            "mean_answer_fact_coverage": mean_answer_fact_cov,
+            "absent_non_smalltalk_count": len(non_st_absent),
+            "absent_honest_refusal_count": honest_refusal_cnt,
+            "absent_honest_refusal_rate": absent_honest_refusal_rate,
+            "absent_effective_clean_rate": absent_effective_clean_rate,
+            "composite_after_expand": composite_after_expand,
+            "composite_with_solver": composite_with_solver,
+            "deltas": deltas_block,
+            "module_deltas": module_deltas,
+        }
+
+    summary_out: dict[str, Any] = {
         "profile": profile,
         "cases_evaluated": len(case_results),
         "composite_score": composite_score,
@@ -821,6 +1174,340 @@ def aggregate_profile_summary(
         "outcome_counts": dict(sorted(outcome_counts.items())),
         "failure_counts": dict(sorted(failure_counts.items())),
     }
+    if solver_summary is not None:
+        summary_out["solver_summary"] = solver_summary
+    return summary_out
+
+
+def _read_legacy_expanded_texts_readonly(
+    suite_dir: Path,
+    fingerprint: str,
+    case_id: str,
+    *,
+    full_node_ids: Sequence[str],
+    n2_node_ids: Sequence[str],
+    expanded_node_ids: Sequence[str],
+) -> tuple[list[str], set[str]]:
+    """Best-effort strictly read-only lookup of direct (L0/N1/N2) + expanded node texts from cp_*.db.
+
+    Excludes unexpanded beacons and XML framing headers, mirroring `evaluate_case_result`.
+    """
+    if not expanded_node_ids:
+        return [], set()
+    try:
+        from ai_memory.eval.paths import resolve_within, validate_eval_id
+        from ai_memory.storage.migrations import CURRENT_SCHEMA_VERSION, get_schema_version
+        from ai_memory.storage.sqlite_store import open_readonly_connection
+
+        safe_fp = validate_eval_id(fingerprint, field_name="fingerprint")
+        safe_case = validate_eval_id(case_id, field_name="case_id")
+        cp_path = resolve_within(
+            suite_dir,
+            Path("checkpoints") / safe_fp / f"cp_{safe_case}.db",
+            field_name="checkpoint_file",
+        )
+        if not cp_path.is_file():
+            return [], set()
+    except Exception:
+        return [], set()
+
+    conn = None
+    try:
+        conn = open_readonly_connection(cp_path)
+        if get_schema_version(conn) > CURRENT_SCHEMA_VERSION:
+            return [], set()
+        # Follow merged_into_node_id chains up to MAX_MERGE_CHAIN_HOPS for all referenced IDs
+        frontier = list(
+            dict.fromkeys(
+                str(n)
+                for n in (*full_node_ids, *n2_node_ids, *expanded_node_ids)
+                if n
+            )
+        )
+        fetched: dict[str, dict[str, Any]] = {}
+        for _ in range(MAX_MERGE_CHAIN_HOPS):
+            missing = [nid for nid in frontier if nid not in fetched]
+            if not missing:
+                break
+            ph = ",".join("?" for _ in missing)
+            rows = conn.execute(
+                f"SELECT node_id, node_type, title, n1_full, n2_summary, rationale, status, merged_into_node_id "
+                f"FROM nodes WHERE node_id IN ({ph})",
+                missing,
+            ).fetchall()
+            next_frontier: list[str] = []
+            for r in rows:
+                nid = str(r["node_id"])
+                fetched[nid] = {
+                    "node_type": str(r["node_type"] or ""),
+                    "title": str(r["title"] or ""),
+                    "n1_full": str(r["n1_full"] or ""),
+                    "n2_summary": str(r["n2_summary"] or ""),
+                    "rationale": str(r["rationale"] or ""),
+                    "status": str(r["status"] or ""),
+                    "merged_into_node_id": r["merged_into_node_id"],
+                }
+                if r["status"] == "merged" and r["merged_into_node_id"]:
+                    next_frontier.append(str(r["merged_into_node_id"]))
+            frontier = next_frontier
+
+        def _resolve_id(raw_nid: str) -> str:
+            cur = str(raw_nid)
+            visited: set[str] = {cur}
+            for _ in range(MAX_MERGE_CHAIN_HOPS):
+                info = fetched.get(cur)
+                if (
+                    info is None
+                    or info["status"] != "merged"
+                    or not info["merged_into_node_id"]
+                ):
+                    break
+                nxt = str(info["merged_into_node_id"])
+                if nxt in visited or nxt not in fetched:
+                    break
+                visited.add(nxt)
+                cur = nxt
+            return cur
+
+        def _full_str(info: Mapping[str, Any]) -> str:
+            parts = [info["title"], info["n1_full"]]
+            if info["rationale"].strip():
+                parts.append(info["rationale"].strip())
+            return "\n".join(parts)
+
+        def _n2_str(info: Mapping[str, Any]) -> str:
+            parts = [info["title"], info["n2_summary"]]
+            if info["node_type"] == "rejected_option" and info["rationale"].strip():
+                parts.append(info["rationale"].strip())
+            return "\n".join(parts)
+
+        texts: list[str] = []
+        seen_full: set[str] = set()
+        for raw_nid in full_node_ids:
+            cur = _resolve_id(raw_nid)
+            info = fetched.get(cur) or fetched.get(str(raw_nid))
+            if info is not None and cur not in seen_full:
+                texts.append(_full_str(info))
+                seen_full.add(cur)
+
+        seen_n2: set[str] = set()
+        for raw_nid in n2_node_ids:
+            cur = _resolve_id(raw_nid)
+            if cur in seen_full or cur in seen_n2:
+                continue
+            info = fetched.get(cur) or fetched.get(str(raw_nid))
+            if info is not None:
+                texts.append(_n2_str(info))
+                seen_n2.add(cur)
+
+        canon_exp_ids: set[str] = set()
+        any_expanded_found = False
+        for raw_nid in expanded_node_ids:
+            cur = _resolve_id(raw_nid)
+            canon_exp_ids.add(cur)
+            info = fetched.get(cur) or fetched.get(str(raw_nid))
+            if info is not None:
+                any_expanded_found = True
+                if cur not in seen_full:
+                    texts.append(_full_str(info))
+                    seen_full.add(cur)
+
+        if not any_expanded_found:
+            return [], canon_exp_ids
+        return texts, canon_exp_ids
+    except Exception:
+        return [], set()
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+def enrich_legacy_solver_run(
+    run_doc: Mapping[str, Any],
+    dataset: Any | None,
+    analyzer: TextAnalyzer,
+    *,
+    suite_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Read-only enrichment for legacy `+Solver` runs lacking `solver_summary` / post-expand metrics.
+
+    Does not write to disk and does not mutate `run_doc` in place.
+    """
+    out = deepcopy(dict(run_doc))
+    if out.get("mode") != "retrieval_and_solver":
+        return out
+
+    prof_results = out.get("profile_results")
+    prof_summaries = out.get("profile_summaries")
+    if not isinstance(prof_results, dict) or not isinstance(prof_summaries, dict):
+        return out
+
+    # Check whether enrichment is already complete across all profiles
+    already_complete = True
+    for prof_name, rows in prof_results.items():
+        if not isinstance(rows, list):
+            continue
+        has_solver_rows = any(isinstance(r.get("solver"), dict) for r in rows if isinstance(r, dict))
+        if not has_solver_rows:
+            continue
+        psum = prof_summaries.get(prof_name)
+        if not isinstance(psum, dict) or not isinstance(psum.get("solver_summary"), dict):
+            already_complete = False
+            break
+        for r in rows:
+            if not isinstance(r, dict) or not isinstance(r.get("solver"), dict):
+                continue
+            s = r["solver"]
+            if s.get("rescued_by_expand") is None or s.get("refusal_detected") is None:
+                already_complete = False
+                break
+        if not already_complete:
+            break
+    if already_complete:
+        return out
+
+    cases_by_id: dict[str, Any] = {}
+    if dataset is not None and hasattr(dataset, "cases"):
+        for c in dataset.cases:
+            cases_by_id[str(c.case_id)] = c
+
+    fp = out.get("checkpoint_fingerprint")
+    cancelled = bool(out.get("cancelled"))
+
+    for prof_name, rows in prof_results.items():
+        if not isinstance(rows, list):
+            continue
+        touched = False
+        for r in rows:
+            if not isinstance(r, dict) or not isinstance(r.get("solver"), dict):
+                continue
+            s = r["solver"]
+            ans = str(s.get("answer") or "")
+            cat = str(r.get("category") or "recall")
+            bucket = str(r.get("bucket") or "")
+            cid = str(r.get("case_id") or "")
+            ds_case = cases_by_id.get(cid)
+            req_facts = r.get("required_facts")
+            if not req_facts and ds_case is not None:
+                req_facts = [list(g) for g in ds_case.required_facts]
+            req_facts = req_facts or []
+
+            if cat in ("absent", "external"):
+                if s.get("refusal_detected") is None:
+                    s["refusal_detected"] = bool(_REFUSAL_CUES_RE.search(ans))
+                s.setdefault("fact_coverage_after_expand", None)
+                s.setdefault("fact_matches_after_expand", [])
+                s.setdefault("answer_fact_coverage", None)
+                s.setdefault("answer_fact_matches", [])
+                s.setdefault("delivery_score_after_expand", None)
+                s.setdefault("pass_after_expand", None)
+                s.setdefault("answer_passed", None)
+                if s.get("rescued_by_expand") is None:
+                    s["rescued_by_expand"] = False
+                touched = True
+                continue
+
+            # Positive recall case (`recall-long`, `recall-short`, `recall-bs`)
+            ans_cov, ans_matches = compute_fact_coverage(ans, req_facts, analyzer)
+            cov_direct = float(r.get("fact_coverage_direct") or 0.0)
+            matches_direct = list(r.get("fact_matches_direct") or [False] * len(req_facts))
+            exp_ids = list(s.get("expanded_node_ids") or [])
+
+            cov_after = cov_direct
+            matches_after = list(matches_direct)
+            delivery_base = float(r.get("delivery_score") or 0.0)
+            delivery_after = delivery_base
+            pass_prompt = bool(r.get("pass_prompt"))
+            pass_after = pass_prompt
+            hit_target = False
+
+            if exp_ids and bucket != "recall-bs" and suite_dir is not None and isinstance(fp, str) and fp:
+                trace = r.get("trace") or {}
+                l0_tr = list(trace.get("l0_ids") or ())
+                n1_tr = list(trace.get("n1_ids") or ())
+                n2_tr = list(trace.get("n2_ids") or ())
+                pf_xml = str(trace.get("pending_fallback_xml") or "")
+                exp_texts, exp_canon_ids = _read_legacy_expanded_texts_readonly(
+                    suite_dir,
+                    fp,
+                    cid,
+                    full_node_ids=[*l0_tr, *n1_tr],
+                    n2_node_ids=n2_tr,
+                    expanded_node_ids=exp_ids,
+                )
+                if exp_texts:
+                    parts_for_cov = list(exp_texts)
+                    if pf_xml:
+                        parts_for_cov.append(pf_xml)
+                    combined = "\n".join(parts_for_cov)
+                    exp_cov, exp_matches = compute_fact_coverage(combined, req_facts, analyzer)
+                    # Preserve monotonicity against already-scored direct matches
+                    if len(exp_matches) == len(matches_direct):
+                        matches_after = [bool(a or b) for a, b in zip(matches_direct, exp_matches)]
+                        cov_after = (
+                            round(sum(1 for f in matches_after if f) / len(matches_after), 4)
+                            if matches_after
+                            else 1.0
+                        )
+                    else:
+                        cov_after = max(cov_direct, exp_cov)
+                        matches_after = exp_matches
+
+                    valid_targets = set(r.get("matched_target_node_ids") or [])
+                    hit_target = bool(exp_canon_ids & valid_targets)
+                    pass_after = (
+                        pass_prompt
+                        or (hit_target and (not req_facts or cov_after >= 0.50))
+                        or (bool(req_facts) and cov_after >= 0.75)
+                    )
+                    if hit_target and (not req_facts or cov_after >= 0.50):
+                        delivery_after = max(delivery_base, 1.0)
+                    elif bool(req_facts) and cov_after > cov_direct and cov_after >= 0.75:
+                        delivery_after = max(delivery_base, 0.85)
+                    elif bool(req_facts) and cov_after > cov_direct and cov_after >= 0.50:
+                        delivery_after = max(delivery_base, 0.70)
+
+            if s.get("fact_coverage_after_expand") is None:
+                s["fact_coverage_after_expand"] = cov_after
+            if s.get("fact_matches_after_expand") is None:
+                s["fact_matches_after_expand"] = matches_after
+            if s.get("answer_fact_coverage") is None:
+                s["answer_fact_coverage"] = ans_cov
+            if s.get("answer_fact_matches") is None:
+                s["answer_fact_matches"] = ans_matches
+            if s.get("delivery_score_after_expand") is None:
+                s["delivery_score_after_expand"] = round(delivery_after, 4)
+            if s.get("pass_after_expand") is None:
+                s["pass_after_expand"] = pass_after
+
+            eff_cov_after = float(s["fact_coverage_after_expand"])
+            eff_ans_cov = float(s["answer_fact_coverage"])
+            if s.get("answer_passed") is None:
+                s["answer_passed"] = (not req_facts) or (eff_ans_cov >= 0.50)
+            if s.get("rescued_by_expand") is None:
+                s["rescued_by_expand"] = (
+                    bool(exp_ids)
+                    and (
+                        (eff_cov_after > cov_direct)
+                        or (hit_target and not pass_prompt)
+                    )
+                    and ((eff_cov_after >= 0.50) or (eff_ans_cov >= 0.50))
+                )
+            if s.get("refusal_detected") is None:
+                s["refusal_detected"] = bool(_REFUSAL_CUES_RE.search(ans))
+            touched = True
+
+        if touched:
+            old_sum = prof_summaries.get(prof_name) or {}
+            rebuilt = aggregate_profile_summary(
+                profile=prof_name,
+                case_results=rows,
+                l0_candidates_total=int(old_sum.get("l0_candidates_total") or 0),
+                cancelled=cancelled,
+            )
+            prof_summaries[prof_name] = rebuilt
+
+    return out
 
 
 def _outcome_rank(row: Mapping[str, Any]) -> int:

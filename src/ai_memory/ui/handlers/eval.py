@@ -38,9 +38,10 @@ from ai_memory.eval.runner import (
     ALLOWED_EVAL_MODES,
     ALLOWED_EVAL_PROFILES,
     read_checkpoint_node_detail,
+    read_checkpoint_node_previews,
     run_eval,
 )
-from ai_memory.eval.scoring import compare_runs
+from ai_memory.eval.scoring import compare_runs, enrich_legacy_solver_run
 from ai_memory.eval.sweep import list_sweeps, load_sweep
 from ai_memory.storage.sqlite_store import read_ui_runtime_settings_readonly
 from ai_memory.ui.handlers.chat_sleep import _make_job_error_sanitizer
@@ -330,10 +331,57 @@ def handle_eval_runs_list(ctx: UIContext, suite_id: str) -> dict[str, Any]:
     """GET /api/v1/eval/suites/{suite}/runs — list all saved runs newest-first."""
     safe_suite, suite_dir = _require_suite_dir(ctx, suite_id)
     runs = list_suite_runs(suite_dir)
+    ds = None
+    ds_loaded = False
+    for r in runs:
+        if r.get("mode") != "retrieval_and_solver":
+            continue
+        psums = r.get("profile_summaries")
+        if not isinstance(psums, dict):
+            continue
+        needs_enrich = any(
+            isinstance(ps, dict) and not isinstance(ps.get("solver_summary"), dict)
+            for ps in psums.values()
+        )
+        if not needs_enrich:
+            continue
+        if not ds_loaded:
+            ds_loaded = True
+            try:
+                ds = load_dataset(suite_dir)
+            except (AIMemoryError, OSError):
+                ds = None
+        try:
+            full_doc = _load_run_json(suite_dir, str(r["run_id"]))
+            enriched = enrich_legacy_solver_run(
+                full_doc, ds, ctx.analyzer, suite_dir=suite_dir
+            )
+            r["profile_summaries"] = enriched.get("profile_summaries") or psums
+        except (AIMemoryError, OSError):
+            continue
     return {
         "ok": True,
         "suite_id": safe_suite,
         "runs": runs,
+    }
+
+
+def _extract_retrieval_thresholds(run_data: Mapping[str, Any]) -> dict[str, float]:
+    cfg_snap = run_data.get("config_snapshot")
+    rcfg = cfg_snap.get("retrieval") if isinstance(cfg_snap, Mapping) else None
+    if not isinstance(rcfg, Mapping):
+        rcfg = {}
+
+    def _safe_float(key: str, default: float) -> float:
+        val = rcfg.get(key)
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
+            return round(float(val), 4)
+        return default
+
+    return {
+        "tau_gate": _safe_float("tau_gate", 0.45),
+        "seed_min_score": _safe_float("seed_min_score", 0.35),
+        "tau_pending": _safe_float("tau_pending", 0.48),
     }
 
 
@@ -343,6 +391,7 @@ def handle_eval_run_get(ctx: UIContext, suite_id: str, run_id: str) -> dict[str,
     run_data = _load_run_json(suite_dir, run_id)
 
     evidence_refs_by_case: dict[str, list[dict[str, Any]]] = {}
+    ds = None
     try:
         ds = load_dataset(suite_dir)
         for case in ds.cases:
@@ -358,10 +407,16 @@ def handle_eval_run_get(ctx: UIContext, suite_id: str, run_id: str) -> dict[str,
     except (AIMemoryError, OSError):
         pass
 
+    if run_data.get("mode") == "retrieval_and_solver":
+        run_data = enrich_legacy_solver_run(
+            run_data, ds, ctx.analyzer, suite_dir=suite_dir
+        )
+
     return {
         "ok": True,
         "suite_id": safe_suite,
         "run": run_data,
+        "retrieval_thresholds": _extract_retrieval_thresholds(run_data),
         "evidence_refs_by_case": evidence_refs_by_case,
     }
 
@@ -444,11 +499,55 @@ def handle_eval_checkpoint_node_get(
         case_id=safe_case,
         node_id=safe_node,
     )
-    payload = serialize_ui_node_detail(detail, read_only=True)
+    cfg = ctx.get_config()
+    payload = serialize_ui_node_detail(
+        detail,
+        read_only=True,
+        retrieval_cfg=cfg.retrieval,
+        forgetting_cfg=cfg.forgetting,
+    )
     payload["suite_id"] = safe_suite
     payload["checkpoint_fingerprint"] = safe_fp
     payload["case_id"] = safe_case
     return payload
+
+
+def handle_eval_checkpoint_previews_get(
+    ctx: UIContext,
+    suite_id: str,
+    fingerprint: str,
+    case_id: str,
+    query: Mapping[str, list[str]],
+) -> dict[str, Any]:
+    """GET /api/v1/eval/suites/{suite}/checkpoints/{fp}/{case_id}/previews?ids=n_1,n_2 — lazy batch titles/previews."""
+    unknown = sorted(set(query) - {"ids"})
+    if unknown:
+        raise ValidationError(f"Unknown query parameter(s): {unknown}")
+    raw_ids = _single_query(query, "ids")
+    if raw_ids is None or not raw_ids.strip():
+        raise ValidationError("Query parameter 'ids' is required (comma-separated node_ids)")
+
+    node_ids = [tok.strip() for tok in raw_ids.split(",") if tok.strip()]
+    if not node_ids:
+        raise ValidationError("Query parameter 'ids' must contain at least one node_id")
+
+    safe_suite, suite_dir = _require_suite_dir(ctx, suite_id)
+    safe_fp = validate_eval_id(fingerprint, field_name="fingerprint")
+    safe_case = validate_eval_id(case_id, field_name="case_id")
+
+    previews = read_checkpoint_node_previews(
+        suite_dir,
+        fingerprint=safe_fp,
+        case_id=safe_case,
+        node_ids=node_ids,
+    )
+    return {
+        "ok": True,
+        "suite_id": safe_suite,
+        "checkpoint_fingerprint": safe_fp,
+        "case_id": safe_case,
+        "previews": previews,
+    }
 
 
 # ---------------------------------------------------------------------------

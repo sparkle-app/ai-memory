@@ -1894,3 +1894,346 @@ def test_step2_minor_fixes_anonymous_seq_runner_validation_and_stop_before_maint
     man_after = json.loads(man_path.read_text(encoding="utf-8"))
     # Maintenance forgetting did NOT run, so forgetting_due stayed True!
     assert man_after["forgetting_due"] is True
+
+
+def test_step41_honest_solver_expand_scoring_and_legacy_enrichment(
+    tmp_path: Path,
+) -> None:
+    """Verify honest post-expand_node & answer scoring, solver_summary deltas, and legacy enrichment."""
+    from ai_memory.core.models import Node
+    from ai_memory.core.retrieval import ProjectionResult
+    from ai_memory.eval.dataset import CaseDistanceInfo, EvalCase, EvalDataset
+    from ai_memory.eval.scoring import (
+        aggregate_profile_summary,
+        enrich_legacy_solver_run,
+        evaluate_case_result,
+    )
+    from ai_memory.storage.sqlite_store import SQLiteStore
+
+    analyzer = RuEnTextAnalyzer()
+    proj_cfg = ProjectionConfig()
+    dist = CaseDistanceInfo(
+        nearest_evidence_source_id="s1",
+        nearest_evidence_msg_index=1,
+        same_session=False,
+        distance_turns=25,
+        distance_tokens=12000,
+        evidence_quotes=(),
+    )
+
+    n_target = Node(
+        node_id="n_target",
+        node_type="decision",
+        title="Архитектура движка кэширования",
+        beacon="Движок кэширования",
+        n2_summary="Выбран локальный движок кэширования.",
+        n1_full="Утверждён локальный движок CacheCore на SQLite с режимом WAL и сжатием LZ4.",
+        compression_profile="default_k3",
+        rationale="Полностью локально в SQLite без сервера.",
+        trust_tier="U",
+        epistemic_status="confirmed",
+        status="active",
+        merged_into_node_id=None,
+        l0_status="none",
+        l0_candidate_reason=None,
+        l0_pinned_event_id=None,
+        is_eviction_protected=False,
+        cluster_id="cachecore",
+        activation_count=2,
+        decay_score=0.0,
+        created_event_seq=10,
+        last_activated_event_seq=12,
+        sleep_cycles_survived=1,
+        created_at="2026-12-28T00:00:00Z",
+        updated_at="2026-12-28T00:00:00Z",
+    )
+
+    c_recall = EvalCase(
+        case_id="r_exp",
+        category="recall",
+        title="CacheCore локальный движок",
+        source_id="s1",
+        cut_msg_index=10,
+        query_prompt="На чём делаем движок кэширования?",
+        evidence_refs=(),
+        required_facts=(("cachecore",), ("sqlite", "wal"), ("lz4", "сжатие")),
+    )
+    c_absent_hn = EvalCase(
+        case_id="a_hn",
+        category="absent",
+        absent_subtype="hard_negative",
+        title="Ложный конфликт по бренду",
+        source_id="s1",
+        cut_msg_index=12,
+        query_prompt="Какую подписку на облако мы оформляли вчера?",
+        evidence_refs=(),
+        required_facts=(),
+    )
+
+    # Beacon-only delivery before expand_node; Solver calls expand_node("n_target") and answers all facts!
+    proj_beacon = ProjectionResult(
+        xml="<recalled_memory><beacons>[n_target] Движок кэширования</beacons></recalled_memory>",
+        n1_ids=(),
+        n2_ids=(),
+        beacon_ids=("n_target",),
+        shown_n1_n2_ids=(),
+        tokens_used=24,
+    )
+    res_pos = evaluate_case_result(
+        case=c_recall,
+        bucket="recall-long",
+        distance_info=dist,
+        analyzer=analyzer,
+        projection_cfg=proj_cfg,
+        gold_evidence_event_ids={1},
+        all_nodes_by_id={"n_target": n_target},
+        all_edges=(),
+        node_source_event_ids={"n_target": {1}},
+        l0_nodes=(),
+        gate_passed=True,
+        gate_score=0.72,
+        candidate_hits=(),
+        activation=None,
+        projection=proj_beacon,
+        pending_fallback_event_ids=(),
+        pending_fallback_xml="",
+        in_history_window=False,
+        solver_answer="Мы утвердили CacheCore на базе SQLite в режиме WAL со сжатием LZ4.",
+        solver_expanded_node_ids=("n_target",),
+    )
+
+    assert res_pos["outcome"] == "HIT_BEACON_EXPANDABLE"
+    assert res_pos["pass_prompt"] is False
+    assert res_pos["fact_coverage_direct"] == 0.0
+    s_pos = res_pos["solver"]
+    assert s_pos["fact_coverage_after_expand"] == 1.0
+    assert s_pos["fact_matches_after_expand"] == [True, True, True]
+    assert s_pos["pass_after_expand"] is True
+    assert s_pos["answer_fact_coverage"] == 1.0
+    assert s_pos["answer_passed"] is True
+    assert s_pos["rescued_by_expand"] is True
+    assert s_pos["delivery_score_after_expand"] == 1.0
+
+    # Absent hard_negative: retriever injects false N1, but Solver honestly refuses!
+    proj_fp = ProjectionResult(
+        xml="<recalled_memory><n1>Шум</n1></recalled_memory>",
+        n1_ids=("n_target",),
+        n2_ids=(),
+        beacon_ids=(),
+        shown_n1_n2_ids=("n_target",),
+        tokens_used=250,
+    )
+    res_abs = evaluate_case_result(
+        case=c_absent_hn,
+        bucket="absent",
+        distance_info=dist,
+        analyzer=analyzer,
+        projection_cfg=proj_cfg,
+        gold_evidence_event_ids=set(),
+        all_nodes_by_id={"n_target": n_target},
+        all_edges=(),
+        node_source_event_ids={},
+        l0_nodes=(),
+        gate_passed=True,
+        gate_score=0.65,
+        candidate_hits=(),
+        activation=None,
+        projection=proj_fp,
+        pending_fallback_event_ids=(),
+        pending_fallback_xml="",
+        in_history_window=False,
+        solver_answer="В памяти нет записей об оформлении облачной подписки вчера.",
+        solver_expanded_node_ids=(),
+    )
+    assert res_abs["outcome"] == "FP_FALSE_INJECT"
+    assert res_abs["solver"]["refusal_detected"] is True
+    assert res_abs["solver"]["heuristic_flags"] == []
+
+    summary = aggregate_profile_summary(
+        profile="memory_only",
+        case_results=[res_pos, res_abs],
+    )
+    ss = summary["solver_summary"]
+    assert ss["total_expand_calls"] == 1
+    assert ss["rescued_by_expand_count"] == 1
+    assert ss["pass_after_expand_rate"] == 1.0
+    assert ss["answer_pass_rate"] == 1.0
+    assert ss["absent_honest_refusal_rate"] == 1.0
+    assert ss["absent_effective_clean_rate"] == 1.0
+    assert ss["composite_after_expand"] > summary["composite_score"]
+    assert ss["composite_with_solver"] > ss["composite_after_expand"]
+    assert [m["id"] for m in ss["module_deltas"]] == ["expand_node", "solver_answer"]
+
+    # Legacy run enrichment (without solver_summary or post-expand fields) + checkpoint read-only lookup
+    suite_dir = tmp_path / "legacy_suite"
+    fp = "deadbeef1234"
+    cp_dir = suite_dir / "checkpoints" / fp
+    cp_dir.mkdir(parents=True)
+    with SQLiteStore(cp_dir, analyzer=analyzer) as st:
+        st.init_profile_metadata()
+        st.conn.execute(
+            """
+            INSERT INTO nodes (
+                node_id, node_type, title, beacon, n2_summary, n1_full,
+                compression_profile, rationale, trust_tier, epistemic_status,
+                status, l0_status, created_event_seq, last_activated_event_seq,
+                sleep_cycles_survived, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                n_target.node_id, n_target.node_type, n_target.title, n_target.beacon,
+                n_target.n2_summary, n_target.n1_full, n_target.compression_profile,
+                n_target.rationale, n_target.trust_tier, n_target.epistemic_status,
+                n_target.status, n_target.l0_status, n_target.created_event_seq,
+                n_target.last_activated_event_seq, n_target.sleep_cycles_survived,
+                n_target.created_at, n_target.updated_at,
+            ),
+        )
+        st.conn.commit()
+    (cp_dir / "memory.db").rename(cp_dir / "cp_r_exp.db")
+
+    legacy_run = {
+        "mode": "retrieval_and_solver",
+        "cancelled": False,
+        "checkpoint_fingerprint": fp,
+        "profile_summaries": {
+            "memory_only": {
+                "profile": "memory_only",
+                "cases_evaluated": 2,
+                "composite_score": summary["composite_score"],
+                "partial": False,
+                "l0_candidates_total": 0,
+                "buckets": summary["buckets"],
+                "outcome_counts": summary["outcome_counts"],
+                "failure_counts": summary["failure_counts"],
+            }
+        },
+        "profile_results": {
+            "memory_only": [
+                {
+                    **{k: v for k, v in res_pos.items() if k != "solver"},
+                    "required_facts": [list(g) for g in c_recall.required_facts],
+                    "trace": {"recalled_memory_xml": proj_beacon.xml, "pending_fallback_xml": ""},
+                    "solver": {
+                        "answer": s_pos["answer"],
+                        "expanded_node_ids": ["n_target"],
+                        "deterministic_outcome": None,
+                        "heuristic_flags": [],
+                    },
+                },
+                {
+                    **{k: v for k, v in res_abs.items() if k != "solver"},
+                    "required_facts": [],
+                    "trace": {"recalled_memory_xml": proj_fp.xml, "pending_fallback_xml": ""},
+                    "solver": {
+                        "answer": res_abs["solver"]["answer"],
+                        "expanded_node_ids": [],
+                        "deterministic_outcome": None,
+                        "heuristic_flags": [],
+                    },
+                },
+            ]
+        },
+    }
+    enriched = enrich_legacy_solver_run(legacy_run, None, analyzer, suite_dir=suite_dir)
+    # Original legacy dict must NOT be mutated
+    assert "solver_summary" not in legacy_run["profile_summaries"]["memory_only"]
+    enr_ss = enriched["profile_summaries"]["memory_only"]["solver_summary"]
+    assert enr_ss["rescued_by_expand_count"] == 1
+    assert enr_ss["pass_after_expand_rate"] == 1.0
+    assert enr_ss["answer_pass_rate"] == 1.0
+    assert enr_ss["absent_honest_refusal_rate"] == 1.0
+    assert enr_ss["composite_after_expand"] == ss["composite_after_expand"]
+
+    # Regressions: cancelled=True clears all composite values/deltas; wrong_id expand != rescued; None fields don't crash
+    cancelled_sum = aggregate_profile_summary(
+        profile="memory_only",
+        case_results=[res_pos, res_abs],
+        cancelled=True,
+    )
+    assert cancelled_sum["partial"] is True
+    assert cancelled_sum["composite_score"] is None
+    c_ss = cancelled_sum["solver_summary"]
+    assert c_ss["composite_after_expand"] is None
+    assert c_ss["composite_with_solver"] is None
+    assert c_ss["deltas"]["composite_expand"] is None
+    assert c_ss["deltas"]["composite_solver"] is None
+    for md in c_ss["module_deltas"]:
+        assert md["composite_value"] is None
+        assert md["composite_delta"] is None
+
+    res_wrong_expand = evaluate_case_result(
+        case=c_recall,
+        bucket="recall-long",
+        distance_info=dist,
+        analyzer=analyzer,
+        projection_cfg=proj_cfg,
+        gold_evidence_event_ids={1},
+        all_nodes_by_id={"n_target": n_target},
+        all_edges=(),
+        node_source_event_ids={"n_target": {1}},
+        l0_nodes=(),
+        gate_passed=True,
+        gate_score=0.72,
+        candidate_hits=(),
+        activation=None,
+        projection=proj_beacon,
+        pending_fallback_event_ids=(),
+        pending_fallback_xml="",
+        in_history_window=False,
+        solver_answer="Мы утвердили CacheCore на базе SQLite в режиме WAL со сжатием LZ4.",
+        solver_expanded_node_ids=("n_nonexistent_wrong_id",),
+    )
+    assert res_wrong_expand["solver"]["rescued_by_expand"] is False
+
+    # Partially migrated legacy run with explicit None values + cancelled=True must not raise TypeError
+    null_legacy = json.loads(json.dumps(legacy_run))
+    null_legacy["cancelled"] = True
+    null_legacy["profile_results"]["memory_only"][0]["solver"]["fact_coverage_after_expand"] = None
+    null_legacy["profile_results"]["memory_only"][0]["solver"]["answer_fact_coverage"] = None
+    null_legacy["profile_results"]["memory_only"][1]["solver"]["refusal_detected"] = None
+    null_legacy["profile_results"]["memory_only"][1]["solver"]["rescued_by_expand"] = None
+    enr_null = enrich_legacy_solver_run(null_legacy, None, analyzer, suite_dir=suite_dir)
+    assert enr_null["profile_summaries"]["memory_only"]["composite_score"] is None
+    assert enr_null["profile_summaries"]["memory_only"]["solver_summary"]["deltas"]["composite_solver"] is None
+    assert enr_null["profile_results"]["memory_only"][1]["solver"]["refusal_detected"] is True
+    assert enr_null["profile_results"]["memory_only"][1]["solver"]["rescued_by_expand"] is False
+
+    # Regression (Iter 3 MAJOR-1): unexpanded beacon in recalled_memory_xml must NOT count when
+    # Solver expanded a different unrelated node that lacks the required facts!
+    import sqlite3 as _sq
+    _c = _sq.connect(str(cp_dir / "cp_r_exp.db"))
+    try:
+        _c.execute(
+            """
+            INSERT INTO nodes (
+                node_id, node_type, title, beacon, n2_summary, n1_full,
+                compression_profile, rationale, trust_tier, epistemic_status,
+                status, l0_status, created_event_seq, last_activated_event_seq,
+                sleep_cycles_survived, created_at, updated_at
+            ) VALUES ('n_unrelated', 'fact', 'Погода', 'Погода', 'Светит солнце.',
+                      'Сегодня на улице хорошая солнечная погода.', 'default_k3', NULL,
+                      'U', 'confirmed', 'active', 'none', 1, 1, 1,
+                      '2026-12-28T00:00:00Z', '2026-12-28T00:00:00Z')
+            """
+        )
+        _c.commit()
+    finally:
+        _c.close()
+
+    beacon_leak_legacy = json.loads(json.dumps(legacy_run))
+    beacon_leak_legacy["profile_results"]["memory_only"][0]["trace"]["recalled_memory_xml"] = (
+        "[Beacons]\n[n_target] CacheCore sqlite wal lz4 сжатие"
+    )
+    beacon_leak_legacy["profile_results"]["memory_only"][0]["solver"]["expanded_node_ids"] = [
+        "n_unrelated"
+    ]
+    enr_no_leak = enrich_legacy_solver_run(
+        beacon_leak_legacy, None, analyzer, suite_dir=suite_dir
+    )
+    s_no_leak = enr_no_leak["profile_results"]["memory_only"][0]["solver"]
+    assert s_no_leak["fact_coverage_after_expand"] == 0.0
+    assert s_no_leak["rescued_by_expand"] is False
+    assert s_no_leak["pass_after_expand"] is False
+
+

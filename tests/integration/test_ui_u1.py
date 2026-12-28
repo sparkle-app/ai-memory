@@ -715,3 +715,111 @@ def test_u1_iter2_external_config_with_relative_data_dir_and_del_char(
     assert reloaded.data_dir.resolve() == (work_dir / "my_prof").resolve()
     assert reloaded.solver_llm.model == "model\x7fname"
 
+
+def test_step41_unified_config_save_sync_runtime_and_step12_params(
+    tmp_path: Path,
+) -> None:
+    """PUT /api/v1/config/file with sync_runtime=True atomically saves Step 1-2 TOML + kv_state."""
+    data_dir = tmp_path / "sync_prof"
+    toml_path = data_dir / "ai-memory.toml"
+    cfg = MemoryConfig(data_dir=data_dir)
+
+    with AIMemoryUIServer(
+        cfg, config_path=toml_path, host="127.0.0.1", port=0
+    ) as srv:
+        with httpx.Client(base_url=srv.url, timeout=10.0) as client:
+            hdrs = _headers(srv)
+
+            # 1. Before init: sync_runtime=True saves TOML (including Step 1 & Step 2 params) and returns runtime_settings=None
+            r_pre = client.put(
+                "/api/v1/config/file",
+                headers=hdrs,
+                json={
+                    "sync_runtime": True,
+                    "retrieval": {
+                        "tau_gate": 0.42,
+                        "k_sat": 5.5,
+                        "fts_filler_zipf_threshold": 5.75,
+                    },
+                    "projection": {
+                        "max_history_tokens": 32000,
+                        "tail_cutoff_ratio": 0.35,
+                        "projection_mode": "n2_only",
+                    },
+                    "sleep": {
+                        "pre_retrieval_max_tokens": 2600,
+                        "pre_retrieval_n1_limit": 5,
+                        "max_retry_context_tokens": 11000,
+                        "escalation_retries": 2,
+                    },
+                    "compression": {"preset": "detailed_k3"},
+                },
+            )
+            assert r_pre.status_code == 200, r_pre.text
+            d_pre = r_pre.json()
+            assert d_pre["runtime_settings"] is None
+            assert d_pre["file_config"]["retrieval"]["tau_gate"] == 0.42
+            assert d_pre["file_config"]["sleep"]["escalation_retries"] == 2
+            assert d_pre["file_config"]["compression"]["preset"] == "detailed_k3"
+
+            # 2. Initialize profile, then update via unified sync_runtime=True -> kv_state updates immediately!
+            assert (
+                client.post("/api/v1/profile/init", headers=hdrs, json={}).status_code
+                == 200
+            )
+            r_post = client.put(
+                "/api/v1/config/file",
+                headers=hdrs,
+                json={
+                    "sync_runtime": True,
+                    "projection": {
+                        "max_history_tokens": 16000,
+                        "max_l0_tokens": 600,
+                        "total_dynamic_token_budget": 2400,
+                        "max_pending_fallback_tokens": 500,
+                        "projection_mode": "gradient",
+                    },
+                    "compression": {"preset": "compact_k3"},
+                },
+            )
+            assert r_post.status_code == 200, r_post.text
+            d_post = r_post.json()
+            rt = d_post["runtime_settings"]["values"]
+            assert rt["max_history_tokens"] == 16000
+            assert rt["max_l0_tokens"] == 600
+            assert rt["total_dynamic_token_budget"] == 2400
+            assert rt["max_pending_fallback_tokens"] == 500
+            assert rt["projection_mode"] == "gradient"
+            assert rt["compression_profile"] == "compact_k3"
+
+            # Non-bool sync_runtime -> 400
+            r_bad = client.put(
+                "/api/v1/config/file",
+                headers=hdrs,
+                json={"sync_runtime": "yes"},
+            )
+            assert r_bad.status_code == 400
+
+            # Corrupted kv_state value must NOT break sync_runtime=False TOML save or leave ctx stale!
+            import sqlite3
+
+            conn = sqlite3.connect(str(data_dir / "memory.db"))
+            try:
+                conn.execute(
+                    "UPDATE kv_state SET value = 'not_an_int' WHERE key = 'setting.max_history_tokens'"
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+            r_resilient = client.put(
+                "/api/v1/config/file",
+                headers=hdrs,
+                json={"retrieval": {"tau_gate": 0.44}},
+            )
+            assert r_resilient.status_code == 200
+            assert r_resilient.json()["file_config"]["retrieval"]["tau_gate"] == 0.44
+            assert r_resilient.json()["runtime_settings"] is None
+            assert srv.ctx.get_config().retrieval.tau_gate == 0.44
+
+

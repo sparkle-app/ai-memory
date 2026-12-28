@@ -33,6 +33,7 @@ from ai_memory.config import (
 )
 from ai_memory.core.locks import DataDirLock
 from ai_memory.errors import (
+    AIMemoryError,
     ConfigError,
     LLMError,
     SnapshotError,
@@ -62,6 +63,7 @@ _ALLOWED_CONFIG_TOP_KEYS: frozenset[str] = frozenset(
         "forgetting",
         "compression",
         "sleep",
+        "sync_runtime",
     }
 )
 
@@ -458,6 +460,10 @@ def handle_put_config_file(ctx: UIContext, body: Any) -> dict[str, Any]:
     if unknown_top:
         raise ConfigError(f"Unknown top-level config keys: {unknown_top}")
 
+    raw_sync_runtime = body.get("sync_runtime", False)
+    if not isinstance(raw_sync_runtime, bool):
+        raise ValidationError("sync_runtime must be a boolean")
+
     with ctx.jobs.acquire_sync("config_file_save"):
         current = ctx.get_config()
 
@@ -524,14 +530,73 @@ def handle_put_config_file(ctx: UIContext, body: Any) -> dict[str, Any]:
             sleep=new_sleep,
         )
 
-        backup_path = save_config_toml(ctx.config_path, new_cfg, create_backup=True)
-        ctx.set_config(new_cfg)
+        runtime_payload: dict[str, Any] | None = None
+        if raw_sync_runtime and _is_initialized_profile(current):
+            runtime_updates = _runtime_defaults_from_file(new_cfg)
+            validated_runtime = {
+                k: validate_runtime_setting(k, v)
+                for k, v in runtime_updates.items()
+            }
+            with DataDirLock(
+                new_cfg.data_dir,
+                op_name="config_set",
+                timeout_sec=new_cfg.sleep.lock_timeout_sec,
+            ):
+                with SQLiteStore(new_cfg.data_dir, analyzer=ctx.analyzer) as store:
+                    snaps = GitSnapshotStore(new_cfg.snapshots_dir)
+                    snaps.ensure_initialized()
+                    recover_interrupted_sleep_runs(
+                        store, snaps, forgetting_cfg=new_cfg.forgetting
+                    )
+                    # Stage all 6 kv_state writes inside one BEGIN IMMEDIATE transaction;
+                    # write ai-memory.toml before commit so a TOML save error rolls back SQLite cleanly.
+                    toml_saved = False
+                    try:
+                        with store.write_transaction() as conn:
+                            now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+                            for key, val in validated_runtime.items():
+                                conn.execute(
+                                    """
+                                    INSERT INTO kv_state (key, value, updated_at)
+                                    VALUES (?, ?, ?)
+                                    ON CONFLICT(key) DO UPDATE SET
+                                        value = excluded.value,
+                                        updated_at = excluded.updated_at
+                                    """,
+                                    (f"setting.{key}", str(val), now_iso),
+                                )
+                            backup_path = save_config_toml(
+                                ctx.config_path, new_cfg, create_backup=True
+                            )
+                            toml_saved = True
+                    except sqlite3.Error as exc:
+                        if toml_saved:
+                            ctx.set_config(new_cfg)
+                        raise StorageError(
+                            f"Failed to synchronize runtime settings into memory.db: {exc}"
+                        ) from exc
+                    ctx.set_config(new_cfg)
+                    runtime_payload = _read_runtime_settings_payload(store, new_cfg)
+        else:
+            backup_path = save_config_toml(ctx.config_path, new_cfg, create_backup=True)
+            ctx.set_config(new_cfg)
+            try:
+                if _is_initialized_profile(new_cfg):
+                    settings, overrides = read_ui_runtime_settings_readonly(
+                        new_cfg.db_path, new_cfg
+                    )
+                    runtime_payload = _format_runtime_settings_payload(
+                        settings, overrides, new_cfg
+                    )
+            except AIMemoryError:
+                runtime_payload = None
 
     return {
         "ok": True,
         "config_path": str(ctx.config_path),
         "backup_path": str(backup_path) if backup_path is not None else None,
         "file_config": _serialize_file_config(new_cfg),
+        "runtime_settings": runtime_payload,
         "warnings": _endpoint_warnings(new_cfg),
     }
 
@@ -567,8 +632,7 @@ def handle_patch_config_runtime(ctx: UIContext, body: Any) -> dict[str, Any]:
                 recover_interrupted_sleep_runs(
                     store, snaps, forgetting_cfg=cfg.forgetting
                 )
-                for key, val in validated.items():
-                    store.set_runtime_setting(key, val)
+                store.set_runtime_settings_batch(validated)
                 runtime_payload = _read_runtime_settings_payload(store, cfg)
 
     return {

@@ -44,6 +44,7 @@ from ai_memory.ui.handlers.chat_sleep import (
 )
 from ai_memory.ui.handlers.eval import (
     handle_eval_checkpoint_node_get,
+    handle_eval_checkpoint_previews_get,
     handle_eval_checkpoints_build_start,
     handle_eval_compare,
     handle_eval_run_get,
@@ -991,6 +992,23 @@ class _UIRequestHandler(BaseHTTPRequestHandler):
                         self._send_json(
                             200,
                             handle_eval_sweep_get(ctx, suite_id, sweep_id),
+                            head_only=head_only,
+                        )
+                        return
+                    if (
+                        method in ("GET", "HEAD")
+                        and len(segs) == 5
+                        and segs[1] == "checkpoints"
+                        and segs[4] == "previews"
+                    ):
+                        fp = unquote(segs[2])
+                        case_id = unquote(segs[3])
+                        query = parse_qs(parsed.query, keep_blank_values=True)
+                        self._send_json(
+                            200,
+                            handle_eval_checkpoint_previews_get(
+                                ctx, suite_id, fp, case_id, query
+                            ),
                             head_only=head_only,
                         )
                         return

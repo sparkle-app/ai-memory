@@ -6,9 +6,10 @@ import re
 from collections.abc import Mapping
 from typing import Any
 
-from ai_memory.config import CompressionConfig
+from ai_memory.config import CompressionConfig, ForgettingConfig, RetrievalConfig
 from ai_memory.core.locks import DataDirLock
 from ai_memory.core.models import Conflict, Edge, Node, NodeActivation, RollbackPlan, SleepRun, Trigger
+from ai_memory.core.retrieval import _edge_effective_weight, _reverse_dir_factor
 from ai_memory.errors import (
     EntityNotFoundError,
     InvalidSnapshotRefError,
@@ -86,8 +87,13 @@ def _trigger_to_dict(t: Trigger) -> dict[str, Any]:
     }
 
 
-def _edge_to_dict(e: Edge) -> dict[str, Any]:
-    return {
+def _edge_to_dict(
+    e: Edge,
+    *,
+    effective_weight: float | None = None,
+    is_cross_cluster: bool = False,
+) -> dict[str, Any]:
+    out = {
         "src_id": e.src_id,
         "dst_id": e.dst_id,
         "relation_type": e.relation_type,
@@ -101,7 +107,11 @@ def _edge_to_dict(e: Edge) -> dict[str, Any]:
         "last_co_activated_seq": e.last_co_activated_seq,
         "created_at": e.created_at,
         "updated_at": e.updated_at,
+        "is_cross_cluster": is_cross_cluster,
     }
+    if effective_weight is not None:
+        out["effective_weight"] = round(float(effective_weight), 4)
+    return out
 
 
 def _activation_to_dict(a: NodeActivation) -> dict[str, Any]:
@@ -428,16 +438,92 @@ def handle_nodes_list(
 
 
 def serialize_ui_node_detail(
-    detail: Mapping[str, Any], *, read_only: bool = False
+    detail: Mapping[str, Any],
+    *,
+    read_only: bool = False,
+    retrieval_cfg: RetrievalConfig | None = None,
+    forgetting_cfg: ForgettingConfig | None = None,
 ) -> dict[str, Any]:
     """Serialize read_ui_node_detail_readonly output for NodeDrawer (live or checkpoint)."""
+    rcfg = retrieval_cfg or RetrievalConfig()
+    fcfg = forgetting_cfg or ForgettingConfig()
+    node: Node = detail["node"]
+    outgoing: list[Edge] = list(detail["outgoing_edges"])
+    incoming: list[Edge] = list(detail["incoming_edges"])
+    neighbor_nodes: Mapping[str, Mapping[str, Any]] = detail["neighbor_nodes"]
+
+    def _clean_cluster(val: Any) -> str | None:
+        if isinstance(val, str):
+            s = val.strip()
+            return s or None
+        return None
+
+    node_cluster = _clean_cluster(node.cluster_id)
+
+    # Mirror compute_bridge_node_ids (§5.1, §5.3): active node with active edges
+    # to active neighbors in >= 2 distinct non-empty clusters.
+    neighbor_clusters: set[str] = set()
+    deg_traversable = 0
+    if node.status == "active":
+        for e in outgoing:
+            if e.status != "active":
+                continue
+            nb = neighbor_nodes.get(e.dst_id)
+            if nb and nb.get("status") == "active":
+                deg_traversable += 1
+                nc = _clean_cluster(nb.get("cluster_id"))
+                if nc is not None:
+                    neighbor_clusters.add(nc)
+        for e in incoming:
+            if e.status != "active":
+                continue
+            nb = neighbor_nodes.get(e.src_id)
+            if nb and nb.get("status") == "active":
+                if _reverse_dir_factor(e.relation_type, rcfg) > 0.0:
+                    deg_traversable += 1
+                nc = _clean_cluster(nb.get("cluster_id"))
+                if nc is not None:
+                    neighbor_clusters.add(nc)
+    is_bridge = node.status == "active" and len(neighbor_clusters) >= 2
+
+    def _serialize_edge_with_weight(e: Edge, *, is_reverse: bool) -> dict[str, Any]:
+        other_id = e.src_id if is_reverse else e.dst_id
+        other_nb = neighbor_nodes.get(other_id)
+        other_cluster = _clean_cluster(other_nb.get("cluster_id")) if other_nb else None
+        is_cross = bool(
+            node_cluster is not None
+            and other_cluster is not None
+            and node_cluster != other_cluster
+        )
+        eff_w = _edge_effective_weight(
+            e,
+            cur_activation_count=node.activation_count,
+            deg_traversable=max(1, deg_traversable),
+            is_reverse=is_reverse,
+            cfg=rcfg,
+        )
+        return _edge_to_dict(
+            e,
+            effective_weight=eff_w,
+            is_cross_cluster=is_cross,
+        )
+
+    node_dict = _node_to_dict(node)
+    node_dict["is_bridge"] = is_bridge
+
     payload: dict[str, Any] = {
         "ok": True,
-        "node": _node_to_dict(detail["node"]),
+        "node": node_dict,
+        "graph_meta": {
+            "is_bridge": is_bridge,
+            "b_evict": fcfg.b_evict,
+            "d_a_bridge_bonus": fcfg.d_a_bridge_bonus,
+            "deg_traversable": deg_traversable,
+        },
         "triggers": [_trigger_to_dict(t) for t in detail["triggers"]],
         "sources": detail["sources"],
-        "outgoing_edges": [_edge_to_dict(e) for e in detail["outgoing_edges"]],
-        "incoming_edges": [_edge_to_dict(e) for e in detail["incoming_edges"]],
+        "outgoing_edges": [_serialize_edge_with_weight(e, is_reverse=False) for e in outgoing],
+        "incoming_edges": [_serialize_edge_with_weight(e, is_reverse=True) for e in incoming],
         "neighbor_nodes": detail["neighbor_nodes"],
         "activations": [_activation_to_dict(a) for a in detail["activations"]],
     }
@@ -454,7 +540,11 @@ def handle_node_get(ctx: UIContext, node_id: str) -> dict[str, Any]:
     if detail is None:
         raise EntityNotFoundError(f"Node not found: {nid!r}")
 
-    return serialize_ui_node_detail(detail)
+    return serialize_ui_node_detail(
+        detail,
+        retrieval_cfg=cfg.retrieval,
+        forgetting_cfg=cfg.forgetting,
+    )
 
 
 def handle_node_restore(

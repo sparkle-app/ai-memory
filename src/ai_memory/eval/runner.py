@@ -34,7 +34,12 @@ from ai_memory.core.retrieval import (
     evaluate_channels_and_gate,
     retrieve_pending_fallback,
 )
-from ai_memory.errors import EntityNotFoundError, StorageError, ValidationError
+from ai_memory.errors import (
+    EntityNotFoundError,
+    StorageError,
+    UnsupportedSchemaVersionError,
+    ValidationError,
+)
 from ai_memory.eval.checkpoints import (
     DEFAULT_FORGETTING_INTERVAL_TURNS,
     _build_global_stream,
@@ -63,6 +68,7 @@ from ai_memory.eval.scoring import (
 )
 from ai_memory.pipelines.turn import TurnPipeline, _pack_history_events
 from ai_memory.storage.git_snapshots import GitSnapshotStore
+from ai_memory.storage.migrations import CURRENT_SCHEMA_VERSION, get_schema_version
 from ai_memory.storage.sqlite_store import (
     SQLiteStore,
     _row_to_edge,
@@ -792,17 +798,6 @@ def _evaluate_one_case_readonly(
         if case.reference_aftermath is not None
         else None
     )
-    if solver_answer is not None:
-        scored["solver"] = {
-            "answer": solver_answer,
-            "expanded_node_ids": list(solver_expanded_ids),
-            "deterministic_outcome": scored["solver_outcome"],
-            "heuristic_flags": list(scored["solver_heuristic_flags"]),
-            "heuristic_note": (
-                "MISS_SOLVER_IGNORED_MEMORY и FP_HALLUCINATION являются эвристиками — "
-                "проверяйте ответ Solver глазами рядом с reference_aftermath."
-            ),
-        }
 
     return scored, l0_candidates_cnt
 
@@ -1051,10 +1046,8 @@ def run_eval(
             profile=prof,
             case_results=profile_results[prof],
             l0_candidates_total=l0_cand_max[prof],
+            cancelled=cancelled,
         )
-        if cancelled:
-            psum["partial"] = True
-            psum["composite_score"] = None
         profile_summaries[prof] = psum
 
     release = collect_release_metadata()
@@ -1149,3 +1142,77 @@ def read_checkpoint_node_detail(
             f"Node {node_id!r} not found in checkpoint {safe_fp}/{safe_case}"
         )
     return detail
+
+
+def read_checkpoint_node_previews(
+    suite_dir: Path,
+    *,
+    fingerprint: str,
+    case_id: str,
+    node_ids: Sequence[str],
+) -> dict[str, dict[str, Any]]:
+    """Strictly read-only batch preview of node titles/summaries from `cp_<case_id>.db`."""
+    safe_fp = validate_eval_id(fingerprint, field_name="fingerprint")
+    safe_case = validate_eval_id(case_id, field_name="case_id")
+    cp_path = resolve_within(
+        suite_dir,
+        Path("checkpoints") / safe_fp / f"cp_{safe_case}.db",
+        field_name="checkpoint_file",
+    )
+    if not cp_path.is_file():
+        raise EntityNotFoundError(
+            f"Checkpoint DB not found for {safe_fp}/{safe_case}: {cp_path.name}"
+        )
+
+    cleaned_ids: list[str] = []
+    seen: set[str] = set()
+    for raw_id in node_ids:
+        nid = validate_eval_id(str(raw_id), field_name="node_id")
+        if nid not in seen:
+            seen.add(nid)
+            cleaned_ids.append(nid)
+    if not cleaned_ids:
+        return {}
+    if len(cleaned_ids) > 100:
+        raise ValidationError("At most 100 node_ids may be requested per preview call")
+
+    conn = open_readonly_connection(cp_path)
+    try:
+        ver = get_schema_version(conn)
+        if ver > CURRENT_SCHEMA_VERSION:
+            raise UnsupportedSchemaVersionError(ver, CURRENT_SCHEMA_VERSION)
+        ph = ",".join("?" for _ in cleaned_ids)
+        rows = conn.execute(
+            f"""
+            SELECT node_id, title, node_type, trust_tier, status, l0_status,
+                   n2_summary, n1_full, beacon
+            FROM nodes
+            WHERE node_id IN ({ph})
+            """,
+            cleaned_ids,
+        ).fetchall()
+        previews: dict[str, dict[str, Any]] = {}
+        for r in rows:
+            n1_full = str(r["n1_full"] or "")
+            previews[str(r["node_id"])] = {
+                "node_id": str(r["node_id"]),
+                "title": str(r["title"] or ""),
+                "node_type": str(r["node_type"] or ""),
+                "trust_tier": str(r["trust_tier"] or ""),
+                "status": str(r["status"] or ""),
+                "l0_status": str(r["l0_status"] or ""),
+                "beacon": str(r["beacon"] or ""),
+                "n2_summary": str(r["n2_summary"] or ""),
+                "n1_preview": (
+                    n1_full[:280] + ("…" if len(n1_full) > 280 else "")
+                ),
+            }
+        return previews
+    except (StorageError, ValidationError, UnsupportedSchemaVersionError):
+        raise
+    except sqlite3.Error as exc:
+        raise StorageError(
+            f"Failed reading node previews from {cp_path.name}: {exc}"
+        ) from exc
+    finally:
+        conn.close()

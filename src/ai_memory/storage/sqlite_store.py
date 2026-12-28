@@ -1107,7 +1107,7 @@ def read_ui_node_detail_readonly(
         if neighbor_ids:
             ph = ",".join("?" for _ in neighbor_ids)
             for nr in conn.execute(
-                f"SELECT node_id, title, trust_tier, node_type, status, l0_status FROM nodes WHERE node_id IN ({ph})",
+                f"SELECT node_id, title, trust_tier, node_type, status, l0_status, cluster_id FROM nodes WHERE node_id IN ({ph})",
                 neighbor_ids,
             ).fetchall():
                 neighbor_nodes[str(nr["node_id"])] = {
@@ -1117,6 +1117,7 @@ def read_ui_node_detail_readonly(
                     "node_type": str(nr["node_type"]),
                     "status": str(nr["status"]),
                     "l0_status": str(nr["l0_status"]),
+                    "cluster_id": nr["cluster_id"],
                 }
 
         activations = [
@@ -1840,6 +1841,33 @@ class SQLiteStore:
         """Validate and persist a runtime setting under kv_state('setting.<key>')."""
         validated = validate_runtime_setting(key, value)
         self.set_kv(f"setting.{key}", str(validated))
+        return validated
+
+    def set_runtime_settings_batch(
+        self, updates: Mapping[str, int | str]
+    ) -> dict[str, int | str]:
+        """Validate and persist multiple runtime settings atomically in one transaction."""
+        validated: dict[str, int | str] = {
+            k: validate_runtime_setting(k, v) for k, v in updates.items()
+        }
+        if not validated:
+            return {}
+        now = _utc_now_iso()
+        try:
+            with self.write_transaction() as conn:
+                for key, val in validated.items():
+                    conn.execute(
+                        """
+                        INSERT INTO kv_state (key, value, updated_at)
+                        VALUES (?, ?, ?)
+                        ON CONFLICT(key) DO UPDATE SET
+                            value = excluded.value,
+                            updated_at = excluded.updated_at
+                        """,
+                        (f"setting.{key}", str(val), now),
+                    )
+        except sqlite3.Error as exc:
+            raise StorageError(f"Failed to batch-update runtime settings: {exc}") from exc
         return validated
 
     def get_profile_summary(self) -> dict[str, Any]:

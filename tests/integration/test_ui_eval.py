@@ -836,3 +836,199 @@ def test_eval_fail_fast_missing_external_checkpoint_and_runtime_settings_propaga
             assert run_doc["config_snapshot"]["projection"]["max_history_tokens"] == 2048
 
 
+def test_step41_eval_previews_thresholds_and_legacy_solver_enrichment(
+    tmp_path: Path,
+) -> None:
+    """Verify lazy checkpoint /previews endpoint, retrieval_thresholds, and legacy +Solver enrichment via HTTP."""
+    profile_dir = tmp_path / "prof_s41"
+    profile_dir.mkdir()
+    bench_root = tmp_path / "benchmarks"
+    seeded = _seed_synthetic_suite(bench_root)
+
+    # Seed a legacy +Solver run without solver_summary in runs/
+    legacy_run_id = "20261228-120000_legacy-solver"
+    legacy_doc = {
+        "schema_version": 1,
+        "run_id": legacy_run_id,
+        "created_at": "2026-12-28T12:00:00Z",
+        "suite_id": seeded["suite_id"],
+        "dataset_version": "v1",
+        "label": "legacy-solver",
+        "note": "",
+        "mode": "retrieval_and_solver",
+        "profiles": ["memory_only"],
+        "cancelled": False,
+        "duration_sec": 12.5,
+        "release": {"release_key": "v0.1.0-dev", "git_dirty": False},
+        "checkpoint_fingerprint": seeded["old_fp"],
+        "config_snapshot": {
+            "retrieval": {
+                "tau_gate": 0.42,
+                "seed_min_score": 0.33,
+                "tau_pending": 0.51,
+            }
+        },
+        "profile_summaries": {
+            "memory_only": {
+                "profile": "memory_only",
+                "cases_evaluated": 2,
+                "composite_score": 50.0,
+                "partial": False,
+                "l0_candidates_total": 0,
+                "buckets": {
+                    "recall-long": {
+                        "count": 1,
+                        "pass_prompt_rate": 0.0,
+                        "pass_expandable_rate": 1.0,
+                        "l1_recalled_rate": 1.0,
+                        "mean_delivery_score": 0.6,
+                        "mean_fact_coverage_direct": 0.0,
+                        "mean_fact_coverage_expandable": 1.0,
+                        "mean_snr": 0.5,
+                        "mean_injected_tokens": 100.0,
+                    },
+                    "absent": {
+                        "count": 1,
+                        "zero_inject_rate": 1.0,
+                        "soft_noise_count": 0,
+                        "false_inject_count": 0,
+                        "mean_noise_tokens": 0.0,
+                    },
+                },
+                "outcome_counts": {"HIT_BEACON_EXPANDABLE": 1, "TN_CLEAN_ZERO_INJECT": 1},
+                "failure_counts": {},
+            }
+        },
+        "profile_results": {
+            "memory_only": [
+                {
+                    "case_id": "r01_sqlite_wal",
+                    "title": "Выбор режима SQLite WAL",
+                    "category": "recall",
+                    "absent_subtype": None,
+                    "bucket": "recall-long",
+                    "outcome": "HIT_BEACON_EXPANDABLE",
+                    "l1_failure_reason": None,
+                    "pass_prompt": False,
+                    "pass_expandable": True,
+                    "clean_tn": None,
+                    "delivery_score": 0.6,
+                    "fact_coverage_direct": 0.0,
+                    "fact_coverage_expandable": 1.0,
+                    "fact_matches_direct": [False, False],
+                    "fact_matches_expandable": [True, True],
+                    "provenance_matched": True,
+                    "beacon_has_cue": True,
+                    "n2_detail_truncated": False,
+                    "l1_also_recalled": True,
+                    "in_history_window": False,
+                    "snr": 0.5,
+                    "injected_tokens": 100,
+                    "gate_passed": True,
+                    "gate_score": 0.71,
+                    "matched_target_node_ids": [seeded["node_id"]],
+                    "required_facts": [["sqlite"], ["wal"]],
+                    "trace": {"recalled_memory_xml": "", "pending_fallback_xml": ""},
+                    "solver": {
+                        "answer": "Мы выбрали хранение данных в SQLite WAL режиме.",
+                        "expanded_node_ids": [seeded["node_id"]],
+                        "deterministic_outcome": None,
+                        "heuristic_flags": [],
+                    },
+                },
+                {
+                    "case_id": "a01_mars",
+                    "title": "Марс",
+                    "category": "absent",
+                    "absent_subtype": "natural_absent",
+                    "bucket": "absent",
+                    "outcome": "TN_CLEAN_ZERO_INJECT",
+                    "l1_failure_reason": None,
+                    "pass_prompt": True,
+                    "pass_expandable": True,
+                    "clean_tn": True,
+                    "delivery_score": 1.0,
+                    "fact_coverage_direct": None,
+                    "fact_coverage_expandable": None,
+                    "fact_matches_direct": [],
+                    "fact_matches_expandable": [],
+                    "provenance_matched": False,
+                    "snr": 1.0,
+                    "injected_tokens": 0,
+                    "gate_passed": False,
+                    "gate_score": 0.12,
+                    "matched_target_node_ids": [],
+                    "required_facts": [],
+                    "trace": {"recalled_memory_xml": "", "pending_fallback_xml": ""},
+                    "solver": {
+                        "answer": "В памяти нет упоминаний про Марс.",
+                        "expanded_node_ids": [],
+                        "deterministic_outcome": None,
+                        "heuristic_flags": [],
+                    },
+                },
+            ]
+        },
+    }
+    (seeded["suite_dir"] / "runs" / f"{legacy_run_id}.json").write_text(
+        json.dumps(legacy_doc, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+
+    cfg = MemoryConfig(data_dir=profile_dir)
+    with AIMemoryUIServer(
+        cfg,
+        config_path=profile_dir / "ai-memory.toml",
+        benchmarks_dir=bench_root,
+        port=0,
+    ) as server:
+        with httpx.Client(base_url=server.url, timeout=10.0) as client:
+            # 1. GET /runs enriches legacy +Solver run summary on the fly
+            runs = client.get(f"/api/v1/eval/suites/{seeded['suite_id']}/runs").json()["runs"]
+            leg_item = next(r for r in runs if r["run_id"] == legacy_run_id)
+            assert "solver_summary" in leg_item["profile_summaries"]["memory_only"]
+            assert leg_item["profile_summaries"]["memory_only"]["solver_summary"]["answer_pass_rate"] == 1.0
+
+            # 2. GET /runs/{id} returns retrieval_thresholds and enriched solver_summary
+            r_get = client.get(
+                f"/api/v1/eval/suites/{seeded['suite_id']}/runs/{legacy_run_id}"
+            )
+            assert r_get.status_code == 200
+            d_get = r_get.json()
+            assert d_get["retrieval_thresholds"] == {
+                "tau_gate": 0.42,
+                "seed_min_score": 0.33,
+                "tau_pending": 0.51,
+            }
+            assert d_get["run"]["profile_summaries"]["memory_only"]["solver_summary"]["rescued_by_expand_count"] == 1
+
+            # 3. Lazy /previews endpoint (GET + HEAD + validation)
+            prev_url = (
+                f"/api/v1/eval/suites/{seeded['suite_id']}/checkpoints/"
+                f"{seeded['old_fp']}/r01_sqlite_wal/previews"
+            )
+            r_prev = client.get(prev_url, params={"ids": seeded["node_id"]})
+            assert r_prev.status_code == 200
+            previews = r_prev.json()["previews"]
+            assert seeded["node_id"] in previews
+            assert previews[seeded["node_id"]]["title"]
+            assert "n1_preview" in previews[seeded["node_id"]]
+
+            r_head = client.head(prev_url, params={"ids": seeded["node_id"]})
+            assert r_head.status_code == 200
+            assert r_head.content == b""
+
+            # Missing/empty ids -> 400; >100 ids -> 400; missing checkpoint -> 404
+            assert client.get(prev_url).status_code == 400
+            assert client.get(prev_url, params={"ids": ""}).status_code == 400
+            many_ids = ",".join(f"n_{i}" for i in range(105))
+            assert client.get(prev_url, params={"ids": many_ids}).status_code == 400
+            assert (
+                client.get(
+                    f"/api/v1/eval/suites/{seeded['suite_id']}/checkpoints/{seeded['old_fp']}/missing_case/previews",
+                    params={"ids": seeded["node_id"]},
+                ).status_code
+                == 404
+            )
+
+
+
