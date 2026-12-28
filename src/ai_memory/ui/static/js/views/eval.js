@@ -279,6 +279,7 @@ export class EvalView {
     this.benchmarksDir = "";
     this.profileInitialized = false;
     this.llmStatus = null;
+    this.maxHistoryTokens = null;
 
     this.suites = [];
     this.selectedSuiteId = "";
@@ -301,6 +302,9 @@ export class EvalView {
     this.searchQuery = "";
 
     this.activeJob = null;
+    this.lastJobError = null;
+    this._dismissedErrorJobId = "";
+    this._errCopyTimer = null;
     this.submittingRun = false;
     this.submittingCp = false;
     this.cancellingJob = false;
@@ -315,6 +319,54 @@ export class EvalView {
   }
 
   _bindEvents() {
+    const errCloseBtn = document.getElementById("eval-job-error-close");
+    if (errCloseBtn) {
+      errCloseBtn.addEventListener("click", () => {
+        if (this.lastJobError && this.lastJobError.jobId) {
+          this._dismissedErrorJobId = this.lastJobError.jobId;
+        }
+        this._clearJobError();
+      });
+    }
+    const errCopyBtn = document.getElementById("eval-job-error-copy");
+    if (errCopyBtn) {
+      errCopyBtn.addEventListener("click", async () => {
+        const text = (this.lastJobError && this.lastJobError.message) || "";
+        if (!text) return;
+        let ok = false;
+        if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+          try {
+            await navigator.clipboard.writeText(text);
+            ok = true;
+          } catch (_) {
+            ok = false;
+          }
+        }
+        if (!ok) {
+          try {
+            const ta = document.createElement("textarea");
+            ta.value = text;
+            ta.setAttribute("readonly", "");
+            ta.className = "sr-only";
+            document.body.append(ta);
+            ta.select();
+            ok = Boolean(document.execCommand("copy"));
+            ta.remove();
+          } catch (_) {
+            ok = false;
+          }
+        }
+        errCopyBtn.textContent = ok ? "Скопировано" : "Не удалось";
+        if (this._errCopyTimer !== null) {
+          window.clearTimeout(this._errCopyTimer);
+        }
+        this._errCopyTimer = window.setTimeout(() => {
+          errCopyBtn.textContent = "Копировать";
+          this._errCopyTimer = null;
+        }, 1500);
+      });
+    }
+
     document.getElementById("eval-suite-select").addEventListener("change", (e) => {
       this.selectedSuiteId = e.target.value;
       this.baseRunId = "";
@@ -492,6 +544,15 @@ export class EvalView {
     if (!configPayload) return;
     this.profileInitialized = Boolean(configPayload.initialized);
     const fc = configPayload.file_config || {};
+    const rtVals =
+      (configPayload.runtime_settings && configPayload.runtime_settings.values) || null;
+    const rawMaxHist =
+      rtVals && typeof rtVals.max_history_tokens === "number"
+        ? rtVals.max_history_tokens
+        : fc.projection && typeof fc.projection.max_history_tokens === "number"
+          ? fc.projection.max_history_tokens
+          : null;
+    this.maxHistoryTokens = rawMaxHist;
     const solver = fc.solver_llm || {};
     const arch = fc.archivist_llm || {};
     this.llmStatus = {
@@ -1832,6 +1893,36 @@ export class EvalView {
       cpNote.textContent = "Чекпоинт совпадает с текущими настройками Archivist.";
     }
 
+    const extChk = document.getElementById("eval-run-include-external");
+    const extHint = document.getElementById("eval-run-ext-hint");
+    const extCount = Number(
+      (suite && suite.category_counts && suite.category_counts.external) || 0
+    );
+    if (extChk) {
+      if (extCount === 0) {
+        extChk.checked = false;
+        extChk.disabled = true;
+        if (extHint) {
+          extHint.textContent = "В этом наборе нет external-кейсов.";
+          extHint.hidden = false;
+        }
+      } else if (needCp && chosenCpObj && !chosenCpObj.include_external) {
+        extChk.checked = false;
+        extChk.disabled = true;
+        if (extHint) {
+          extHint.textContent =
+            "Выбранный чекпоинт собран без external-кейсов — пересоберите на вкладке «Чекпоинты» с этой опцией.";
+          extHint.hidden = false;
+        }
+      } else {
+        extChk.disabled = false;
+        if (extHint) {
+          extHint.textContent = "";
+          extHint.hidden = true;
+        }
+      }
+    }
+
     const solverInfo = (this.llmStatus && this.llmStatus.solver) || null;
     const solverConfigured = Boolean(solverInfo && solverInfo.configured);
     let runBlockReason = "";
@@ -1840,7 +1931,13 @@ export class EvalView {
       solverLine.hidden = false;
       if (solverConfigured) {
         const ext = solverInfo.is_loopback ? "" : " · внешний HTTPS";
-        solverLine.textContent = `Solver: ${solverInfo.model} · ${solverInfo.base_url}${ext}`;
+        const histInfo =
+          runProf === "memory_only"
+            ? " · без истории (0 ток.)"
+            : typeof this.maxHistoryTokens === "number"
+              ? ` · история ≤ ${formatInt(this.maxHistoryTokens)} ток.`
+              : "";
+        solverLine.textContent = `Solver: ${solverInfo.model} · ${solverInfo.base_url}${histInfo}${ext}`;
         solverLine.classList.toggle("is-warn", !solverInfo.is_loopback);
       } else {
         solverLine.textContent = "Solver не настроен (укажите Base URL и модель в «Настройках»).";
@@ -2099,8 +2196,70 @@ export class EvalView {
     cancelBtn.textContent = job.cancel_requested ? "Останавливаем…" : "Остановить";
   }
 
+  _renderJobError() {
+    const box = document.getElementById("eval-job-error");
+    const titleEl = document.getElementById("eval-job-error-title");
+    const textEl = document.getElementById("eval-job-error-text");
+    if (!box || !titleEl || !textEl) return;
+    if (!this.lastJobError || !this.lastJobError.message) {
+      box.hidden = true;
+      textEl.textContent = "";
+      return;
+    }
+    const kindLabel =
+      this.lastJobError.kind === "eval_build_checkpoints"
+        ? "Ошибка сборки чекпоинтов"
+        : "Ошибка оценки бенчмарка";
+    const dt = this.lastJobError.finishedAt ? ` · ${formatDateTime(this.lastJobError.finishedAt)}` : "";
+    titleEl.textContent = `${kindLabel}${dt}`;
+    textEl.textContent = this.lastJobError.message;
+    box.hidden = false;
+  }
+
+  _setJobError(job, fallbackMessage) {
+    const msg = (job && job.error && job.error.message) || fallbackMessage;
+    const jobId = (job && job.job_id) || "";
+    this.lastJobError = {
+      jobId,
+      kind: (job && job.kind) || "eval_run",
+      finishedAt: (job && job.finished_at) || "",
+      message: String(msg || fallbackMessage),
+    };
+    this._renderJobError();
+  }
+
+  _clearJobError() {
+    if (this._errCopyTimer !== null) {
+      window.clearTimeout(this._errCopyTimer);
+      this._errCopyTimer = null;
+    }
+    const errCopyBtn = document.getElementById("eval-job-error-copy");
+    if (errCopyBtn) errCopyBtn.textContent = "Копировать";
+    this.lastJobError = null;
+    this._renderJobError();
+  }
+
+  syncRecentJobs(recentJobs) {
+    if (!Array.isArray(recentJobs) || this.activeJob) return;
+    const latestEval = recentJobs.find(
+      (j) => j && (j.kind === "eval_run" || j.kind === "eval_build_checkpoints")
+    );
+    if (!latestEval) return;
+    if (latestEval.status === "failed") {
+      if (latestEval.job_id && latestEval.job_id === this._dismissedErrorJobId) {
+        return;
+      }
+      this._setJobError(latestEval, "Сбой фоновой задачи бенчмарка");
+    } else if (latestEval.status === "completed") {
+      this._clearJobError();
+    }
+  }
+
   onJobUpdate(job) {
     this.activeJob = job && job.status === "running" ? job : null;
+    if (this.activeJob && (this.activeJob.kind === "eval_run" || this.activeJob.kind === "eval_build_checkpoints")) {
+      this._clearJobError();
+    }
     this._renderProgressStrip();
     this._syncLaunchPopover();
   }
@@ -2149,6 +2308,7 @@ export class EvalView {
         this.onToast("Оценка остановлена — существующие прогоны не затронуты", "warn");
       } else if (job.status === "failed") {
         const msg = (job.error && job.error.message) || "Сбой оценки бенчмарка";
+        this._setJobError(job, "Сбой оценки бенчмарка");
         this.onToast(msg, "error");
       }
       return;
@@ -2165,6 +2325,7 @@ export class EvalView {
         this.onToast("Сборка чекпоинтов остановлена — прогресс сохранён для resume", "warn");
       } else if (job.status === "failed") {
         const msg = (job.error && job.error.message) || "Сбой сборки чекпоинтов";
+        this._setJobError(job, "Сбой сборки чекпоинтов");
         this.onToast(msg, "error");
       }
       if (this.loaded) {

@@ -10,7 +10,7 @@ from __future__ import annotations
 import json
 import threading
 from collections.abc import Mapping
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Any
 
@@ -42,6 +42,7 @@ from ai_memory.eval.runner import (
 )
 from ai_memory.eval.scoring import compare_runs
 from ai_memory.eval.sweep import list_sweeps, load_sweep
+from ai_memory.storage.sqlite_store import read_ui_runtime_settings_readonly
 from ai_memory.ui.handlers.chat_sleep import _make_job_error_sanitizer
 from ai_memory.ui.handlers.review import serialize_ui_node_detail
 from ai_memory.ui.handlers.system import _is_initialized_profile
@@ -197,6 +198,27 @@ def _safe_profile_initialized(cfg: MemoryConfig) -> bool:
         return _is_initialized_profile(cfg)
     except StorageError:
         return False
+
+
+def _with_profile_runtime_settings(cfg: MemoryConfig) -> MemoryConfig:
+    """Merge read-only `kv_state` runtime projection settings from initialized `my_profile`."""
+    if not _safe_profile_initialized(cfg):
+        return cfg
+    try:
+        settings, _overrides = read_ui_runtime_settings_readonly(cfg.db_path, cfg)
+    except AIMemoryError:
+        return cfg
+    return replace(
+        cfg,
+        projection=replace(
+            cfg.projection,
+            max_history_tokens=settings.max_history_tokens,
+            max_l0_tokens=settings.max_l0_tokens,
+            total_dynamic_token_budget=settings.total_dynamic_token_budget,
+            max_pending_fallback_tokens=settings.max_pending_fallback_tokens,
+            projection_mode=settings.projection_mode,
+        ),
+    )
 
 
 def _load_run_json(suite_dir: Path, run_id: str, *, field_name: str = "run_id") -> dict[str, Any]:
@@ -519,9 +541,41 @@ def handle_eval_run_start(
             raise ValidationError(
                 f"Checkpoints for fingerprint {checkpoint_fp!r} are incomplete"
             )
+        if cases_filter is not None:
+            wanted_set = set(cases_filter)
+            needed_cases = [c for c in dataset.cases if c.case_id in wanted_set]
+        else:
+            needed_cases = [
+                c
+                for c in dataset.cases
+                if c.category != "external" or include_external
+            ]
+        missing_cases = [
+            c
+            for c in needed_cases
+            if not resolve_within(
+                cp_dir, f"cp_{c.case_id}.db", field_name="checkpoint_file"
+            ).is_file()
+        ]
+        if missing_cases:
+            sample = ", ".join(c.case_id for c in missing_cases[:5])
+            extra = (
+                f" (+{len(missing_cases) - 5} more)"
+                if len(missing_cases) > 5
+                else ""
+            )
+            has_missing_ext = any(c.category == "external" for c in missing_cases)
+            hint = (
+                "Rebuild checkpoints with include_external=true or disable external cases."
+                if has_missing_ext
+                else "Rebuild checkpoints for this fingerprint."
+            )
+            raise ValidationError(
+                f"Checkpoint {checkpoint_fp[:12]} is missing file(s) for case(s): {sample}{extra}. {hint}"
+            )
 
     def _worker(ctrl: JobController) -> dict[str, Any]:
-        run_cfg = ctx.get_config()
+        run_cfg = _with_profile_runtime_settings(ctx.get_config())
         solver = (
             ctx.llm_client_factory(run_cfg.solver_llm)
             if raw_mode == "retrieval_and_solver"

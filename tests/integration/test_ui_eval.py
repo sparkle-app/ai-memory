@@ -711,3 +711,128 @@ def test_list_suites_skips_malformed_checkpoint_manifest_and_invalid_fp_dir(
             fps = [c["fingerprint"] for c in suites[0]["checkpoints"]]
             assert fps == [seeded["old_fp"]]
 
+
+def test_eval_fail_fast_missing_external_checkpoint_and_runtime_settings_propagation(
+    tmp_path: Path,
+) -> None:
+    """Verify: (1) missing external cp_*.db fails fast BEFORE any LLM call; (2) kv_state max_history_tokens propagates to eval_run."""
+    from ai_memory.eval.dataset import load_dataset
+    from ai_memory.eval.runner import run_eval
+    from ai_memory.errors import ValidationError
+    from ai_memory.nlp.analyzer import RuEnTextAnalyzer
+
+    profile_dir = tmp_path / "profile_init"
+    profile_dir.mkdir()
+    bench_root = tmp_path / "benchmarks"
+    seeded = _seed_synthetic_suite(bench_root)
+
+    # Add an `external` case to dataset.json WITHOUT creating cp_e01_ext.db in old_fp
+    ds_path = seeded["suite_dir"] / "dataset.json"
+    ds_obj = json.loads(ds_path.read_text(encoding="utf-8"))
+    ds_obj["cases"].append(
+        {
+            "case_id": "e01_ext",
+            "category": "external",
+            "title": "Внешний кейс без чекпоинта",
+            "source_id": "s1",
+            "cut_msg_index": 4,
+            "query_prompt": "Как дела сегодня?",
+            "evidence_refs": [],
+            "required_facts": [],
+        }
+    )
+    ds_path.write_text(json.dumps(ds_obj, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    # 1a. Direct run_eval(..., mode='retrieval_and_solver', include_external=True) must fail fast with 0 LLM calls
+    solver_calls = {"count": 0}
+
+    class _CountingSolver:
+        def chat_with_tools(self, messages, tools=None):
+            solver_calls["count"] += 1
+            raise AssertionError("Solver must NOT be called when a checkpoint file is missing")
+
+        def close(self) -> None:
+            pass
+
+    cfg = MemoryConfig(
+        data_dir=profile_dir,
+        solver_llm=LLMProfileConfig(
+            base_url="http://127.0.0.1:1235/v1",
+            model="stub-solver",
+            api_key="",
+        ),
+    )
+    ds_loaded = load_dataset(seeded["suite_dir"])
+    try:
+        run_eval(
+            suite_dir=seeded["suite_dir"],
+            dataset=ds_loaded,
+            config=cfg,
+            analyzer=RuEnTextAnalyzer(),
+            profile="memory_only",
+            mode="retrieval_and_solver",
+            solver_llm=_CountingSolver(),  # type: ignore[arg-type]
+            include_external=True,
+            checkpoint_fp=seeded["old_fp"],
+            save_to_runs=False,
+        )
+        raise AssertionError("Expected ValidationError for missing cp_e01_ext.db")
+    except ValidationError as exc:
+        assert "e01_ext" in str(exc)
+    assert solver_calls["count"] == 0
+
+    with AIMemoryUIServer(
+        cfg,
+        config_path=profile_dir / "ai-memory.toml",
+        benchmarks_dir=bench_root,
+        port=0,
+    ) as server:
+        with httpx.Client(base_url=server.url, timeout=15.0) as client:
+            hdrs = _headers(server)
+
+            # 1b. HTTP POST /run with include_external=True on old_fp must fail synchronously with 400 (no 202 job)
+            r_miss = client.post(
+                f"/api/v1/eval/suites/{seeded['suite_id']}/run",
+                headers=hdrs,
+                json={
+                    "profile": "memory_only",
+                    "mode": "retrieval_only",
+                    "checkpoint_fp": seeded["old_fp"],
+                    "include_external": True,
+                },
+            )
+            assert r_miss.status_code == 400
+            assert "e01_ext" in r_miss.json()["message"]
+
+            # 2. Initialize profile, update runtime max_history_tokens in kv_state (NOT ai-memory.toml),
+            #    and verify eval_run uses the updated max_history_tokens=2048.
+            r_init = client.post("/api/v1/profile/init", headers=hdrs, json={})
+            assert r_init.status_code == 200
+            r_rt = client.patch(
+                "/api/v1/config/runtime",
+                headers=hdrs,
+                json={"updates": {"max_history_tokens": 2048}},
+            )
+            assert r_rt.status_code == 200
+
+            r_run = client.post(
+                f"/api/v1/eval/suites/{seeded['suite_id']}/run",
+                headers=hdrs,
+                json={
+                    "profile": "realistic_post_sleep",
+                    "mode": "retrieval_only",
+                    "checkpoint_fp": seeded["old_fp"],
+                    "include_external": False,
+                    "label": "rt-hist-2048",
+                },
+            )
+            assert r_run.status_code == 202
+            job = _poll_job(client, r_run.json()["job_id"])
+            assert job["status"] == "completed", job
+            new_run_id = job["result"]["run_id"]
+            run_doc = client.get(
+                f"/api/v1/eval/suites/{seeded['suite_id']}/runs/{new_run_id}"
+            ).json()["run"]
+            assert run_doc["config_snapshot"]["projection"]["max_history_tokens"] == 2048
+
+

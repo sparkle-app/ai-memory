@@ -695,6 +695,25 @@ def _evaluate_one_case_readonly(
                 shutil.copy2(db_path, tmp_db)
 
             with SQLiteStore(tmp_data, analyzer=analyzer) as tmp_store:
+                # Mirror effective config.projection into the isolated temp copy so
+                # TurnPipeline matches the read-only pass (ignoring any stale kv_state in cp_*.db).
+                tmp_store.set_runtime_setting(
+                    "max_history_tokens", tmp_cfg.projection.max_history_tokens
+                )
+                tmp_store.set_runtime_setting(
+                    "max_l0_tokens", tmp_cfg.projection.max_l0_tokens
+                )
+                tmp_store.set_runtime_setting(
+                    "total_dynamic_token_budget",
+                    tmp_cfg.projection.total_dynamic_token_budget,
+                )
+                tmp_store.set_runtime_setting(
+                    "max_pending_fallback_tokens",
+                    tmp_cfg.projection.max_pending_fallback_tokens,
+                )
+                tmp_store.set_runtime_setting(
+                    "projection_mode", tmp_cfg.projection.projection_mode
+                )
                 tmp_snaps = GitSnapshotStore(tmp_cfg.snapshots_dir)
                 tmp_snaps.ensure_initialized(initial_state=tmp_store.export_l1_snapshot())
                 tp = TurnPipeline(
@@ -913,6 +932,38 @@ def run_eval(
                 else:  # realistic_post_sleep
                     bucket = "recall-long" if is_long else "recall-short"
                     plan_items.append((prof, case, bucket))
+
+    # Pre-flight fail-fast check: verify every required cp_<case_id>.db exists
+    # BEFORE running case #1 (never waste minutes of LLM calls only to fail at the end).
+    if need_post_sleep:
+        assert fp_dir is not None
+        missing_cases: list[EvalCase] = []
+        checked_ids: set[str] = set()
+        for prof, case, _bucket in plan_items:
+            if prof == "blind_spot_pending" or case.case_id in checked_ids:
+                continue
+            checked_ids.add(case.case_id)
+            cp_path = resolve_within(
+                fp_dir, f"cp_{case.case_id}.db", field_name="checkpoint_file"
+            )
+            if not cp_path.is_file():
+                missing_cases.append(case)
+        if missing_cases:
+            sample = ", ".join(c.case_id for c in missing_cases[:5])
+            extra = (
+                f" (+{len(missing_cases) - 5} more)"
+                if len(missing_cases) > 5
+                else ""
+            )
+            has_missing_ext = any(c.category == "external" for c in missing_cases)
+            hint = (
+                "Rebuild checkpoints (pass --include-external if evaluating external cases)."
+                if has_missing_ext
+                else "Rebuild checkpoints for this fingerprint."
+            )
+            raise ValidationError(
+                f"Checkpoint missing in {fp_dir.name} for case(s): {sample}{extra}. {hint}"
+            )
 
     t_start = time.perf_counter()
     total_items = len(plan_items)

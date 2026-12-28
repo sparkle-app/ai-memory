@@ -850,6 +850,7 @@
                     <input id="eval-run-include-external" type="checkbox">
                     <label for="eval-run-include-external">Включить external-кейсы</label>
                   </div>
+                  <span id="eval-run-ext-hint" class="field-hint" hidden></span>
 
                   <p id="eval-run-disabled-hint" class="field-hint eval-disabled-hint" hidden></p>
 
@@ -942,6 +943,17 @@
               <path d="M10 8V11.3M10 13.8V14" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
             </svg>
             <span id="eval-compare-warn-text"></span>
+          </div>
+
+          <div id="eval-job-error" class="inline-notice notice-danger eval-job-error" hidden role="alert">
+            <div class="eval-job-error-copy">
+              <strong id="eval-job-error-title" class="eval-job-error-title">Ошибка выполнения бенчмарка</strong>
+              <pre id="eval-job-error-text" class="eval-job-error-text"></pre>
+            </div>
+            <div class="eval-job-error-actions">
+              <button id="eval-job-error-copy" type="button" class="btn btn-secondary btn-xs">Копировать</button>
+              <button id="eval-job-error-close" type="button" class="btn btn-secondary btn-xs">ОК</button>
+            </div>
           </div>
 
           <div id="eval-progress-strip" class="sleep-progress-strip eval-progress-strip" hidden>
@@ -1527,8 +1539,14 @@
   </dialog>
 
   <div id="status-toast" class="status-toast" popover="manual" role="status" aria-live="polite">
-    <span id="status-toast-icon" class="toast-dot" aria-hidden="true"></span>
-    <span id="status-toast-text"></span>
+    <div class="status-toast-row">
+      <span id="status-toast-icon" class="toast-dot" aria-hidden="true"></span>
+      <span id="status-toast-text" class="status-toast-text"></span>
+    </div>
+    <div id="status-toast-actions" class="status-toast-actions" hidden>
+      <button id="status-toast-copy" type="button" class="btn btn-secondary btn-xs">Копировать</button>
+      <button id="status-toast-ok" type="button" class="btn btn-secondary btn-xs">ОК</button>
+    </div>
   </div>
 
   <script type="module" src="/static/js/app.js"></script>

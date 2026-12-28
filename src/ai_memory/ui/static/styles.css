@@ -698,6 +698,12 @@ textarea[aria-invalid="true"] {
   margin-block-start: 0.0625rem;
 }
 
+.notice-danger {
+  background-color: var(--danger-soft);
+  border: 1px solid color-mix(in oklab, var(--danger) 45%, var(--border-subtle));
+  color: var(--ink-primary);
+}
+
 .probe-result {
   padding: 0.625rem 0.75rem;
   border-radius: var(--radius-inner);
@@ -825,6 +831,12 @@ textarea[aria-invalid="true"] {
   min-block-size: 2rem;
   padding: 0.25rem 0.6875rem;
   font-size: 0.8125rem;
+}
+
+.btn-xs {
+  min-block-size: 1.75rem;
+  padding: 0.1875rem 0.5625rem;
+  font-size: 0.78125rem;
 }
 
 .footer-action-group {
@@ -1559,33 +1571,64 @@ dialog::backdrop {
   inset-inline-end: 1.25rem;
   margin: 0;
   z-index: 40;
-  max-inline-size: 26rem;
-  padding: 0.625rem 0.9375rem;
+  max-inline-size: min(34rem, calc(100dvw - 2.5rem));
+  padding: 0.6875rem 0.9375rem;
   border-radius: var(--radius-inner);
   border: 1px solid var(--border-subtle);
   background-color: var(--bg-surface);
   color: var(--ink-primary);
   font-size: 0.84375rem;
-  box-shadow: 0 6px 20px rgb(0 0 0 / 0.12);
+  box-shadow: 0 12px 30px rgb(0 0 0 / 0.18);
 }
 
 .status-toast:popover-open,
 .status-toast.is-fallback-open {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.5rem;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 0.5625rem;
 }
 
 .status-toast:not(:popover-open):not(.is-fallback-open) {
   display: none;
 }
 
+.status-toast-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.5rem;
+  min-inline-size: 0;
+}
+
+.status-toast-text {
+  user-select: text;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  line-height: 1.45;
+  max-block-size: 14rem;
+  overflow-y: auto;
+  scrollbar-width: thin;
+  scrollbar-color: var(--scrollbar-thumb) transparent;
+}
+
+.status-toast-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 0.4375rem;
+}
+
 .toast-dot {
   inline-size: 0.5rem;
   block-size: 0.5rem;
+  margin-block-start: 0.375rem;
   border-radius: 50%;
   background-color: var(--ok);
   flex-shrink: 0;
+}
+
+.status-toast.is-error {
+  border-color: color-mix(in oklab, var(--danger) 55%, var(--border-subtle));
 }
 
 .status-toast.is-error .toast-dot {
@@ -3289,6 +3332,49 @@ dialog::backdrop {
   border-radius: 0;
   padding: 0.125rem 0 0.125rem 0.625rem;
   color: var(--ink-secondary);
+}
+
+.eval-job-error {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 0.75rem;
+  padding: 0.6875rem 0.875rem;
+  border-radius: var(--radius-inner);
+}
+
+.eval-job-error-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  min-inline-size: 0;
+  flex: 1;
+}
+
+.eval-job-error-title {
+  font-size: 0.8125rem;
+  font-weight: 620;
+  color: var(--danger);
+}
+
+.eval-job-error-text {
+  margin: 0;
+  font-family: var(--font-mono);
+  font-size: 0.78125rem;
+  line-height: 1.45;
+  color: var(--ink-primary);
+  user-select: text;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-block-size: 12rem;
+  overflow-y: auto;
+}
+
+.eval-job-error-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.375rem;
+  flex-shrink: 0;
 }
 
 .eval-run-popover {

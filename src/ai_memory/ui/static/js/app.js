@@ -35,35 +35,36 @@ const VIEW_TITLES = {
 const POLL_INTERVAL_MS = 1000;
 
 let toastTimer = null;
+let toastCopyTimer = null;
+let toastCurrentMessage = "";
+let toastControlsBound = false;
+const openModalStack = [];
 
-function pathBasename(fullPath) {
-  const parts = String(fullPath || "")
-    .split(/[\\/]+/)
-    .filter(Boolean);
-  return parts.length ? parts[parts.length - 1] : fullPath;
-}
-
-function hideToast() {
-  const toast = document.getElementById("status-toast");
-  if (!toast) return;
-  toast.classList.remove("is-fallback-open");
-  if (typeof toast.hidePopover === "function") {
-    try {
-      toast.hidePopover();
-    } catch (_) {
-      // Already closed
+function getTopOpenModalDialog() {
+  for (let i = openModalStack.length - 1; i >= 0; i -= 1) {
+    const dlg = openModalStack[i];
+    if (dlg && dlg.isConnected && dlg.open && dlg.matches(":modal")) {
+      return dlg;
     }
+    openModalStack.splice(i, 1);
   }
+  const openDialogs = Array.from(document.querySelectorAll("dialog[open]")).filter((d) =>
+    d.matches(":modal")
+  );
+  return openDialogs.length ? openDialogs[openDialogs.length - 1] : null;
 }
 
-function showToast(message, kind = "ok") {
-  const toast = document.getElementById("status-toast");
-  const textEl = document.getElementById("status-toast-text");
-  toast.classList.remove("is-error", "is-warn");
-  if (kind === "error") toast.classList.add("is-error");
-  if (kind === "warn") toast.classList.add("is-warn");
-  textEl.textContent = message;
+function isToastVisible(toast) {
+  if (!toast) return false;
+  try {
+    if (toast.matches(":popover-open")) return true;
+  } catch (_) {
+    // Fallback below
+  }
+  return toast.classList.contains("is-fallback-open");
+}
 
+function openToastElement(toast) {
   if (typeof toast.showPopover === "function") {
     try {
       toast.hidePopover();
@@ -78,14 +79,180 @@ function showToast(message, kind = "ok") {
   } else {
     toast.classList.add("is-fallback-open");
   }
+}
+
+function syncToastHost({ reopenIfVisible = false } = {}) {
+  const toast = document.getElementById("status-toast");
+  if (!toast) return;
+  const host = getTopOpenModalDialog() || document.body;
+  if (toast.parentElement === host) return;
+  const wasVisible = isToastVisible(toast);
+  if (wasVisible) {
+    hideToast();
+  }
+  host.append(toast);
+  if (reopenIfVisible && wasVisible) {
+    openToastElement(toast);
+  }
+}
+
+async function copyTextToClipboard(text) {
+  const value = String(text || "");
+  if (!value) return false;
+  if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+    try {
+      await navigator.clipboard.writeText(value);
+      return true;
+    } catch (_) {
+      // Fallback below
+    }
+  }
+  try {
+    const host = getTopOpenModalDialog() || document.body;
+    const ta = document.createElement("textarea");
+    ta.value = value;
+    ta.setAttribute("readonly", "");
+    ta.className = "sr-only";
+    host.append(ta);
+    ta.select();
+    const ok = document.execCommand("copy");
+    ta.remove();
+    return Boolean(ok);
+  } catch (_) {
+    return false;
+  }
+}
+
+function bindToastControls() {
+  if (toastControlsBound) return;
+  toastControlsBound = true;
+  const toastEl = document.getElementById("status-toast");
+  const okBtn = document.getElementById("status-toast-ok");
+  const copyBtn = document.getElementById("status-toast-copy");
+  if (toastEl) {
+    toastEl.addEventListener("pointerdown", (e) => e.stopPropagation());
+    toastEl.addEventListener("pointerup", (e) => e.stopPropagation());
+  }
+  if (okBtn) {
+    okBtn.addEventListener("click", () => {
+      if (toastTimer !== null) {
+        window.clearTimeout(toastTimer);
+        toastTimer = null;
+      }
+      hideToast();
+    });
+  }
+  if (copyBtn) {
+    copyBtn.addEventListener("click", async () => {
+      const ok = await copyTextToClipboard(toastCurrentMessage);
+      copyBtn.textContent = ok ? "Скопировано" : "Не удалось";
+      if (toastCopyTimer !== null) {
+        window.clearTimeout(toastCopyTimer);
+      }
+      toastCopyTimer = window.setTimeout(() => {
+        copyBtn.textContent = "Копировать";
+        toastCopyTimer = null;
+      }, 1500);
+    });
+  }
+
+  // Keep #status-toast inside the topmost open modal <dialog> so showModal() never makes it inert
+  const onDialogAttrChange = (dlg) => {
+    const idx = openModalStack.indexOf(dlg);
+    if (dlg.open && dlg.matches(":modal")) {
+      if (idx >= 0) openModalStack.splice(idx, 1);
+      openModalStack.push(dlg);
+    } else if (idx >= 0) {
+      openModalStack.splice(idx, 1);
+    }
+    syncToastHost({ reopenIfVisible: true });
+  };
+
+  if (typeof MutationObserver === "function") {
+    const obs = new MutationObserver((records) => {
+      for (const rec of records) {
+        if (rec.target instanceof HTMLDialogElement) {
+          onDialogAttrChange(rec.target);
+        }
+      }
+    });
+    for (const dlg of document.querySelectorAll("dialog")) {
+      obs.observe(dlg, { attributes: true, attributeFilter: ["open"] });
+      dlg.addEventListener("close", () => onDialogAttrChange(dlg));
+    }
+  }
+}
+
+function pathBasename(fullPath) {
+  const parts = String(fullPath || "")
+    .split(/[\\/]+/)
+    .filter(Boolean);
+  return parts.length ? parts[parts.length - 1] : fullPath;
+}
+
+function hideToast() {
+  const toast = document.getElementById("status-toast");
+  if (!toast) return;
+  if (toastCopyTimer !== null) {
+    window.clearTimeout(toastCopyTimer);
+    toastCopyTimer = null;
+  }
+  const copyBtn = document.getElementById("status-toast-copy");
+  if (copyBtn) copyBtn.textContent = "Копировать";
+  toast.classList.remove("is-fallback-open");
+  if (typeof toast.hidePopover === "function") {
+    try {
+      toast.hidePopover();
+    } catch (_) {
+      // Already closed
+    }
+  }
+}
+
+function showToast(message, kind = "ok") {
+  bindToastControls();
+  const toast = document.getElementById("status-toast");
+  const textEl = document.getElementById("status-toast-text");
+  const actionsEl = document.getElementById("status-toast-actions");
+  const copyBtn = document.getElementById("status-toast-copy");
+  toastCurrentMessage = String(message || "");
+
+  if (toastCopyTimer !== null) {
+    window.clearTimeout(toastCopyTimer);
+    toastCopyTimer = null;
+  }
+
+  toast.classList.remove("is-error", "is-warn");
+  if (kind === "error") toast.classList.add("is-error");
+  if (kind === "warn") toast.classList.add("is-warn");
+  toast.setAttribute("role", kind === "error" ? "alert" : "status");
+  toast.setAttribute("aria-live", kind === "error" ? "assertive" : "polite");
+  textEl.textContent = toastCurrentMessage;
+
+  if (actionsEl) {
+    const showActions = kind === "error" || kind === "warn";
+    actionsEl.hidden = !showActions;
+  }
+  if (copyBtn) {
+    copyBtn.hidden = kind !== "error";
+    copyBtn.textContent = "Копировать";
+  }
+
+  syncToastHost({ reopenIfVisible: false });
+  openToastElement(toast);
 
   if (toastTimer !== null) {
     window.clearTimeout(toastTimer);
-  }
-  toastTimer = window.setTimeout(() => {
-    hideToast();
     toastTimer = null;
-  }, 4500);
+  }
+  // Errors remain on screen until the user explicitly dismisses them ("ОК")
+  if (kind !== "error") {
+    const delayMs = kind === "warn" ? 9000 : 4500;
+    toastTimer = window.setTimeout(() => {
+      hideToast();
+      toastTimer = null;
+    }, delayMs);
+  }
 }
 
 function readStoredTheme() {
@@ -487,6 +654,9 @@ async function bootstrap() {
       lastActiveJob = null;
       renderHeaderJobBadge(null, activeView);
     }
+    if (jobsPayload && Array.isArray(jobsPayload.recent_jobs)) {
+      evalView.syncRecentJobs(jobsPayload.recent_jobs);
+    }
 
     if (activeView === "backup-import") {
       await backupImportView.ensureVerifyLoaded();
@@ -549,6 +719,11 @@ async function bootstrap() {
     onRuntimeSettingsChanged: () => {
       chatView.invalidateContext();
       reviewView.invalidateAll();
+      getConfig()
+        .then((cfgPayload) => evalView.syncConfig(cfgPayload))
+        .catch(() => {
+          // Best-effort sync
+        });
     },
   });
 
@@ -604,6 +779,7 @@ async function bootstrap() {
   document.getElementById("init-profile-btn").addEventListener("click", handleInitProfile);
 
   applyView(activeView, { updateHash: false });
+  bindToastControls();
 
   try {
     await refreshInitial();
