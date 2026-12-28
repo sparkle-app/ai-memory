@@ -42,6 +42,17 @@ from ai_memory.ui.handlers.chat_sleep import (
     handle_sleep_start,
     handle_trace_get,
 )
+from ai_memory.ui.handlers.eval import (
+    handle_eval_checkpoint_node_get,
+    handle_eval_checkpoints_build_start,
+    handle_eval_compare,
+    handle_eval_run_get,
+    handle_eval_run_start,
+    handle_eval_runs_list,
+    handle_eval_suites_list,
+    handle_eval_sweep_get,
+    handle_eval_sweeps_list,
+)
 from ai_memory.ui.handlers.profile_import import (
     MAX_ATTACH_UPLOAD_BYTES,
     MAX_IMPORT_UPLOAD_BYTES,
@@ -914,6 +925,117 @@ class _UIRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(200, handle_rollback_execute(ctx, body))
                 return
 
+            # Step 3: Personal Replay Benchmark (/api/v1/eval/...)
+            if method in ("GET", "HEAD") and path == "/api/v1/eval/suites":
+                self._send_json(
+                    200, handle_eval_suites_list(ctx), head_only=head_only
+                )
+                return
+            if path.startswith("/api/v1/eval/suites/"):
+                raw_rest = path[len("/api/v1/eval/suites/") :]
+                segs = raw_rest.split("/")
+                if all(segs):
+                    suite_id = unquote(segs[0])
+                    if (
+                        method in ("GET", "HEAD")
+                        and len(segs) == 2
+                        and segs[1] == "runs"
+                    ):
+                        self._send_json(
+                            200,
+                            handle_eval_runs_list(ctx, suite_id),
+                            head_only=head_only,
+                        )
+                        return
+                    if (
+                        method in ("GET", "HEAD")
+                        and len(segs) == 3
+                        and segs[1] == "runs"
+                    ):
+                        run_id = unquote(segs[2])
+                        self._send_json(
+                            200,
+                            handle_eval_run_get(ctx, suite_id, run_id),
+                            head_only=head_only,
+                        )
+                        return
+                    if (
+                        method in ("GET", "HEAD")
+                        and len(segs) == 2
+                        and segs[1] == "compare"
+                    ):
+                        query = parse_qs(parsed.query, keep_blank_values=True)
+                        self._send_json(
+                            200,
+                            handle_eval_compare(ctx, suite_id, query),
+                            head_only=head_only,
+                        )
+                        return
+                    if (
+                        method in ("GET", "HEAD")
+                        and len(segs) == 2
+                        and segs[1] == "sweeps"
+                    ):
+                        self._send_json(
+                            200,
+                            handle_eval_sweeps_list(ctx, suite_id),
+                            head_only=head_only,
+                        )
+                        return
+                    if (
+                        method in ("GET", "HEAD")
+                        and len(segs) == 3
+                        and segs[1] == "sweeps"
+                    ):
+                        sweep_id = unquote(segs[2])
+                        self._send_json(
+                            200,
+                            handle_eval_sweep_get(ctx, suite_id, sweep_id),
+                            head_only=head_only,
+                        )
+                        return
+                    if (
+                        method in ("GET", "HEAD")
+                        and len(segs) == 6
+                        and segs[1] == "checkpoints"
+                        and segs[4] == "nodes"
+                    ):
+                        fp = unquote(segs[2])
+                        case_id = unquote(segs[3])
+                        node_id = unquote(segs[5])
+                        self._send_json(
+                            200,
+                            handle_eval_checkpoint_node_get(
+                                ctx, suite_id, fp, case_id, node_id
+                            ),
+                            head_only=head_only,
+                        )
+                        return
+                    if (
+                        method == "POST"
+                        and len(segs) == 2
+                        and segs[1] == "run"
+                    ):
+                        body = self._read_json_body()
+                        self._send_json(
+                            202, handle_eval_run_start(ctx, suite_id, body)
+                        )
+                        return
+                    if (
+                        method == "POST"
+                        and len(segs) == 3
+                        and segs[1] == "checkpoints"
+                        and segs[2] == "build"
+                    ):
+                        body = self._read_json_body()
+                        self._send_json(
+                            202,
+                            handle_eval_checkpoints_build_start(
+                                ctx, suite_id, body
+                            ),
+                        )
+                        return
+
             if path.startswith("/api/"):
                 self._send_error_json(
                     404,
@@ -998,6 +1120,7 @@ class AIMemoryUIServer:
         config: MemoryConfig,
         *,
         config_path: Path,
+        benchmarks_dir: Path | None = None,
         host: str = "127.0.0.1",
         port: int = 8765,
         csrf_token: str | None = None,
@@ -1009,6 +1132,7 @@ class AIMemoryUIServer:
         self.ctx = UIContext(
             config,
             config_path=config_path,
+            benchmarks_dir=benchmarks_dir,
             csrf_token=csrf_token,
             llm_client_factory=llm_client_factory,
         )

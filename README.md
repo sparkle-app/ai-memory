@@ -78,14 +78,14 @@ structured_mode = "json_schema"
 
 ---
 
-## Справочник 14 команд CLI (`ai-memory`)
+## Справочник 15 команд CLI (`ai-memory`)
 
 Общие флаги для всех команд (можно указывать до или после подкоманды):
 `--data-dir <dir>` (или переменная окружения `AI_MEMORY_DATA_DIR`), `--config <path.toml|json>`, `--json`.
 
 | Команда | Назначение и основные флаги |
 | --- | --- |
-| `ui` | Локальный Web UI поверх стандартной библиотеки Python (`--host 127.0.0.1`, `--port 8765`, `--no-browser`, `--config`, `--data-dir`). |
+| `ui` | Локальный Web UI поверх стандартной библиотеки Python (`--host 127.0.0.1`, `--port 8765`, `--no-browser`, `--config`, `--data-dir`, `--benchmarks-dir`). |
 | `init` | Идемпотентная инициализация профиля (`memory.db`, `profile.json`, `snapshots/`). |
 | `chat` | Интерактивный REPL (`/sleep`, `/trace`, `/status`, `/exit`) или одиночный ход (`--message`, `--session`, `--trace`, `--no-memory`, `--projection`). |
 | `sleep` | Офлайн-консолидация (`--max-batches N`, `--force-forgetting` / `--maintenance`, `--recompress compact_k3\|default_k3\|detailed_k3`, `--dry-run`). |
@@ -99,6 +99,7 @@ structured_mode = "json_schema"
 | `config` | Динамические рантайм-настройки в `kv_state`: `show`, `set <key> <value>` (`max_history_tokens`, `max_l0_tokens`, `total_dynamic_token_budget`, `max_pending_fallback_tokens`, `projection_mode`, `compression_profile`). |
 | `profile` | Портативность профилей: `export <dest> [--overwrite] [--bundle]`, `attach <src> --data-dir <dir> [--force]`, `verify`. |
 | `bench` | Прогон 15 приёмочных сценариев `S01–S15`: `--mode deterministic\|live`, `--scenario S01,S15`, `--report <file.json>`, плюс переопределения `--base-url`, `--model`, `--read-timeout`, `--structured-mode`. |
+| `eval` | Изолированный личный replay-бенчмарк качества памяти (`list`, `cut`, `build-checkpoints`, `run`, `compare`; `--benchmarks-dir`, `--profile realistic_post_sleep\|memory_only\|blind_spot_pending\|all`, `--mode retrieval_only\|retrieval_and_solver`, `--checkpoint-fp`). |
 
 ---
 
@@ -120,11 +121,12 @@ ai-memory ui --config ./ai-memory.toml --port 8765 --no-browser
 - Запустите [`start-ui.cmd`](start-ui.cmd) (профиль по умолчанию `%LOCALAPPDATA%\ai-memory\my_profile` — вне репозитория и облачных папок синхронизации, порт `8765`; можно передать путь к другой папке профиля первым аргументом). Скрипт проверяет `HEAD /api/v1/status`, при необходимости мягко запускает `lms server start` (если `lms` в `PATH`), поднимает `ai-memory ui` в свёрнутом окне на панели задач и открывает интерфейс в отдельном изолированном окне Edge/Chrome (`--user-data-dir=%LOCALAPPDATA%\ai-memory\browser-profile --no-first-run --no-default-browser-check --disable-extensions --app=...`), отрезая сторонние расширения браузера от DOM памяти.
 - Для создания ярлыка `ai-memory.lnk` на Рабочем столе (и опционально в меню «Пуск» с флагом `-StartMenu`) выполните [`scripts/create-shortcut.ps1`](scripts/create-shortcut.ps1).
 
-В интерфейсе доступны 4 раздела:
+В интерфейсе доступны 5 разделов:
 1. **Чат** — сайдбар сессий, лента диалога, верхняя полоса состояния контекста (`История`, мягкий порог `L0`, очередь сна), фоновый `sleep` с `<progress>` и кооперативной остановкой между батчами, раскрываемый инспектор `TurnTrace`.
 2. **Ревизия** — управление закреплёнными фактами `L0` и кандидатами (с мягким порогом без автосжатия), поиск и фильтрация узлов `L1` (включая архив), универсальная карточка узла (`node_drawer`), разбор конфликтов Кольца доверия и слияний (`resolve` / `dismiss`), история `sleep_runs`, структурированный/сырой `diff` и двухшаговый неразрушающий `rollback` (`plan` → `execute` с автоматическим `manual-checkpoint-before-rollback`).
 3. **Импорт и бэкапы** — потоковый импорт `.md` / Google Docs / `.json` с обязательным read-only предпросмотром (`dry-run`), проверка целостности (`verify`), скачивание `.db` / `.zip` и восстановление (`attach --force`).
-4. **Настройки** — раздельное управление файлом `ai-memory.toml` (профили `Solver` / `Archivist`, проверка `GET /v1/models`) и живыми рантайм-лимитами в `memory.db` (`kv_state`).
+4. **Бенчмарк** — изолированный личный replay-бенчмарк поверх `%LOCALAPPDATA%\ai-memory\benchmarks` (или `--benchmarks-dir`), строго отделённый от рабочего профиля `my_profile` и Git-репозитория: A/B сравнение версий `База → Текущий`, KPI-дельты по профилям (`realistic_post_sleep`, `memory_only`, `blind_spot_pending`), свёрнутая динамика версий (`runs/`) и кривые чувствительности 1D (`sweeps/`), фоновый запуск `retrieval_only` (0 LLM, с выбором любого готового чекпоинта) / `+Solver` / сборки чекпоинтов с кооперативной отменой, инспектор кейса и read-only просмотр узлов напрямую из SQLite-чекпоинта.
+5. **Настройки** — раздельное управление файлом `ai-memory.toml` (профили `Solver` / `Archivist`, проверка `GET /v1/models`) и живыми рантайм-лимитами в `memory.db` (`kv_state`).
 
 ### Модель безопасности локального сервера
 

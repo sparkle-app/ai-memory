@@ -227,26 +227,61 @@ def list_suites(benchmarks_dir: Path) -> list[dict[str, Any]]:
                 man_path = fp_dir / "manifest.json"
                 if fp_dir.is_dir() and man_path.is_file():
                     try:
+                        fp_name = validate_eval_id(
+                            fp_dir.name, field_name="fingerprint"
+                        )
                         man = json.loads(man_path.read_text(encoding="utf-8"))
+                        if not isinstance(man, dict):
+                            continue
+                        completed_raw = man.get("completed_cases")
+                        completed_cases = (
+                            completed_raw if isinstance(completed_raw, list) else []
+                        )
+                        cases_total_raw = man.get("cases_total", 0)
+                        batches_done_raw = man.get("batches_done", 0)
+                        batches_total_raw = man.get("batches_total", 0)
+                        rel_obj = man.get("release")
+                        rel_key = (
+                            rel_obj.get("release_key")
+                            if isinstance(rel_obj, dict)
+                            else man.get("release_key")
+                        )
                         checkpoints.append(
                             {
-                                "fingerprint": fp_dir.name,
+                                "fingerprint": fp_name,
                                 "complete": bool(man.get("complete", False)),
-                                "cases_done": len(man.get("completed_cases", [])),
-                                "cases_total": int(man.get("cases_total", 0)),
-                                "batches_done": int(man.get("batches_done", 0)),
-                                "batches_total": int(man.get("batches_total", 0)),
+                                "cases_done": len(completed_cases),
+                                "cases_total": int(cases_total_raw or 0),
+                                "batches_done": int(batches_done_raw or 0),
+                                "batches_total": int(batches_total_raw or 0),
                                 "archivist_model": man.get("archivist_model"),
+                                "seq_mode": man.get("seq_mode"),
+                                "forgetting_interval_turns": man.get(
+                                    "forgetting_interval_turns"
+                                ),
+                                "include_external": bool(
+                                    man.get("include_external", False)
+                                ),
+                                "release_key": rel_key,
+                                "stopped_reason": man.get("stopped_reason"),
+                                "created_at": man.get("created_at"),
                                 "updated_at": man.get("updated_at"),
                             }
                         )
-                    except (OSError, json.JSONDecodeError):
+                    except (OSError, json.JSONDecodeError, TypeError, ValueError, ValidationError):
                         continue
 
         runs_dir = entry / "runs"
         runs_count = (
             sum(1 for f in runs_dir.iterdir() if f.is_file() and f.suffix == ".json")
             if runs_dir.is_dir()
+            else 0
+        )
+
+        sweeps_dir = entry / "sweeps"
+        sweeps_count = (
+            sum(1 for f in sweeps_dir.iterdir() if f.is_file() and f.suffix == ".json")
+            if sweeps_dir.is_dir()
             else 0
         )
 
@@ -258,6 +293,7 @@ def list_suites(benchmarks_dir: Path) -> list[dict[str, Any]]:
                 "category_counts": cat_counts,
                 "checkpoints": checkpoints,
                 "runs_count": runs_count,
+                "sweeps_count": sweeps_count,
                 "has_pending_cache": (entry / "pending_cache").is_dir()
                 and any((entry / "pending_cache").iterdir()),
             }

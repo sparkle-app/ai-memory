@@ -1863,12 +1863,14 @@ def _cmd_ui(
     stdout: TextIO,
 ) -> int:
     cfg, config_path = _resolve_ui_config_and_path(args)
+    benchmarks_dir = _resolve_eval_benchmarks_dir(args)
     host = validate_ui_host(args.host)
     port = validate_ui_port(args.port)
 
     server = AIMemoryUIServer(
         cfg,
         config_path=config_path,
+        benchmarks_dir=benchmarks_dir,
         host=host,
         port=port,
         llm_client_factory=llm_factory,
@@ -2213,13 +2215,18 @@ def build_parser() -> argparse.ArgumentParser:
         default=False,
         help="Do not automatically open the default browser",
     )
+    p_ui.add_argument(
+        "--benchmarks-dir",
+        default=None,
+        help="Isolated local benchmarks root for the Benchmark tab (default %%LOCALAPPDATA%%\\ai-memory\\benchmarks)",
+    )
 
     # 15. eval (personal replay benchmark, isolated in benchmarks_dir)
     eval_common = argparse.ArgumentParser(add_help=False)
     eval_common.add_argument(
         "--benchmarks-dir",
         default=argparse.SUPPRESS,
-        help="Isolated local benchmarks root (default %LOCALAPPDATA%\\ai-memory\\benchmarks)",
+        help="Isolated local benchmarks root (default %%LOCALAPPDATA%%\\ai-memory\\benchmarks)",
     )
 
     p_eval = sub.add_parser(

@@ -467,3 +467,91 @@ export function executeRollback({ targetSha, requeueEvents = true }) {
     requeue_events: Boolean(requeueEvents),
   });
 }
+
+// ---------------------------------------------------------------------------
+// Step 3: Personal Replay Benchmark (/api/v1/eval/...)
+// ---------------------------------------------------------------------------
+
+export function listEvalSuites({ signal } = {}) {
+  return apiRequest("GET", "/api/v1/eval/suites", undefined, { signal });
+}
+
+export function listEvalRuns(suiteId, { signal } = {}) {
+  return apiRequest(
+    "GET",
+    `/api/v1/eval/suites/${encodeURIComponent(suiteId)}/runs`,
+    undefined,
+    { signal }
+  );
+}
+
+export function getEvalRun(suiteId, runId, { signal } = {}) {
+  return apiRequest(
+    "GET",
+    `/api/v1/eval/suites/${encodeURIComponent(suiteId)}/runs/${encodeURIComponent(runId)}`,
+    undefined,
+    { signal }
+  );
+}
+
+export function compareEvalRuns(suiteId, { baseRunId, targetRunId, signal } = {}) {
+  const qs = new URLSearchParams({
+    base: baseRunId,
+    target: targetRunId,
+  });
+  return apiRequest(
+    "GET",
+    `/api/v1/eval/suites/${encodeURIComponent(suiteId)}/compare?${qs.toString()}`,
+    undefined,
+    { signal }
+  );
+}
+
+export function listEvalSweeps(suiteId, { signal } = {}) {
+  return apiRequest(
+    "GET",
+    `/api/v1/eval/suites/${encodeURIComponent(suiteId)}/sweeps`,
+    undefined,
+    { signal }
+  );
+}
+
+export function getEvalSweep(suiteId, sweepId, { signal } = {}) {
+  return apiRequest(
+    "GET",
+    `/api/v1/eval/suites/${encodeURIComponent(suiteId)}/sweeps/${encodeURIComponent(sweepId)}`,
+    undefined,
+    { signal }
+  );
+}
+
+export function getEvalCheckpointNodeDetail(
+  suiteId,
+  fingerprint,
+  caseId,
+  nodeId,
+  { signal } = {}
+) {
+  return apiRequest(
+    "GET",
+    `/api/v1/eval/suites/${encodeURIComponent(suiteId)}/checkpoints/${encodeURIComponent(fingerprint)}/${encodeURIComponent(caseId)}/nodes/${encodeURIComponent(nodeId)}`,
+    undefined,
+    { signal }
+  );
+}
+
+export function startEvalRun(suiteId, payload) {
+  return apiRequest(
+    "POST",
+    `/api/v1/eval/suites/${encodeURIComponent(suiteId)}/run`,
+    payload
+  );
+}
+
+export function startEvalCheckpointsBuild(suiteId, payload) {
+  return apiRequest(
+    "POST",
+    `/api/v1/eval/suites/${encodeURIComponent(suiteId)}/checkpoints/build`,
+    payload
+  );
+}

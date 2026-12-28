@@ -2,10 +2,18 @@
  * Application shell for ai-memory local Web UI (Stages U1-U4: navigation, theme, status, job polling, NodeDrawer).
  */
 
-import { getActiveJobs, getConfig, getJob, getStatus, initProfile } from "./api.js";
+import {
+  getActiveJobs,
+  getConfig,
+  getEvalCheckpointNodeDetail,
+  getJob,
+  getStatus,
+  initProfile,
+} from "./api.js";
 import { NodeDrawer } from "./components/node_drawer.js";
 import { BackupImportView } from "./views/backup_import.js";
 import { ChatView } from "./views/chat.js";
+import { EvalView } from "./views/eval.js";
 import { ReviewView } from "./views/review.js";
 import { SettingsView } from "./views/settings.js";
 
@@ -20,6 +28,7 @@ const VIEW_TITLES = {
   chat: "ai-memory — Чат",
   review: "ai-memory — Ревизия памяти",
   "backup-import": "ai-memory — Импорт и бэкапы",
+  eval: "ai-memory — Бенчмарк памяти",
   settings: "ai-memory — Настройки",
 };
 
@@ -125,7 +134,7 @@ function initThemeControls() {
   applyThemeChoice(readStoredTheme(), { persist: false });
 
   for (const btn of document.querySelectorAll("[data-theme-choice]")) {
-    btn.addEventListener("click", () => {
+    btn.addEventListener("click", (event) => {
       const choice = btn.getAttribute("data-theme-choice") || "system";
       applyThemeChoice(choice, { persist: true });
       const popover = document.getElementById("theme-popover");
@@ -135,6 +144,10 @@ function initThemeControls() {
         } catch (_) {
           // Already closed
         }
+      }
+      if (event.detail > 0) {
+        const trigger = document.getElementById("theme-menu-btn");
+        if (trigger) trigger.blur();
       }
     });
   }
@@ -197,18 +210,27 @@ function renderHeaderStatus(statusPayload, activeView = "chat") {
     pill.title = "";
   }
   const parts = [`Узлов: ${c.nodes_active ?? 0}`];
-  // Pending sleep queue is already displayed in the Chat topbar — avoid repeating it on Chat.
-  if (activeView !== "chat") {
+  // Pending sleep queue is already shown on Chat, and Eval keeps header compact at 1280px.
+  if (activeView !== "chat" && activeView !== "eval") {
     parts.push(`Ожидают сна: ${c.pending_events ?? 0}`);
   }
   textEl.textContent = parts.join(" · ");
 }
 
+function isEvalJobKind(kind) {
+  return kind === "eval_run" || kind === "eval_build_checkpoints";
+}
+
 function renderHeaderJobBadge(job, activeView = "chat") {
   const btn = document.getElementById("header-job-pill");
   const textEl = document.getElementById("header-job-text");
-  // On the Chat tab, live sleep progress and pending turn status are shown inline in the workspace.
-  if (!job || job.status !== "running" || activeView === "chat") {
+  if (!job || job.status !== "running") {
+    btn.hidden = true;
+    return;
+  }
+  const evalJob = isEvalJobKind(job.kind);
+  // Hide header pill when the user is already viewing the tab with inline progress.
+  if ((evalJob && activeView === "eval") || (!evalJob && activeView === "chat")) {
     btn.hidden = true;
     return;
   }
@@ -221,6 +243,12 @@ function renderHeaderJobBadge(job, activeView = "chat") {
   } else if (job.kind === "chat_turn") {
     const sec = typeof p.elapsed_sec === "number" ? ` · ${p.elapsed_sec.toFixed(0)} с` : "";
     textEl.textContent = `Ответ модели${sec}`;
+  } else if (job.kind === "eval_run") {
+    const pct = typeof p.percent === "number" ? ` · ${Math.round(p.percent)}%` : "";
+    textEl.textContent = `Бенчмарк${pct}`;
+  } else if (job.kind === "eval_build_checkpoints") {
+    const pct = typeof p.percent === "number" ? ` · ${Math.round(p.percent)}%` : "";
+    textEl.textContent = `Чекпоинты${pct}`;
   } else {
     textEl.textContent = `Выполняется: ${job.kind}`;
   }
@@ -234,6 +262,7 @@ async function bootstrap() {
   let backupImportView = null;
   let chatView = null;
   let reviewView = null;
+  let evalView = null;
   let nodeDrawer = null;
   let activeView = resolveViewFromHash();
   let lastStatusPayload = null;
@@ -286,6 +315,8 @@ async function bootstrap() {
       chatView.ensureLoaded();
     } else if (next === "review" && reviewView) {
       reviewView.ensureLoaded();
+    } else if (next === "eval" && evalView) {
+      evalView.ensureLoaded();
     }
   };
 
@@ -295,6 +326,7 @@ async function bootstrap() {
     backupImportView.syncStatus(statusPayload);
     chatView.syncStatus(statusPayload);
     reviewView.syncStatus(statusPayload);
+    evalView.syncStatus(statusPayload);
   };
 
   const refreshStatus = async () => {
@@ -311,6 +343,7 @@ async function bootstrap() {
       lastActiveJob = job;
       renderHeaderJobBadge(job, activeView);
       chatView.onJobUpdate(job);
+      evalView.onJobUpdate(job);
       return;
     }
     stopPolling();
@@ -320,6 +353,7 @@ async function bootstrap() {
 
     renderHeaderJobBadge(job, activeView);
     chatView.onJobUpdate(job);
+    evalView.onJobUpdate(job);
 
     const tick = async () => {
       if (myToken !== pollToken || !polledJobId) return;
@@ -338,6 +372,7 @@ async function bootstrap() {
           );
           try {
             await chatView.onJobFinished(null);
+            await evalView.onJobFinished(null);
           } catch (_) {
             // Keep UI unlocked
           }
@@ -357,23 +392,32 @@ async function bootstrap() {
         lastActiveJob = curJob;
         renderHeaderJobBadge(curJob, activeView);
         chatView.onJobUpdate(curJob);
+        evalView.onJobUpdate(curJob);
         pollTimer = window.setTimeout(tick, POLL_INTERVAL_MS);
         return;
       }
 
       stopPolling();
+      const finishedEvalJob = curJob && isEvalJobKind(curJob.kind);
       try {
         await chatView.onJobFinished(curJob);
       } catch (finishErr) {
         showToast(`Ошибка обновления чата: ${finishErr.message}`, "warn");
       }
       try {
-        await refreshStatus();
-      } catch (statusErr) {
-        showToast(
-          `Задача завершена, но не удалось обновить статус: ${statusErr.message}`,
-          "warn"
-        );
+        await evalView.onJobFinished(curJob);
+      } catch (evalErr) {
+        showToast(`Ошибка обновления бенчмарка: ${evalErr.message}`, "warn");
+      }
+      if (!finishedEvalJob) {
+        try {
+          await refreshStatus();
+        } catch (statusErr) {
+          showToast(
+            `Задача завершена, но не удалось обновить статус: ${statusErr.message}`,
+            "warn"
+          );
+        }
       }
       if (curJob && curJob.kind === "sleep") {
         reviewView.invalidateAll();
@@ -405,6 +449,7 @@ async function bootstrap() {
     chatView.invalidateContext();
     syncAllViewsStatus(statusPayload);
     settingsView.renderFileConfig(configPayload);
+    evalView.syncConfig(configPayload);
   };
 
   const handleProfileReplaced = async () => {
@@ -418,6 +463,7 @@ async function bootstrap() {
       configPayload.initialized,
       configPayload.runtime_settings
     );
+    evalView.syncConfig(configPayload);
     reviewView.resetForProfileChange();
     if (activeView === "review") {
       await reviewView.ensureLoaded();
@@ -433,6 +479,7 @@ async function bootstrap() {
     ]);
     syncAllViewsStatus(statusPayload);
     settingsView.renderAll(configPayload);
+    evalView.syncConfig(configPayload);
 
     if (jobsPayload && jobsPayload.active_job && jobsPayload.active_job.status === "running") {
       startPollingJob(jobsPayload.active_job);
@@ -447,6 +494,8 @@ async function bootstrap() {
       await chatView.ensureLoaded();
     } else if (activeView === "review") {
       await reviewView.ensureLoaded();
+    } else if (activeView === "eval") {
+      await evalView.ensureLoaded();
     }
   };
 
@@ -481,7 +530,16 @@ async function bootstrap() {
   });
 
   const openNodeInspector = (nodeId) => {
-    nodeDrawer.open(nodeId);
+    nodeDrawer.open(nodeId, null);
+  };
+
+  const openCheckpointNodeInspector = ({ suiteId, fingerprint, caseId, nodeId }) => {
+    nodeDrawer.open(nodeId, {
+      readOnly: true,
+      sourceLabel: `Чекпоинт ${String(fingerprint).slice(0, 8)} · ${caseId}`,
+      loader: (targetNodeId) =>
+        getEvalCheckpointNodeDetail(suiteId, fingerprint, caseId, targetNodeId),
+    });
   };
 
   settingsView = new SettingsView({
@@ -520,6 +578,12 @@ async function bootstrap() {
     },
   });
 
+  evalView = new EvalView({
+    onToast: showToast,
+    onJobStarted: startPollingJob,
+    onOpenCheckpointNode: openCheckpointNodeInspector,
+  });
+
   for (const tab of document.querySelectorAll(".nav-tab[data-view]")) {
     tab.addEventListener("click", () => {
       const target = tab.getAttribute("data-view") || "chat";
@@ -528,7 +592,9 @@ async function bootstrap() {
   }
 
   document.getElementById("header-job-pill").addEventListener("click", () => {
-    applyView("chat", { updateHash: true });
+    const targetView =
+      lastActiveJob && isEvalJobKind(lastActiveJob.kind) ? "eval" : "chat";
+    applyView(targetView, { updateHash: true });
   });
 
   window.addEventListener("hashchange", () => {

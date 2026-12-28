@@ -315,7 +315,7 @@ def list_sweeps(suite_dir: Path) -> list[dict[str, Any]]:
     for p in sorted(sweeps_dir.glob("*.json"), reverse=True):
         try:
             data = json.loads(p.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
             continue
         if not isinstance(data, dict):
             continue
@@ -340,7 +340,10 @@ def load_sweep(suite_dir: Path, sweep_id: str) -> dict[str, Any]:
     )
     if not path.is_file():
         raise EntityNotFoundError(f"Sweep report not found: {safe_id!r}")
-    data = json.loads(path.read_text(encoding="utf-8"))
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValidationError(f"Malformed sweep JSON in {path.name}: {exc}") from exc
     if not isinstance(data, dict):
         raise ValidationError(f"Malformed sweep JSON in {path.name}")
     return data

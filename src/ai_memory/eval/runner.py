@@ -1045,7 +1045,7 @@ def run_eval(
         "profile_results": profile_results,
     }
 
-    if save_to_runs:
+    if save_to_runs and not cancelled:
         runs_dir = suite_dir / "runs"
         runs_dir.mkdir(parents=True, exist_ok=True)
         run_path = resolve_within(runs_dir, f"{run_id}.json", field_name="run_file")

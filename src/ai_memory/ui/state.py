@@ -20,6 +20,7 @@ from ai_memory.errors import (
     EntityNotFoundError,
     ValidationError,
 )
+from ai_memory.eval.paths import get_default_benchmarks_dir
 from ai_memory.llm.client import OpenAICompatClient
 from ai_memory.nlp.analyzer import RuEnTextAnalyzer
 
@@ -299,6 +300,7 @@ class UIContext:
         config: MemoryConfig,
         *,
         config_path: Path,
+        benchmarks_dir: Path | None = None,
         csrf_token: str | None = None,
         llm_client_factory: UILlmFactory | None = None,
         analyzer: RuEnTextAnalyzer | None = None,
@@ -306,6 +308,11 @@ class UIContext:
         self._lock = threading.RLock()
         self._config = config
         self.config_path = Path(config_path).resolve()
+        self.benchmarks_dir = (
+            Path(benchmarks_dir)
+            if benchmarks_dir is not None
+            else get_default_benchmarks_dir()
+        ).expanduser().resolve()
         self.csrf_token = csrf_token if csrf_token is not None else secrets.token_urlsafe(32)
         self.analyzer = analyzer if analyzer is not None else RuEnTextAnalyzer()
         self.jobs = JobManager()

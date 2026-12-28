@@ -427,15 +427,11 @@ def handle_nodes_list(
     }
 
 
-def handle_node_get(ctx: UIContext, node_id: str) -> dict[str, Any]:
-    """GET /api/v1/nodes/{node_id} — read-only full node card for NodeDrawer."""
-    nid = _require_clean_id(node_id, "node_id")
-    cfg = _require_initialized_cfg(ctx)
-    detail = read_ui_node_detail_readonly(cfg.db_path, nid)
-    if detail is None:
-        raise EntityNotFoundError(f"Node not found: {nid!r}")
-
-    return {
+def serialize_ui_node_detail(
+    detail: Mapping[str, Any], *, read_only: bool = False
+) -> dict[str, Any]:
+    """Serialize read_ui_node_detail_readonly output for NodeDrawer (live or checkpoint)."""
+    payload: dict[str, Any] = {
         "ok": True,
         "node": _node_to_dict(detail["node"]),
         "triggers": [_trigger_to_dict(t) for t in detail["triggers"]],
@@ -445,6 +441,20 @@ def handle_node_get(ctx: UIContext, node_id: str) -> dict[str, Any]:
         "neighbor_nodes": detail["neighbor_nodes"],
         "activations": [_activation_to_dict(a) for a in detail["activations"]],
     }
+    if read_only:
+        payload["read_only"] = True
+    return payload
+
+
+def handle_node_get(ctx: UIContext, node_id: str) -> dict[str, Any]:
+    """GET /api/v1/nodes/{node_id} — read-only full node card for NodeDrawer."""
+    nid = _require_clean_id(node_id, "node_id")
+    cfg = _require_initialized_cfg(ctx)
+    detail = read_ui_node_detail_readonly(cfg.db_path, nid)
+    if detail is None:
+        raise EntityNotFoundError(f"Node not found: {nid!r}")
+
+    return serialize_ui_node_detail(detail)
 
 
 def handle_node_restore(

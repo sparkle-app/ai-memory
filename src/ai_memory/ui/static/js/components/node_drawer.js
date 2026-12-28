@@ -98,6 +98,7 @@ export class NodeDrawer {
     this.closeBtn = document.getElementById("node-drawer-close");
 
     this.currentNodeId = null;
+    this._sessionOpts = null;
     this._loadSeq = 0;
     this._busy = false;
 
@@ -111,21 +112,33 @@ export class NodeDrawer {
 
     this.dialog.addEventListener("close", () => {
       this.currentNodeId = null;
+      this._sessionOpts = null;
+      this.actionsEl.hidden = false;
     });
 
     // Mandatory light-dismiss fallback for browsers without <dialog closedby="any">
+    // Uses pointerdown + pointerup coordinate check (Modern Web Guidance) and stops
+    // propagation so stacked underlying dialogs remain open.
     if (!("closedBy" in HTMLDialogElement.prototype)) {
-      this.dialog.addEventListener("click", (event) => {
-        if (event.target !== this.dialog) return;
+      const outside = (event) => {
         const rect = this.dialog.getBoundingClientRect();
-        const inside =
-          rect.top <= event.clientY &&
-          event.clientY <= rect.top + rect.height &&
-          rect.left <= event.clientX &&
-          event.clientX <= rect.left + rect.width;
-        if (!inside) {
+        return (
+          event.clientX < rect.left ||
+          event.clientX > rect.right ||
+          event.clientY < rect.top ||
+          event.clientY > rect.bottom
+        );
+      };
+      let pressedOutside = false;
+      this.dialog.addEventListener("pointerdown", (event) => {
+        pressedOutside = outside(event);
+      });
+      this.dialog.addEventListener("pointerup", (event) => {
+        if (pressedOutside && outside(event)) {
+          event.stopPropagation();
           this.dialog.close();
         }
+        pressedOutside = false;
       });
     }
   }
@@ -136,27 +149,52 @@ export class NodeDrawer {
     }
   }
 
-  async open(nodeId) {
+  async open(nodeId, opts = undefined) {
     if (!nodeId) return;
+    if (opts !== undefined) {
+      this._sessionOpts = opts
+        ? {
+            readOnly: Boolean(opts.readOnly),
+            loader: typeof opts.loader === "function" ? opts.loader : null,
+            sourceLabel: opts.sourceLabel ? String(opts.sourceLabel) : null,
+          }
+        : null;
+    } else if (!this.dialog.open) {
+      this._sessionOpts = null;
+    }
+
+    const sessionOpts = this._sessionOpts;
+    const isReadOnly = Boolean(sessionOpts && sessionOpts.readOnly);
+    const loader =
+      sessionOpts && typeof sessionOpts.loader === "function"
+        ? sessionOpts.loader
+        : null;
+
     const seq = ++this._loadSeq;
     this.currentNodeId = nodeId;
 
     this.titleEl.textContent = "Загрузка узла…";
-    this.metaEl.textContent = nodeId;
+    this.metaEl.textContent = sessionOpts && sessionOpts.sourceLabel
+      ? `${nodeId} · ${sessionOpts.sourceLabel}`
+      : nodeId;
     this.actionsEl.replaceChildren();
+    this.actionsEl.hidden = isReadOnly;
     const loading = document.createElement("p");
     loading.className = "drawer-empty";
-    loading.textContent = "Чтение карточки узла из memory.db…";
+    loading.textContent = isReadOnly
+      ? "Чтение карточки узла из чекпоинта (только чтение)…"
+      : "Чтение карточки узла из memory.db…";
     this.bodyEl.replaceChildren(loading);
 
     if (!this.dialog.open) {
       this.dialog.showModal();
+      this.titleEl.focus({ preventScroll: true });
     }
 
     try {
-      const data = await getNodeDetail(nodeId);
+      const data = loader ? await loader(nodeId) : await getNodeDetail(nodeId);
       if (seq !== this._loadSeq || !this.dialog.open) return;
-      this._renderDetail(data);
+      this._renderDetail(data, isReadOnly);
     } catch (err) {
       if (seq !== this._loadSeq || !this.dialog.open) return;
       this.titleEl.textContent = "Узел недоступен";
@@ -169,6 +207,7 @@ export class NodeDrawer {
   }
 
   async _runMutation(fn, successMsg) {
+    if (this._sessionOpts && this._sessionOpts.readOnly) return;
     if (this._busy || !this.currentNodeId) return;
     this._busy = true;
     const nid = this.currentNodeId;
@@ -196,9 +235,10 @@ export class NodeDrawer {
     }
   }
 
-  _renderDetail(data) {
+  _renderDetail(data, readOnlyMode = false) {
     const n = data.node;
     const neighbors = data.neighbor_nodes || {};
+    const isReadOnly = Boolean(readOnlyMode || data.read_only || (this._sessionOpts && this._sessionOpts.readOnly));
     this.titleEl.textContent = n.title || n.node_id;
 
     const metaParts = [
@@ -212,12 +252,20 @@ export class NodeDrawer {
     if (n.is_eviction_protected) {
       metaParts.push("защищён от вытеснения");
     }
+    if (isReadOnly) {
+      metaParts.push("только для чтения");
+    }
     this.metaEl.textContent = metaParts.join(" · ");
-    this.metaEl.title = `${n.node_id} · ${TIER_TITLES[n.trust_tier] || n.trust_tier}`;
+    const sourceInfo =
+      this._sessionOpts && this._sessionOpts.sourceLabel
+        ? ` · ${this._sessionOpts.sourceLabel}`
+        : "";
+    this.metaEl.title = `${n.node_id} · ${TIER_TITLES[n.trust_tier] || n.trust_tier}${sourceInfo}`;
 
-    // Contextual action bar
+    // Contextual action bar (hidden completely in readOnly mode)
     this.actionsEl.replaceChildren();
-    if (n.status === "active") {
+    this.actionsEl.hidden = isReadOnly;
+    if (!isReadOnly && n.status === "active") {
       if (n.l0_status === "pinned") {
         const unpinBtn = document.createElement("button");
         unpinBtn.type = "button";
@@ -267,7 +315,7 @@ export class NodeDrawer {
         );
       });
       this.actionsEl.append(protBtn);
-    } else if (n.status === "archived") {
+    } else if (!isReadOnly && n.status === "archived") {
       const restoreBtn = document.createElement("button");
       restoreBtn.type = "button";
       restoreBtn.className = "btn btn-primary btn-sm";
@@ -432,42 +480,50 @@ export class NodeDrawer {
       secEdges.append(ul);
     }
 
-    // 5. ACT-R & lifecycle metrics + collapsible activations log
-    const secMetrics = addSection("Состояние и активации");
+    // 5. Collapsible technical metadata & activations log (keeps card focused on content & fits without scroll)
+    const acts = Array.isArray(data.activations) ? data.activations : [];
+    const techDet = document.createElement("details");
+    techDet.className = "inline-details inline-details-quiet";
+    const techSum = document.createElement("summary");
+    techSum.className = "inline-details-summary";
+    const techTitle = document.createElement("span");
+    techTitle.className = "inline-details-title";
+    techTitle.textContent =
+      acts.length > 0
+        ? `Технические сведения и активации (${acts.length})`
+        : "Технические сведения";
+    techSum.append(techTitle);
+
+    const techBody = document.createElement("div");
+    techBody.className = "inline-details-body drawer-compressed-stack";
+
     const dl = document.createElement("dl");
-    dl.className = "drawer-metrics-grid";
-    const addMetric = (k, v) => {
+    dl.className = "drawer-kv-list";
+    const addMetric = (k, v, mono = false) => {
       const item = document.createElement("div");
       item.className = "drawer-metric-item";
       const dt = document.createElement("dt");
       dt.textContent = k;
       const dd = document.createElement("dd");
+      if (mono) dd.className = "mono-val";
       dd.textContent = String(v);
       item.append(dt, dd);
       dl.append(item);
     };
-    addMetric("Идентификатор", n.node_id);
+    addMetric("Идентификатор", n.node_id, true);
+    if (isReadOnly && this._sessionOpts && this._sessionOpts.sourceLabel) {
+      addMetric("Источник снимка", this._sessionOpts.sourceLabel, false);
+    }
     addMetric("Активаций", n.activation_count);
     addMetric("Свежесть (ACT-R)", Number(n.decay_score || 0).toFixed(2));
     addMetric("Циклов сна", n.sleep_cycles_survived);
     addMetric("Кластер", n.cluster_id || "—");
-    addMetric("Профиль сжатия", n.compression_profile || "—");
+    addMetric("Профиль сжатия", n.compression_profile || "—", Boolean(n.compression_profile));
     addMetric("Создан (ход)", n.created_event_seq);
-    addMetric("Последнее обр.", n.last_activated_event_seq);
-    secMetrics.append(dl);
+    addMetric("Последнее обращение", n.last_activated_event_seq);
+    techBody.append(dl);
 
-    const acts = Array.isArray(data.activations) ? data.activations : [];
     if (acts.length > 0) {
-      const det = document.createElement("details");
-      det.className = "inline-details inline-details-quiet";
-      const sum = document.createElement("summary");
-      sum.className = "inline-details-summary";
-      const sumTitle = document.createElement("span");
-      sumTitle.className = "inline-details-title";
-      sumTitle.textContent = `Журнал активаций (${acts.length})`;
-      sum.append(sumTitle);
-      const body = document.createElement("div");
-      body.className = "inline-details-body";
       const ul = document.createElement("ul");
       ul.className = "drawer-list";
       for (const a of acts.slice(0, 20)) {
@@ -481,10 +537,11 @@ export class NodeDrawer {
         li.append(kind, seqEl);
         ul.append(li);
       }
-      body.append(ul);
-      det.append(sum, body);
-      secMetrics.append(det);
+      techBody.append(ul);
     }
+
+    techDet.append(techSum, techBody);
+    this.bodyEl.append(techDet);
   }
 
   _makeNodeLink(nodeId, summary) {
@@ -494,7 +551,7 @@ export class NodeDrawer {
     btn.textContent = summary ? summary.title : nodeId;
     btn.title = nodeId;
     btn.addEventListener("click", () => {
-      this.open(nodeId);
+      this.open(nodeId, this._sessionOpts || undefined);
     });
     return btn;
   }

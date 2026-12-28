@@ -32,6 +32,7 @@
             <span id="nav-conflicts-badge" class="nav-badge" hidden aria-label="Открытых конфликтов">0</span>
           </button>
           <button type="button" class="nav-tab" data-view="backup-import">Импорт и бэкапы</button>
+          <button type="button" class="nav-tab" data-view="eval">Бенчмарк</button>
           <button type="button" class="nav-tab" data-view="settings">Настройки</button>
         </nav>
       </div>
@@ -748,6 +749,344 @@
       </div>
     </section>
 
+    <section id="view-eval" class="view-section view-eval" hidden aria-labelledby="eval-page-title">
+      <div class="page-head">
+        <h1 id="eval-page-title" class="page-title">Бенчмарк памяти</h1>
+        <div id="eval-suite-meta" class="paths-meta" aria-label="Сводка набора бенчмарка"></div>
+      </div>
+
+      <div id="eval-empty-state" class="empty-state" hidden>
+        <p class="empty-state-title">Наборы бенчмарка не найдены</p>
+        <p class="empty-state-desc">
+          Создайте локальный набор в папке <code id="eval-empty-dir"></code> и выполните
+          <code>ai-memory eval cut --suite &lt;id&gt;</code>. Данные бенчмарка хранятся изолированно от рабочего профиля и репозитория.
+        </p>
+      </div>
+
+      <div id="eval-content-wrap" class="eval-content-wrap" hidden>
+        <!-- Zone 1: Version Comparison Summary & Control Surface -->
+        <article class="card eval-summary-card" aria-labelledby="eval-summary-heading">
+          <h2 id="eval-summary-heading" class="sr-only">Сводка сравнения версий</h2>
+
+          <div class="eval-toolbar">
+            <div class="eval-toolbar-left">
+              <label for="eval-suite-select" class="sr-only">Набор бенчмарка</label>
+              <select id="eval-suite-select" class="select-compact eval-suite-select" title="Набор бенчмарка"></select>
+
+              <div id="eval-profile-tabs" class="segmented" role="tablist" aria-label="Профиль оценки">
+                <button type="button" class="segmented-btn is-active" role="tab" aria-selected="true" data-eval-profile="realistic_post_sleep" title="realistic_post_sleep">Пост-сонный</button>
+                <button type="button" class="segmented-btn" role="tab" aria-selected="false" data-eval-profile="memory_only" title="memory_only">Только память</button>
+                <button type="button" class="segmented-btn" role="tab" aria-selected="false" data-eval-profile="blind_spot_pending" title="blind_spot_pending">До сна</button>
+              </div>
+            </div>
+
+            <div class="eval-toolbar-right">
+              <div class="eval-compare-pair">
+                <label for="eval-base-select" class="eval-inline-label">База</label>
+                <select id="eval-base-select" class="select-compact eval-run-select" title="Базовый прогон для A/B сравнения"></select>
+                <span class="eval-vs-sep" aria-hidden="true">→</span>
+                <label for="eval-target-select" class="eval-inline-label">Текущий</label>
+                <select id="eval-target-select" class="select-compact eval-run-select" title="Текущий прогон"></select>
+              </div>
+
+              <button
+                id="eval-run-menu-btn"
+                type="button"
+                class="btn btn-primary btn-sm"
+                popovertarget="eval-run-popover"
+              >Новый прогон</button>
+
+              <div id="eval-run-popover" popover="auto" class="popover-panel eval-run-popover">
+                <div class="popover-head">
+                  <span class="popover-title">Запуск бенчмарка</span>
+                  <button type="button" class="popover-close" popovertarget="eval-run-popover" popovertargetaction="hide" aria-label="Закрыть">×</button>
+                </div>
+
+                <div class="segmented eval-pop-tabs" role="tablist" aria-label="Режим запуска бенчмарка">
+                  <button type="button" class="segmented-btn is-active" role="tab" aria-selected="true" data-eval-pop-tab="run">Оценка</button>
+                  <button type="button" class="segmented-btn" role="tab" aria-selected="false" data-eval-pop-tab="checkpoints">Чекпоинты</button>
+                </div>
+
+                <form id="eval-run-form" class="sleep-form" novalidate data-eval-pop-panel="run">
+                  <div class="field-row field-row-2">
+                    <div class="field">
+                      <label for="eval-run-profile">Профиль</label>
+                      <select id="eval-run-profile">
+                        <option value="all">Все 3 профиля</option>
+                        <option value="realistic_post_sleep">Пост-сонный</option>
+                        <option value="memory_only">Только память</option>
+                        <option value="blind_spot_pending">До сна</option>
+                      </select>
+                    </div>
+                    <div class="field">
+                      <label for="eval-run-mode">Режим</label>
+                      <select id="eval-run-mode">
+                        <option value="retrieval_only">Ретривер (0 LLM, ~3 с)</option>
+                        <option value="retrieval_and_solver">Ретривер + Solver (LLM)</option>
+                      </select>
+                    </div>
+                  </div>
+
+                  <p id="eval-solver-llm-line" class="eval-llm-line" hidden></p>
+
+                  <div id="eval-run-cp-wrap" class="field">
+                    <label for="eval-run-checkpoint">Чекпоинт графа L1</label>
+                    <select id="eval-run-checkpoint"></select>
+                    <span id="eval-run-cp-note" class="field-hint"></span>
+                  </div>
+
+                  <div class="field-row field-row-2">
+                    <div class="field">
+                      <label for="eval-run-label">Метка</label>
+                      <input id="eval-run-label" type="text" maxlength="64" placeholder="например, tau-045">
+                    </div>
+                    <div class="field">
+                      <label for="eval-run-note">Заметка</label>
+                      <input id="eval-run-note" type="text" maxlength="500" placeholder="опционально">
+                    </div>
+                  </div>
+
+                  <div class="checkbox-row">
+                    <input id="eval-run-include-external" type="checkbox">
+                    <label for="eval-run-include-external">Включить external-кейсы</label>
+                  </div>
+
+                  <p id="eval-run-disabled-hint" class="field-hint eval-disabled-hint" hidden></p>
+
+                  <div class="sleep-form-footer">
+                    <button id="eval-run-submit" type="submit" class="btn btn-primary btn-sm">Запустить оценку</button>
+                  </div>
+                </form>
+
+                <form id="eval-cp-form" class="sleep-form" novalidate hidden data-eval-pop-panel="checkpoints">
+                  <p id="eval-archivist-llm-line" class="eval-llm-line"></p>
+                  <p id="eval-cp-status-line" class="field-hint"></p>
+
+                  <div class="field-row field-row-2">
+                    <div class="field">
+                      <label for="eval-cp-limit-batches">Лимит батчей</label>
+                      <input
+                        id="eval-cp-limit-batches"
+                        type="number"
+                        min="1"
+                        max="10000"
+                        step="1"
+                        inputmode="numeric"
+                        placeholder="Без лимита"
+                        aria-describedby="eval-cp-limit-batches-err"
+                      >
+                      <span id="eval-cp-limit-batches-err" class="field-error" aria-live="polite"></span>
+                    </div>
+                    <div class="field">
+                      <label for="eval-cp-limit-cases">Лимит кейсов</label>
+                      <input
+                        id="eval-cp-limit-cases"
+                        type="number"
+                        min="1"
+                        max="1000"
+                        step="1"
+                        inputmode="numeric"
+                        placeholder="Все кейсы"
+                        aria-describedby="eval-cp-limit-cases-err"
+                      >
+                      <span id="eval-cp-limit-cases-err" class="field-error" aria-live="polite"></span>
+                    </div>
+                  </div>
+
+                  <div class="field-row field-row-2">
+                    <div class="field">
+                      <label for="eval-cp-seq-mode">Режим seq_mode</label>
+                      <select id="eval-cp-seq-mode">
+                        <option value="turns">turns (по ходам)</option>
+                        <option value="session">session (1 тик на файл)</option>
+                      </select>
+                    </div>
+                    <div class="field">
+                      <label for="eval-cp-forgetting">Забывание каждые, ходов</label>
+                      <input
+                        id="eval-cp-forgetting"
+                        type="number"
+                        min="1"
+                        max="10000"
+                        step="1"
+                        value="50"
+                        inputmode="numeric"
+                        aria-describedby="eval-cp-forgetting-err"
+                      >
+                      <span id="eval-cp-forgetting-err" class="field-error" aria-live="polite"></span>
+                    </div>
+                  </div>
+
+                  <div class="checkbox-row">
+                    <input id="eval-cp-resume" type="checkbox" checked>
+                    <label for="eval-cp-resume">Продолжить незавершённую сборку (resume)</label>
+                  </div>
+                  <div class="checkbox-row">
+                    <input id="eval-cp-include-external" type="checkbox">
+                    <label for="eval-cp-include-external">Включить external-кейсы</label>
+                  </div>
+
+                  <p id="eval-cp-disabled-hint" class="field-hint eval-disabled-hint" hidden></p>
+
+                  <div class="sleep-form-footer">
+                    <button id="eval-cp-submit" type="submit" class="btn btn-primary btn-sm">Собрать чекпоинты</button>
+                  </div>
+                </form>
+              </div>
+            </div>
+          </div>
+
+          <div id="eval-compare-warn" class="inline-notice notice-warn eval-compare-warn" hidden role="status">
+            <svg class="icon" viewBox="0 0 20 20" width="16" height="16" fill="none" aria-hidden="true">
+              <path d="M10 3.2L17.2 16H2.8L10 3.2Z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/>
+              <path d="M10 8V11.3M10 13.8V14" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+            </svg>
+            <span id="eval-compare-warn-text"></span>
+          </div>
+
+          <div id="eval-progress-strip" class="sleep-progress-strip eval-progress-strip" hidden>
+            <div class="sleep-progress-top">
+              <div class="sleep-progress-meta">
+                <label id="eval-progress-label" for="eval-progress-bar" class="sleep-progress-title">Выполняется бенчмарк…</label>
+                <span id="eval-progress-detail" class="sleep-progress-detail"></span>
+              </div>
+              <button id="eval-cancel-btn" type="button" class="btn btn-secondary btn-sm">Остановить</button>
+            </div>
+            <div class="sleep-progress-track-row">
+              <progress id="eval-progress-bar" class="ui-progress" value="0" max="100"></progress>
+              <span id="eval-progress-pct" class="progress-pct">0%</span>
+            </div>
+          </div>
+
+          <div id="eval-no-runs-notice" class="empty-state" hidden>
+            <p class="empty-state-title">Сохранённых прогонов пока нет</p>
+            <p class="empty-state-desc">Нажмите «Запустить…», чтобы выполнить быструю 0-LLM оценку ретривера или собрать чекпоинты.</p>
+          </div>
+
+          <div id="eval-kpi-grid" class="eval-kpi-grid" aria-live="polite"></div>
+
+          <details id="eval-trends-details" class="inline-details eval-trends-details">
+            <summary class="inline-details-summary">
+              <span class="inline-details-title">Динамика версий и кривые 1D</span>
+              <span id="eval-trends-hint" class="inline-details-hint"></span>
+            </summary>
+            <div class="inline-details-body eval-trends-body">
+              <div class="eval-trends-grid">
+                <section class="eval-chart-box" aria-labelledby="eval-trend-title">
+                  <div class="eval-chart-head">
+                    <h3 id="eval-trend-title" class="subsection-title">Тренд версий</h3>
+                    <span id="eval-trend-period" class="card-unit-hint"></span>
+                  </div>
+                  <div id="eval-trend-hover-bar" class="eval-chart-hover-bar" aria-live="polite"></div>
+                  <div id="eval-trend-chart-wrap" class="eval-svg-wrap"></div>
+                  <div id="eval-trend-legend" class="eval-chart-legend" hidden></div>
+                  <div class="table-wrapper eval-mini-table-wrap" tabindex="0" role="region" aria-label="История прогонов">
+                    <table class="history-table eval-mini-table">
+                      <thead>
+                        <tr>
+                          <th scope="col">Версия / метка</th>
+                          <th scope="col">Режим</th>
+                          <th scope="col" class="num-col">Composite</th>
+                          <th scope="col" class="num-col">Pass, %</th>
+                          <th scope="col" class="num-col">Clean TN, %</th>
+                        </tr>
+                      </thead>
+                      <tbody id="eval-runs-history-tbody"></tbody>
+                    </table>
+                  </div>
+                </section>
+
+                <section class="eval-chart-box" aria-labelledby="eval-sweep-title">
+                  <div class="eval-chart-head">
+                    <h3 id="eval-sweep-title" class="subsection-title">1D-кривая</h3>
+                    <div class="eval-sweep-head-right">
+                      <label for="eval-sweep-select" class="sr-only">Выбор 1D-свипа</label>
+                      <select id="eval-sweep-select" class="select-compact eval-sweep-select" hidden></select>
+                      <span id="eval-sweep-meta" class="card-unit-hint"></span>
+                    </div>
+                  </div>
+                  <p id="eval-sweep-empty" class="review-empty" hidden>Сохранённых 1D-свипов (sweeps/) в этом наборе пока нет.</p>
+                  <div id="eval-sweep-content" hidden>
+                    <div id="eval-sweep-hover-bar" class="eval-chart-hover-bar" aria-live="polite"></div>
+                    <div id="eval-sweep-chart-wrap" class="eval-svg-wrap"></div>
+                    <div id="eval-sweep-legend" class="eval-chart-legend" hidden></div>
+                    <div class="table-wrapper eval-mini-table-wrap" tabindex="0" role="region" aria-label="Точки 1D-свипа">
+                      <table class="history-table eval-mini-table">
+                        <thead>
+                          <tr>
+                            <th scope="col">Значение</th>
+                            <th scope="col" class="num-col">Composite</th>
+                            <th scope="col" class="num-col">Pass, %</th>
+                            <th scope="col" class="num-col">Clean TN, %</th>
+                            <th scope="col" class="num-col">Margin</th>
+                          </tr>
+                        </thead>
+                        <tbody id="eval-sweep-tbody"></tbody>
+                      </table>
+                    </div>
+                  </div>
+                </section>
+              </div>
+            </div>
+          </details>
+        </article>
+
+        <!-- Zone 2: Cases Table -->
+        <article class="card eval-cases-card" aria-labelledby="eval-cases-title">
+          <div class="card-head">
+            <h2 id="eval-cases-title" class="card-title">Кейсы</h2>
+            <span id="eval-cases-summary" class="card-unit-hint"></span>
+          </div>
+
+          <search class="eval-cases-filters" aria-label="Фильтр кейсов бенчмарка">
+            <div id="eval-bucket-filters" class="segmented" role="tablist" aria-label="Корзина кейсов"></div>
+            <div class="eval-cases-filters-right">
+              <label for="eval-status-filter" class="sr-only">Фильтр по статусу</label>
+              <select id="eval-status-filter" class="select-compact">
+                <option value="all">Все статусы</option>
+                <option value="failures">Только провалы</option>
+                <option value="regressed">Регрессии</option>
+                <option value="improved">Улучшения</option>
+              </select>
+              <label for="eval-case-search" class="sr-only">Поиск по кейсам</label>
+              <input
+                id="eval-case-search"
+                type="search"
+                class="review-search-input eval-case-search"
+                placeholder="Поиск по ID, заголовку, исходу…"
+                autocomplete="off"
+              >
+            </div>
+          </search>
+
+          <p id="eval-cases-empty" class="review-empty" hidden>Нет кейсов, подходящих под выбранный фильтр.</p>
+
+          <div
+            id="eval-cases-table-wrap"
+            class="table-wrapper eval-table-wrapper"
+            tabindex="0"
+            role="region"
+            aria-labelledby="eval-cases-title"
+          >
+            <table class="history-table eval-cases-table">
+              <thead>
+                <tr>
+                  <th scope="col">Кейс</th>
+                  <th scope="col">Группа</th>
+                  <th scope="col" class="num-col">Глубина, ток.</th>
+                  <th scope="col">Исход / Причина</th>
+                  <th scope="col" class="num-col">Факты, %</th>
+                  <th scope="col" class="num-col">Токены</th>
+                  <th scope="col" id="eval-delta-col-th">Δ vs база</th>
+                </tr>
+              </thead>
+              <tbody id="eval-cases-tbody"></tbody>
+            </table>
+          </div>
+        </article>
+      </div>
+    </section>
+
     <section id="view-settings" class="view-section" hidden aria-labelledby="settings-page-title">
       <div class="page-head">
         <h1 id="settings-page-title" class="page-title">Настройки профиля</h1>
@@ -1161,10 +1500,24 @@
     </div>
   </dialog>
 
+  <dialog id="eval-case-dialog" class="modal-dialog eval-case-dialog" closedby="any" aria-labelledby="eval-case-title">
+    <div class="eval-case-head">
+      <div class="eval-case-head-copy">
+        <div class="eval-case-title-row">
+          <h1 id="eval-case-title" class="dialog-title" tabindex="-1">Инспектор кейса</h1>
+          <span id="eval-case-outcome-badge" class="eval-outcome-pill"></span>
+        </div>
+        <span id="eval-case-meta" class="node-drawer-meta"></span>
+      </div>
+      <button id="eval-case-close" type="button" class="icon-clear-btn" aria-label="Закрыть инспектор кейса" title="Закрыть">×</button>
+    </div>
+    <div id="eval-case-body" class="eval-case-body"></div>
+  </dialog>
+
   <dialog id="node-drawer-dialog" class="node-drawer-dialog" closedby="any" aria-labelledby="node-drawer-title">
     <div class="node-drawer-head">
       <div class="node-drawer-head-copy">
-        <h2 id="node-drawer-title" class="node-drawer-title">Карточка узла</h2>
+        <h2 id="node-drawer-title" class="node-drawer-title" tabindex="-1">Карточка узла</h2>
         <span id="node-drawer-meta" class="node-drawer-meta"></span>
       </div>
       <button id="node-drawer-close" type="button" class="icon-clear-btn" aria-label="Закрыть карточку узла" title="Закрыть">×</button>
