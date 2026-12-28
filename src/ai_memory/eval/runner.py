@@ -396,6 +396,79 @@ class _ReadOnlyCheckpointStorage:
             )
         return hits
 
+    def get_events_fts_term_df(
+        self,
+        terms: Sequence[str],
+        *,
+        max_event_id: int | None = None,
+    ) -> tuple[int, dict[str, int]]:
+        """Read-only L2 background document frequency via native FTS5 index (strictly rowid < max_event_id)."""
+        try:
+            if max_event_id is not None:
+                tot_row = self._conn.execute(
+                    "SELECT COUNT(*) AS cnt FROM events_fts WHERE rowid < ?",
+                    (max_event_id,),
+                ).fetchone()
+            else:
+                tot_row = self._conn.execute(
+                    "SELECT COUNT(*) AS cnt FROM events_fts"
+                ).fetchone()
+            total_docs = int(tot_row["cnt"]) if tot_row is not None else 0
+            if total_docs <= 0:
+                return 0, {}
+
+            df_map: dict[str, int] = {}
+            seen: set[str] = set()
+            for raw_term in terms:
+                clean = str(raw_term).replace('"', "").strip()
+                if not clean or clean in seen:
+                    continue
+                seen.add(clean)
+                quoted = f'"{clean}"'
+                if max_event_id is not None:
+                    row = self._conn.execute(
+                        "SELECT COUNT(*) AS cnt FROM events_fts WHERE events_fts MATCH ? AND rowid < ?",
+                        (quoted, max_event_id),
+                    ).fetchone()
+                else:
+                    row = self._conn.execute(
+                        "SELECT COUNT(*) AS cnt FROM events_fts WHERE events_fts MATCH ?",
+                        (quoted,),
+                    ).fetchone()
+                df_map[clean] = int(row["cnt"]) if row is not None else 0
+            return total_docs, df_map
+        except sqlite3.Error as exc:
+            raise StorageError(f"Read-only events_fts term DF lookup failed: {exc}") from exc
+
+    def get_trigger_node_df(
+        self,
+        normalized_phrases: Sequence[str],
+    ) -> dict[str, int]:
+        """Count distinct active L1 nodes carrying each normalized trigger phrase."""
+        unique = [p for p in dict.fromkeys(normalized_phrases) if p]
+        if not unique:
+            return {}
+        out: dict[str, int] = {}
+        try:
+            for i in range(0, len(unique), 400):
+                chunk = unique[i : i + 400]
+                ph = ",".join("?" for _ in chunk)
+                rows = self._conn.execute(
+                    f"""
+                    SELECT t.normalized_phrase, COUNT(DISTINCT t.node_id) AS cnt
+                    FROM triggers t
+                    JOIN nodes n ON n.node_id = t.node_id AND n.status = 'active'
+                    WHERE t.normalized_phrase IN ({ph})
+                    GROUP BY t.normalized_phrase
+                    """,
+                    chunk,
+                ).fetchall()
+                for row in rows:
+                    out[str(row["normalized_phrase"])] = int(row["cnt"])
+            return out
+        except sqlite3.Error as exc:
+            raise StorageError(f"Read-only trigger node DF lookup failed: {exc}") from exc
+
     def load_all_nodes_edges_sources(
         self,
     ) -> tuple[dict[str, Node], list[Edge], dict[str, set[int]]]:
@@ -731,6 +804,7 @@ def run_eval(
     forgetting_interval_turns: int = DEFAULT_FORGETTING_INTERVAL_TURNS,
     label: str = "",
     note: str = "",
+    save_to_runs: bool = True,
     progress_callback: Callable[[dict[str, Any]], None] | None = None,
     should_stop: Callable[[], bool] | None = None,
 ) -> dict[str, Any]:
@@ -963,28 +1037,31 @@ def run_eval(
         "profile_results": profile_results,
     }
 
-    runs_dir = suite_dir / "runs"
-    runs_dir.mkdir(parents=True, exist_ok=True)
-    run_path = resolve_within(runs_dir, f"{run_id}.json", field_name="run_file")
-    # Guard against same-second collision (never overwrite an existing immutable run file)
-    if run_path.exists():
-        resolved_unique = False
-        for suffix in range(1, 100):
-            cand_id = f"{run_id}_{suffix}"
-            cand_path = resolve_within(runs_dir, f"{cand_id}.json", field_name="run_file")
-            if not cand_path.exists():
-                run_id = cand_id
+    if save_to_runs:
+        runs_dir = suite_dir / "runs"
+        runs_dir.mkdir(parents=True, exist_ok=True)
+        run_path = resolve_within(runs_dir, f"{run_id}.json", field_name="run_file")
+        # Guard against same-second collision (never overwrite an existing immutable run file)
+        if run_path.exists():
+            resolved_unique = False
+            for suffix in range(1, 100):
+                cand_id = f"{run_id}_{suffix}"
+                cand_path = resolve_within(runs_dir, f"{cand_id}.json", field_name="run_file")
+                if not cand_path.exists():
+                    run_id = cand_id
+                    report["run_id"] = run_id
+                    run_path = cand_path
+                    resolved_unique = True
+                    break
+            if not resolved_unique:
+                cand_id = f"{run_id}_{uuid.uuid4().hex[:6]}"
+                run_id = validate_eval_id(cand_id, field_name="run_id")
                 report["run_id"] = run_id
-                run_path = cand_path
-                resolved_unique = True
-                break
-        if not resolved_unique:
-            cand_id = f"{run_id}_{uuid.uuid4().hex[:6]}"
-            run_id = validate_eval_id(cand_id, field_name="run_id")
-            report["run_id"] = run_id
-            run_path = resolve_within(runs_dir, f"{run_id}.json", field_name="run_file")
-    atomic_write_json(run_path, report)
-    report["report_path"] = str(run_path)
+                run_path = resolve_within(runs_dir, f"{run_id}.json", field_name="run_file")
+        atomic_write_json(run_path, report)
+        report["report_path"] = str(run_path)
+    else:
+        report["report_path"] = None
     return report
 
 

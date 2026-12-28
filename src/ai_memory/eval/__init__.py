@@ -43,8 +43,15 @@ from ai_memory.eval.scoring import (
     compute_fact_coverage,
     evaluate_case_result,
 )
+from ai_memory.eval.sweep import (
+    ALLOWED_SWEEP_PARAMS,
+    list_sweeps,
+    load_sweep,
+    run_1d_sweep,
+)
 
 __all__ = [
+    "ALLOWED_SWEEP_PARAMS",
     "CaseDistanceInfo",
     "EvalCase",
     "EvalDataset",
@@ -64,9 +71,12 @@ __all__ = [
     "get_default_benchmarks_dir",
     "list_suite_runs",
     "list_suites",
+    "list_sweeps",
     "load_dataset",
+    "load_sweep",
     "read_checkpoint_node_detail",
     "resolve_suite_dir",
+    "run_1d_sweep",
     "run_eval",
     "sanitize_config_snapshot",
     "validate_dataset_and_parse",

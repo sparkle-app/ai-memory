@@ -256,6 +256,18 @@ class StoragePort(Protocol):
         limit: int = 10,
     ) -> list[PendingEventHit]: ...
 
+    def get_events_fts_term_df(
+        self,
+        terms: Sequence[str],
+        *,
+        max_event_id: int | None = None,
+    ) -> tuple[int, dict[str, int]]: ...
+
+    def get_trigger_node_df(
+        self,
+        normalized_phrases: Sequence[str],
+    ) -> dict[str, int]: ...
+
     def get_node_with_neighbors(self, node_id: str) -> NodeWithNeighbors | None: ...
 
     def get_l0_nodes(self) -> list[Node]: ...

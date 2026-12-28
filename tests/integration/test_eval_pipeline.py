@@ -1496,3 +1496,234 @@ def test_eval_cases_filter_rejects_empty_or_whitespace_separators(tmp_path: Path
         )
         assert rc != 0
         assert "at least one case_id" in err_buf.getvalue()
+
+
+def test_eval_save_to_runs_false_and_1d_sweep_isolated_in_sweeps(tmp_path: Path) -> None:
+    """A5: save_to_runs=False leaves runs/ untouched; run_1d_sweep saves strictly under sweeps/."""
+    from ai_memory.eval.sweep import list_sweeps, load_sweep, run_1d_sweep
+
+    bench_root = tmp_path / "benchmarks"
+    suite_dir = bench_root / "sweep_suite"
+    (suite_dir / "sources").mkdir(parents=True)
+    p1 = suite_dir / "sources" / "01.md"
+    p1.write_text(
+        "*User prompt: Мы выбрали кодовое имя Гиперион-42.*\n\n"
+        "Response: Зафиксировал Гиперион-42.\n\n"
+        "*User prompt: Напомни кодовое имя Гиперион.*\n\n"
+        "Response: Гиперион-42.\n\n"
+        "*User prompt: Привет, как дела?*\n\n"
+        "Response: Всё хорошо!\n",
+        encoding="utf-8",
+    )
+    ds_payload = {
+        "schema_version": 1,
+        "suite_id": "sweep_suite",
+        "dataset_version": "v1",
+        "sources": [
+            {
+                "id": "c1",
+                "path": "sources/01.md",
+                "sha256": hashlib.sha256(p1.read_bytes()).hexdigest(),
+                "order": 1,
+            }
+        ],
+        "cases": [
+            {
+                "case_id": "r01_hyp",
+                "category": "recall",
+                "title": "Hyp",
+                "source_id": "c1",
+                "cut_msg_index": 2,
+                "query_prompt": "Напомни кодовое имя Гиперион.",
+                "evidence_refs": [
+                    {
+                        "source_id": "c1",
+                        "msg_index": 0,
+                        "role": "user",
+                        "quote": "Гиперион-42",
+                    }
+                ],
+                "required_facts": [["Гиперион-42", "Гиперион"]],
+            },
+            {
+                "case_id": "a01_hi",
+                "category": "absent",
+                "absent_subtype": "small_talk",
+                "title": "Hi",
+                "source_id": "c1",
+                "cut_msg_index": 4,
+                "query_prompt": "Привет, как дела?",
+            },
+        ],
+    }
+    (suite_dir / "dataset.json").write_text(
+        json.dumps(ds_payload, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+
+    cfg = MemoryConfig(data_dir=tmp_path / "unused")
+    analyzer = RuEnTextAnalyzer()
+    ds = load_dataset(suite_dir)
+
+    # 1) save_to_runs=False does NOT create runs/ files
+    mem_rep = run_eval(
+        suite_dir=suite_dir,
+        dataset=ds,
+        config=cfg,
+        analyzer=analyzer,
+        profile="blind_spot_pending",
+        mode="retrieval_only",
+        save_to_runs=False,
+    )
+    assert mem_rep["report_path"] is None
+    assert not (suite_dir / "runs").exists()
+
+    # 2) run_1d_sweep saves strictly into sweeps/ and leaves runs/ untouched
+    sw = run_1d_sweep(
+        suite_dir=suite_dir,
+        dataset=ds,
+        config=cfg,
+        analyzer=analyzer,
+        param_name="tau_pending",
+        values=[0.40, 0.55],
+        profile="blind_spot_pending",
+        label="test-tau-pending",
+        save_to_sweeps=True,
+    )
+    assert sw["param_name"] == "tau_pending"
+    assert len(sw["points"]) == 2
+    assert sw["sweep_path"] is not None
+    assert Path(sw["sweep_path"]).parent == suite_dir / "sweeps"
+    assert not (suite_dir / "runs").exists()
+
+    listed = list_sweeps(suite_dir)
+    assert len(listed) == 1
+    assert listed[0]["sweep_id"] == sw["sweep_id"]
+    loaded = load_sweep(suite_dir, sw["sweep_id"])
+    assert loaded["values"] == [0.4, 0.55]
+
+    # 3) Validation guards
+    with pytest.raises(ValidationError):
+        run_1d_sweep(
+            suite_dir=suite_dir,
+            dataset=ds,
+            config=cfg,
+            analyzer=analyzer,
+            param_name="unknown_param",
+            values=[0.5],
+        )
+    with pytest.raises(ValidationError):
+        run_1d_sweep(
+            suite_dir=suite_dir,
+            dataset=ds,
+            config=cfg,
+            analyzer=analyzer,
+            param_name="tau_gate",
+            values=[True],  # type: ignore[list-item]
+        )
+    with pytest.raises(ValidationError):
+        load_sweep(suite_dir, "../escape")
+
+    # 4) MINOR-2 regression: out-of-range value fails upfront BEFORE executing step 1
+    from ai_memory.errors import ConfigError
+
+    progress_calls: list[dict[str, Any]] = []
+    with pytest.raises(ConfigError):
+        run_1d_sweep(
+            suite_dir=suite_dir,
+            dataset=ds,
+            config=cfg,
+            analyzer=analyzer,
+            param_name="tau_gate",
+            values=[0.45, 9.99],
+            profile="blind_spot_pending",
+            save_to_sweeps=False,
+            progress_callback=progress_calls.append,
+        )
+    assert progress_calls == []
+
+
+def test_scoring_tail_cutoff_pruned_node_classified_as_wave_too_weak() -> None:
+    """MINOR-3 regression: an activated node pruned by tail_cutoff_ratio (rank_score < beacon_rel_floor)
+    must be attributed to MISS_WAVE_TOO_WEAK, NOT MISS_BUDGET_DROPPED.
+    """
+    from ai_memory.core.retrieval import ActivatedNode, ActivationResult
+
+    analyzer = RuEnTextAnalyzer()
+    proj_cfg = ProjectionConfig(tail_cutoff_ratio=0.60, beacon_min_score=0.05)
+    n_top = _make_node("n_top", title="Топ", n1_full="Главный узел.")
+    n_weak = _make_node("n_weak", title="Слабый", n1_full="SQLite WAL.")
+    base_case = EvalCase(
+        case_id="c_tail",
+        category="recall",
+        title="SQLite WAL",
+        source_id="c2",
+        cut_msg_index=5,
+        query_prompt="Какой режим SQLite?",
+        evidence_refs=(EvidenceRef("c1", 0, "user", "SQLite WAL"),),
+        required_facts=(("sqlite",), ("wal",)),
+    )
+    dist_long = CaseDistanceInfo("c1", 0, False, 100, 90_000, ())
+    # beacon_rel_floor = (0.60 * 0.20) * 1.0 = 0.12
+    # n_weak has base_score=0.08 (>= beacon_min_score=0.05) but rank_score=0.08 < 0.12 -> pruned by tail_cutoff
+    act_pruned = ActivationResult(
+        seed_ids=("n_top",),
+        activated={
+            "n_top": ActivatedNode(n_top, hop=0, base_score=1.0, freshness_mult=1.0, rank_score=1.0, seed_count=1),
+            "n_weak": ActivatedNode(n_weak, hop=2, base_score=0.08, freshness_mult=1.0, rank_score=0.08, seed_count=1),
+        },
+        nodes_by_id={"n_top": n_top, "n_weak": n_weak},
+        edges=(),
+    )
+    res_pruned = evaluate_case_result(
+        case=base_case,
+        bucket="recall-long",
+        distance_info=dist_long,
+        analyzer=analyzer,
+        projection_cfg=proj_cfg,
+        gold_evidence_event_ids={10},
+        all_nodes_by_id={"n_top": n_top, "n_weak": n_weak},
+        all_edges=(),
+        node_source_event_ids={"n_weak": {10}},
+        l0_nodes=(),
+        gate_passed=True,
+        gate_score=0.90,
+        candidate_hits=(),
+        activation=act_pruned,
+        projection=ProjectionResult("xml", ("n_top",), (), (), ("n_top",), 20),
+        pending_fallback_event_ids=(),
+        pending_fallback_xml="",
+        in_history_window=False,
+    )
+    assert res_pruned["outcome"] == "MISS_WAVE_TOO_WEAK"
+
+    # By contrast, rank_score=0.20 >= 0.12 (would survive tail_cutoff, dropped only by budget/cap) -> MISS_BUDGET_DROPPED
+    act_budget = ActivationResult(
+        seed_ids=("n_top",),
+        activated={
+            "n_top": ActivatedNode(n_top, hop=0, base_score=1.0, freshness_mult=1.0, rank_score=1.0, seed_count=1),
+            "n_weak": ActivatedNode(n_weak, hop=2, base_score=0.20, freshness_mult=1.0, rank_score=0.20, seed_count=1),
+        },
+        nodes_by_id={"n_top": n_top, "n_weak": n_weak},
+        edges=(),
+    )
+    res_budget = evaluate_case_result(
+        case=base_case,
+        bucket="recall-long",
+        distance_info=dist_long,
+        analyzer=analyzer,
+        projection_cfg=proj_cfg,
+        gold_evidence_event_ids={10},
+        all_nodes_by_id={"n_top": n_top, "n_weak": n_weak},
+        all_edges=(),
+        node_source_event_ids={"n_weak": {10}},
+        l0_nodes=(),
+        gate_passed=True,
+        gate_score=0.90,
+        candidate_hits=(),
+        activation=act_budget,
+        projection=ProjectionResult("xml", ("n_top",), (), (), ("n_top",), 20),
+        pending_fallback_event_ids=(),
+        pending_fallback_xml="",
+        in_history_window=False,
+    )
+    assert res_budget["outcome"] == "MISS_BUDGET_DROPPED"

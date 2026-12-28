@@ -63,11 +63,14 @@ def estimate_tokens(text: str) -> int:
 
 @dataclass(frozen=True, slots=True)
 class TokenForms:
-    """Normalized surface token and its lemmatized forms."""
+    """Normalized surface token, lemmatized forms, and lexical salience metadata."""
 
     raw_norm: str
     lemmas: tuple[str, ...]
     forms: tuple[str, ...]
+    pos_weight: float = 1.0
+    zipf: float = 0.0
+    is_functional_pos: bool = False
 
 
 @dataclass(frozen=True, slots=True)

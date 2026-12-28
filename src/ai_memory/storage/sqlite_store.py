@@ -2458,6 +2458,79 @@ class SQLiteStore:
             )
         return hits
 
+    def get_events_fts_term_df(
+        self,
+        terms: Sequence[str],
+        *,
+        max_event_id: int | None = None,
+    ) -> tuple[int, dict[str, int]]:
+        """Read-only L2 background document frequency via native FTS5 index (strictly rowid < max_event_id)."""
+        try:
+            if max_event_id is not None:
+                tot_row = self.conn.execute(
+                    "SELECT COUNT(*) AS cnt FROM events_fts WHERE rowid < ?",
+                    (max_event_id,),
+                ).fetchone()
+            else:
+                tot_row = self.conn.execute(
+                    "SELECT COUNT(*) AS cnt FROM events_fts"
+                ).fetchone()
+            total_docs = int(tot_row["cnt"]) if tot_row is not None else 0
+            if total_docs <= 0:
+                return 0, {}
+
+            df_map: dict[str, int] = {}
+            seen: set[str] = set()
+            for raw_term in terms:
+                clean = str(raw_term).replace('"', "").strip()
+                if not clean or clean in seen:
+                    continue
+                seen.add(clean)
+                quoted = f'"{clean}"'
+                if max_event_id is not None:
+                    row = self.conn.execute(
+                        "SELECT COUNT(*) AS cnt FROM events_fts WHERE events_fts MATCH ? AND rowid < ?",
+                        (quoted, max_event_id),
+                    ).fetchone()
+                else:
+                    row = self.conn.execute(
+                        "SELECT COUNT(*) AS cnt FROM events_fts WHERE events_fts MATCH ?",
+                        (quoted,),
+                    ).fetchone()
+                df_map[clean] = int(row["cnt"]) if row is not None else 0
+            return total_docs, df_map
+        except sqlite3.Error as exc:
+            raise StorageError(f"events_fts term DF lookup failed: {exc}") from exc
+
+    def get_trigger_node_df(
+        self,
+        normalized_phrases: Sequence[str],
+    ) -> dict[str, int]:
+        """Count distinct active L1 nodes carrying each normalized trigger phrase."""
+        unique = [p for p in dict.fromkeys(normalized_phrases) if p]
+        if not unique:
+            return {}
+        out: dict[str, int] = {}
+        try:
+            for i in range(0, len(unique), 400):
+                chunk = unique[i : i + 400]
+                ph = ",".join("?" for _ in chunk)
+                rows = self.conn.execute(
+                    f"""
+                    SELECT t.normalized_phrase, COUNT(DISTINCT t.node_id) AS cnt
+                    FROM triggers t
+                    JOIN nodes n ON n.node_id = t.node_id AND n.status = 'active'
+                    WHERE t.normalized_phrase IN ({ph})
+                    GROUP BY t.normalized_phrase
+                    """,
+                    chunk,
+                ).fetchall()
+                for row in rows:
+                    out[str(row["normalized_phrase"])] = int(row["cnt"])
+            return out
+        except sqlite3.Error as exc:
+            raise StorageError(f"Trigger node DF lookup failed: {exc}") from exc
+
     # ------------------------------------------------------------------
     # L1 / L0 — base CRUD & nodes_fts synchronization
     # ------------------------------------------------------------------

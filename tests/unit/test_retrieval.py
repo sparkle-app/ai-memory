@@ -379,3 +379,270 @@ def test_core_retrieval_does_not_transitively_import_httpx() -> None:
         check=False,
     )
     assert proc.returncode == 0, proc.stderr
+
+
+def test_hyphenated_trigger_matches_space_separated_query(tmp_path: Path) -> None:
+    """A2: hyphenated trigger 'query-planner' matches space-separated 'query planner'."""
+    analyzer = RuEnTextAnalyzer()
+    with SQLiteStore(tmp_path, analyzer=analyzer) as store:
+        store.ensure_session("s1")
+        e1, _ = store.append_event(
+            session_id="s1", role="user", content="seed", increment_seq=True
+        )
+        _add_node(
+            store,
+            nid="n_qp",
+            event_id=e1.id,
+            title="Планировщик запросов",
+            n1="Модуль query-planner оптимизирует планы запросов.",
+            triggers=["query-planner"],
+        )
+        _add_node(
+            store,
+            nid="n_other",
+            event_id=e1.id,
+            title="Другой сервис",
+            n1="Сервис уведомлений.",
+            triggers=["notifications"],
+        )
+        ch = Fts5CandidateChannel(store, analyzer, RetrievalConfig())
+
+        # Space-separated query matches hyphenated trigger!
+        q_space = analyzer.analyze("расскажи про query planner")
+        gate_space = evaluate_channels_and_gate([ch], q_space, RetrievalConfig())
+        assert gate_space.passed is True
+        assert "query-planner" in gate_space.hits[0].matched_triggers
+
+        # Hyphenated query also matches!
+        q_hyph = analyzer.analyze("расскажи про query-planner")
+        gate_hyph = evaluate_channels_and_gate([ch], q_hyph, RetrievalConfig())
+        assert gate_hyph.passed is True
+        assert "query-planner" in gate_hyph.hits[0].matched_triggers
+
+        # Only half of compound does NOT match the multi-part trigger
+        q_half = analyzer.analyze("query космос ракета орбита")
+        hits_half = ch.retrieve(q_half, limit=10)
+        assert hits_half[0].matched_triggers == ()
+
+
+def test_events_fts_term_df_strict_less_than_no_t0_leak(tmp_path: Path) -> None:
+    """A2: get_events_fts_term_df uses strictly `rowid < max_event_id` (never leaks T_0)."""
+    from ai_memory.eval.runner import _ReadOnlyCheckpointStorage
+
+    analyzer = RuEnTextAnalyzer()
+    with SQLiteStore(tmp_path, analyzer=analyzer) as store:
+        store.ensure_session("s1")
+        e1, _ = store.append_event(
+            session_id="s1", role="user", content="Привет альфа проект.", increment_seq=True
+        )
+        e2, _ = store.append_event(
+            session_id="s1", role="assistant", content="Ок, альфа записана.", increment_seq=False
+        )
+        e3_t0, _ = store.append_event(
+            session_id="s1", role="user", content="Уникальный токен квазар.", increment_seq=True
+        )
+
+        # Strictly before T_0: total_docs == 2, квазар df == 0 (no future/T_0 leak!)
+        tot_before, df_before = store.get_events_fts_term_df(
+            ["альфа", "квазар"], max_event_id=e3_t0.id
+        )
+        assert tot_before == 2
+        assert df_before["альфа"] == 2
+        assert df_before["квазар"] == 0
+
+        # Without cutoff: total_docs == 3, квазар df == 1
+        tot_all, df_all = store.get_events_fts_term_df(["альфа", "квазар"])
+        assert tot_all == 3
+        assert df_all["квазар"] == 1
+
+    # Verify read-only checkpoint storage implements the exact same strict `<` semantics
+    with _ReadOnlyCheckpointStorage(tmp_path / "memory.db") as ro:
+        ro_tot, ro_df = ro.get_events_fts_term_df(
+            ["альфа", "квазар"], max_event_id=e3_t0.id
+        )
+        assert ro_tot == 2
+        assert ro_df["альфа"] == 2
+        assert ro_df["квазар"] == 0
+
+
+def test_trigger_idf_and_functional_pos_gate_protection(tmp_path: Path) -> None:
+    """A2/A3: overloaded single-word trigger (df>=3) scores lower than unique trigger;
+    functional-only query does not falsely break Zero-Inject Gate.
+    """
+    analyzer = RuEnTextAnalyzer()
+    with SQLiteStore(tmp_path, analyzer=analyzer) as store:
+        store.ensure_session("s1")
+        e1, _ = store.append_event(
+            session_id="s1", role="user", content="seed", increment_seq=True
+        )
+        # 3 nodes sharing the same generic single-word trigger "метка" (df=3)
+        for idx in range(3):
+            _add_node(
+                store,
+                nid=f"n_gen_{idx}",
+                event_id=e1.id,
+                title=f"Запись {idx}",
+                n1=f"Какой-то текст {idx}, разве хотя надо.",
+                triggers=["метка"],
+            )
+        # 1 node with a unique single-word trigger "квантор" (df=1)
+        _add_node(
+            store,
+            nid="n_uniq",
+            event_id=e1.id,
+            title="Уникальный модуль",
+            n1="Описание модуля квантор.",
+            triggers=["квантор"],
+        )
+
+        df_map = store.get_trigger_node_df(["метка", "квантор"])
+        assert df_map == {"метка": 3, "квантор": 1}
+
+        ch = Fts5CandidateChannel(store, analyzer, RetrievalConfig())
+
+        # Unique trigger scores higher than overloaded df=3 trigger on comparable queries
+        hit_uniq = ch.retrieve(analyzer.analyze("расскажи про квантор детали"), limit=5)[0]
+        hit_gen = ch.retrieve(analyzer.analyze("расскажи про метка детали"), limit=5)[0]
+        assert hit_uniq.norm_score > hit_gen.norm_score
+
+        # Pure functional Russian query stays below Zero-Inject Gate
+        gate_func = evaluate_channels_and_gate(
+            [ch], analyzer.analyze("разве хотя надо просто"), RetrievalConfig()
+        )
+        assert gate_func.passed is False
+
+
+def test_union_trigger_floor_applies_trigger_idf_specificity(tmp_path: Path) -> None:
+    """MINOR-1 regression: two overloaded single-word triggers (df=5) must not bypass
+    trigger IDF via union_floor and outrank a unique pair of triggers (df=1).
+    """
+    analyzer = RuEnTextAnalyzer()
+    with SQLiteStore(tmp_path, analyzer=analyzer) as store:
+        store.ensure_session("s1")
+        e1, _ = store.append_event(
+            session_id="s1", role="user", content="seed", increment_seq=True
+        )
+        # 5 nodes sharing BOTH overloaded triggers "альфа" and "бета" (df=5 each)
+        for idx in range(5):
+            _add_node(
+                store,
+                nid=f"n_ov_{idx}",
+                event_id=e1.id,
+                title=f"Узел {idx}",
+                n1=f"Описание общего контекста {idx}.",
+                triggers=["альфа", "бета"],
+            )
+        # 1 node with two unique triggers "кварк" and "глюон" (df=1 each)
+        _add_node(
+            store,
+            nid="n_rare_pair",
+            event_id=e1.id,
+            title="Физика",
+            n1="Описание уникальной пары.",
+            triggers=["кварк", "глюон"],
+        )
+
+        ch = Fts5CandidateChannel(store, analyzer, RetrievalConfig())
+        hit_ov = ch.retrieve(analyzer.analyze("расскажи про альфа и бета подробно"), limit=5)[0]
+        hit_rare = ch.retrieve(analyzer.analyze("расскажи про кварк и глюон подробно"), limit=5)[0]
+        # Both rare triggers get full union_floor (0.75); overloaded df=5 triggers stay damped
+        assert hit_rare.norm_score > hit_ov.norm_score
+        assert hit_ov.norm_score < RetrievalConfig().trigger_floor - 0.15
+
+
+def test_projection_builder_balanced_degradation_and_tail_cutoff(tmp_path: Path) -> None:
+    """A4: oversized secondary N1 cards demote to N2 before wiping reserved N2/Beacons;
+    tail_cutoff_ratio prunes weak noise tail while keeping top hits and rake protection.
+    """
+    analyzer = RuEnTextAnalyzer()
+    with SQLiteStore(tmp_path, analyzer=analyzer) as store:
+        store.ensure_session("s1")
+        e1, _ = store.append_event(
+            session_id="s1", role="user", content="proj2", increment_seq=True
+        )
+        long_body = "Подробное архитектурное описание подсистемы хранения и памяти. " * 26  # ~530 tok
+        for i in range(1, 4):
+            _add_node(
+                store,
+                nid=f"n_big_{i}",
+                event_id=e1.id,
+                title=f"Большой узел {i}",
+                n1=long_body,
+                n2=f"Краткая сводка узла {i}.",
+                beacon=f"Маяк узла {i}",
+            )
+        _add_node(
+            store,
+            nid="n_rake_nb",
+            event_id=e1.id,
+            title="Отклонённая идея",
+            n1="Полный отказ.",
+            n2="Отказались от идеи.",
+            node_type="rejected_option",
+            rationale="Вызывает дедлоки на Windows.",
+        )
+        for i in range(1, 4):
+            _add_node(
+                store,
+                nid=f"n_hop1_{i}",
+                event_id=e1.id,
+                title=f"Сосед {i}",
+                n1=f"Полный сосед {i}.",
+                n2=f"Краткий сосед {i}.",
+                beacon=f"Сосед {i}",
+            )
+        for i in range(1, 4):
+            _add_node(
+                store,
+                nid=f"n_hop2_{i}",
+                event_id=e1.id,
+                title=f"Дальний {i}",
+                n1=f"Полный дальний {i}.",
+                n2=f"Краткий дальний {i}.",
+                beacon=f"Дальний {i}",
+            )
+
+        now = "2026-12-28T00:00:00Z"
+        with store.write_transaction() as conn:
+            conn.execute(
+                """
+                INSERT INTO edges (
+                    src_id, dst_id, relation_type, prior_weight, co_activation_count,
+                    transition_count, trust_tier, status, created_at, updated_at
+                ) VALUES
+                    ('n_rake_nb', 'n_big_1', 'rejected_alternative', 0.15, 0, 0, 'U', 'active', ?, ?),
+                    ('n_big_1', 'n_hop1_1', 'depends_on', 0.90, 0, 0, 'U', 'active', ?, ?),
+                    ('n_big_1', 'n_hop1_2', 'depends_on', 0.85, 0, 0, 'U', 'active', ?, ?),
+                    ('n_big_1', 'n_hop1_3', 'depends_on', 0.30, 0, 0, 'U', 'active', ?, ?),
+                    ('n_hop1_1', 'n_hop2_1', 'depends_on', 0.95, 0, 0, 'U', 'active', ?, ?),
+                    ('n_hop1_1', 'n_hop2_2', 'depends_on', 0.95, 0, 0, 'U', 'active', ?, ?),
+                    ('n_hop1_2', 'n_hop2_3', 'depends_on', 0.95, 0, 0, 'U', 'active', ?, ?)
+                """,
+                (now,) * 14,
+            )
+
+        engine = ActivationEngine(store, RetrievalConfig(), ForgettingConfig())
+        act = engine.spread(
+            [
+                CandidateHit("n_big_1", "fts5", -20.0, 0.85),
+                CandidateHit("n_big_2", "fts5", -18.0, 0.80),
+                CandidateHit("n_big_3", "fts5", -16.0, 0.75),
+            ],
+            s_now=5,
+        )
+        # Budget 1500 is smaller than 3*530=1590 N1 tokens -> balanced degradation demotes n_big_3 -> N2
+        # WITHOUT wiping out reserved N2 and Beacons!
+        cfg = ProjectionConfig(total_dynamic_token_budget=1500, tail_cutoff_ratio=0.0)
+        proj = ProjectionBuilder().build(act, l0_node_ids=frozenset(), cfg=cfg)
+        assert proj.tokens_used <= 1500
+        assert "n_big_1" in proj.n1_ids
+        assert "n_rake_nb" in proj.n2_ids
+        assert len(proj.n2_ids) >= 2
+        assert len(proj.beacon_ids) >= 2
+
+        # Tail cutoff at 0.75 prunes weak hop1_3 while preserving top-1 and rake-protected n_rake_nb
+        cfg_cut = ProjectionConfig(total_dynamic_token_budget=1800, tail_cutoff_ratio=0.75)
+        proj_cut = ProjectionBuilder().build(act, l0_node_ids=frozenset(), cfg=cfg_cut)
+        assert "n_big_1" in proj_cut.n1_ids
+        assert "n_rake_nb" in proj_cut.n2_ids
+        assert "n_hop1_3" not in proj_cut.n2_ids

@@ -30,6 +30,12 @@ package-dir = { "" = "src" }
 where = ["src"]
 
 [tool.setuptools.package-data]
+"ai_memory.nlp" = [
+    "data/*",
+]
+"ai_memory.nlp.data" = [
+    "*.zlib",
+]
 "ai_memory.ui" = [
     "static/*",
     "static/js/*",

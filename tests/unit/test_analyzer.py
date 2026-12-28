@@ -7,11 +7,13 @@ import subprocess
 import sys
 
 from ai_memory.nlp.analyzer import RuEnTextAnalyzer, is_morph_initialized
+from ai_memory.nlp.zipf import get_zipf_table, lookup_zipf, zipf_to_ic
 
 
 def test_lazy_pymorphy3_singleton_not_loaded_on_import() -> None:
     script = """
 from ai_memory.nlp.analyzer import RuEnTextAnalyzer, is_morph_initialized
+from ai_memory.nlp.zipf import get_zipf_table, lookup_zipf, zipf_to_ic
 assert is_morph_initialized() is False
 a = RuEnTextAnalyzer()
 # English-only token must not initialize pymorphy3
@@ -139,3 +141,39 @@ def test_phrase_normalization_and_lemmatization() -> None:
     assert "елка" in lem
     assert "ё" not in lem
     assert is_morph_initialized() is True
+
+
+def test_zipf_table_pos_salience_and_hyphenated_phrases() -> None:
+    table = get_zipf_table()
+    assert len(table) >= 20000
+    assert lookup_zipf("мочь") >= 6.0
+    assert lookup_zipf("do") >= 6.0
+    assert lookup_zipf("nonexistent_domain_xyz123") == 0.0
+    assert zipf_to_ic(0.0) == 1.0
+    assert zipf_to_ic(6.8) <= 0.11
+    assert zipf_to_ic(4.8) > zipf_to_ic(6.2)
+
+    analyzer = RuEnTextAnalyzer()
+
+    # Functional Russian POS (including hyphenated particles/pronouns) are softly penalized
+    for func_word in ("разве", "хотя", "надо", "все-таки", "что-то"):
+        tf = analyzer.lemmatize_token(func_word)
+        assert tf.is_functional_pos is True
+        assert 0.15 <= tf.pos_weight < 0.60
+
+    # Domain nouns and homonyms keep full POS weight
+    for noun_word in ("база", "данные", "печь", "стекло"):
+        tf = analyzer.lemmatize_token(noun_word)
+        assert tf.is_functional_pos is False
+        assert tf.pos_weight == 1.0
+
+    # Hyphenated Russian nouns lemmatize properly via pymorphy3
+    tf_plan = analyzer.lemmatize_token("бизнес-плана")
+    assert "бизнес-план" in tf_plan.lemmas
+    assert tf_plan.pos_weight == 1.0
+
+    # Phrase token groups split hyphenated compounds cleanly for trigger matching
+    pg = analyzer.phrase_token_groups("query-planner")
+    assert [g.raw_norm for g in pg] == ["query", "planner"]
+    pg_ru = analyzer.phrase_token_groups("база данных")
+    assert len(pg_ru) == 2

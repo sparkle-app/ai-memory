@@ -553,6 +553,7 @@ class TurnPipeline:
                     window_start_id=window_start_id,
                     max_pending_fallback_tokens=settings.max_pending_fallback_tokens,
                     cfg=self._config.retrieval,
+                    max_event_id=user_event.id,
                 )
                 pending_fallback_xml = pf_res.xml
                 pending_fallback_ids = pf_res.event_ids

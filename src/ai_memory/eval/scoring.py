@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from collections import Counter, defaultdict
 from collections.abc import Mapping, Sequence
+from functools import lru_cache
 from typing import Any
 
 from ai_memory.config import ProjectionConfig
@@ -12,6 +13,7 @@ from ai_memory.core.models import CandidateHit, Edge, Node, estimate_tokens
 from ai_memory.core.ports import TextAnalyzer
 from ai_memory.core.retrieval import ActivationResult, ProjectionResult
 from ai_memory.eval.dataset import CaseDistanceInfo, EvalCase
+from ai_memory.nlp.analyzer import RuEnTextAnalyzer
 
 SOFT_NOISE_TOKEN_CAP = 120
 MAX_MERGE_CHAIN_HOPS = 16
@@ -55,13 +57,23 @@ _NEGATIVE_OUTCOME_RANK: dict[str, int] = {
 }
 
 
-def _text_token_set(text: str, analyzer: TextAnalyzer) -> set[str]:
+_DEFAULT_RU_EN_ANALYZER = RuEnTextAnalyzer()
+
+
+@lru_cache(maxsize=8192)
+def _ru_en_text_token_set_cached(text: str) -> frozenset[str]:
+    return frozenset(_DEFAULT_RU_EN_ANALYZER.build_fts_document(text).split())
+
+
+def _text_token_set(text: str, analyzer: TextAnalyzer) -> frozenset[str]:
     if not text or not text.strip():
-        return set()
-    return set(analyzer.build_fts_document(text).split())
+        return frozenset()
+    if type(analyzer) is RuEnTextAnalyzer:
+        return _ru_en_text_token_set_cached(text)
+    return frozenset(analyzer.build_fts_document(text).split())
 
 
-def _alias_matches(alias: str, doc_tokens: set[str], analyzer: TextAnalyzer) -> bool:
+def _alias_matches(alias: str, doc_tokens: frozenset[str], analyzer: TextAnalyzer) -> bool:
     """Multi-word alias matches iff ALL meaningful tokens of the alias appear in `doc_tokens`."""
     if not alias or not alias.strip() or not doc_tokens:
         return False
@@ -69,7 +81,7 @@ def _alias_matches(alias: str, doc_tokens: set[str], analyzer: TextAnalyzer) -> 
     if analyzed.groups:
         return all(any(f in doc_tokens for f in grp.forms) for grp in analyzed.groups)
     # Fallback when alias consists solely of stopwords/punctuation (e.g., short literal)
-    raw_toks = set(analyzer.build_fts_document(alias).split())
+    raw_toks = _text_token_set(alias, analyzer)
     return bool(raw_toks) and raw_toks.issubset(doc_tokens)
 
 
@@ -528,11 +540,25 @@ def evaluate_case_result(
                 # gate_passed == True: inspect ActivationResult BEFORE projection truncation!
                 activated_map = activation.activated if activation is not None else {}
                 seed_ids = activation.seed_ids if activation is not None else ()
+                non_l0_cands = [
+                    act
+                    for nid, act in activated_map.items()
+                    if nid not in l0_ids and act.node.l0_status != "pinned"
+                ]
+                top_rank_score = max(
+                    (a.rank_score for a in non_l0_cands), default=0.0
+                )
+                beacon_rel_floor = (
+                    (projection_cfg.tail_cutoff_ratio * 0.20) * top_rank_score
+                    if projection_cfg.projection_mode == "gradient"
+                    else 0.0
+                )
                 reached_above_thresh = any(
                     (
                         tid in activated_map
                         and activated_map[tid].hop <= 2
                         and activated_map[tid].base_score >= projection_cfg.beacon_min_score
+                        and activated_map[tid].rank_score >= beacon_rel_floor
                     )
                     for tid in active_targets
                 )

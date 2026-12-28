@@ -288,10 +288,13 @@ class RetrievalConfig:
     w_triggers: float = 4.0
     w_summary: float = 1.5
     w_body: float = 1.0
-    k_sat: float = 2.5
+    k_sat: float = 6.0
+    pending_k_sat: float = 5.0
     trigger_floor: float = 0.75
     title_floor: float = 0.65
     overlap_floor_weight: float = 0.55
+    single_term_coord_min: float = 0.30
+    content_ic_threshold: float = 0.35
     tau_gate: float = 0.45
     rrf_k: int = 60
     max_seeds: int = 5
@@ -306,6 +309,11 @@ class RetrievalConfig:
     tau_pending: float = 0.48
     pending_overlap_floor_weight: float = 0.70
     pending_max_fragments: int = 3
+    pending_candidate_limit: int = 30
+    df_smoothing_prior: float = 100.0
+    fts_filler_zipf_threshold: float = 5.80
+    fts_filler_df_ratio: float = 0.18
+    ic_match_full_weight: float = 0.50
 
     def __post_init__(self) -> None:
         _require_int("max_query_terms", self.max_query_terms, min_value=1)
@@ -315,11 +323,24 @@ class RetrievalConfig:
         _require_float("w_summary", self.w_summary, min_value=0.0)
         _require_float("w_body", self.w_body, min_value=0.0)
         _require_float("k_sat", self.k_sat, min_exclusive=0.0)
+        _require_float("pending_k_sat", self.pending_k_sat, min_exclusive=0.0)
         _require_float("trigger_floor", self.trigger_floor, min_value=0.0, max_value=1.0)
         _require_float("title_floor", self.title_floor, min_value=0.0, max_value=1.0)
         _require_float(
             "overlap_floor_weight",
             self.overlap_floor_weight,
+            min_value=0.0,
+            max_value=1.0,
+        )
+        _require_float(
+            "single_term_coord_min",
+            self.single_term_coord_min,
+            min_value=0.0,
+            max_value=1.0,
+        )
+        _require_float(
+            "content_ic_threshold",
+            self.content_ic_threshold,
             min_value=0.0,
             max_value=1.0,
         )
@@ -347,6 +368,28 @@ class RetrievalConfig:
             max_value=1.0,
         )
         _require_int("pending_max_fragments", self.pending_max_fragments, min_value=1)
+        _require_int(
+            "pending_candidate_limit", self.pending_candidate_limit, min_value=1
+        )
+        _require_float("df_smoothing_prior", self.df_smoothing_prior, min_exclusive=0.0)
+        _require_float(
+            "fts_filler_zipf_threshold",
+            self.fts_filler_zipf_threshold,
+            min_value=0.0,
+            max_value=10.0,
+        )
+        _require_float(
+            "fts_filler_df_ratio",
+            self.fts_filler_df_ratio,
+            min_exclusive=0.0,
+            max_value=1.0,
+        )
+        _require_float(
+            "ic_match_full_weight",
+            self.ic_match_full_weight,
+            min_exclusive=0.0,
+            max_value=2.0,
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -367,6 +410,7 @@ class ProjectionConfig:
     n1_bridge_min_score: float = 0.70
     n2_min_score: float = 0.25
     beacon_min_score: float = 0.12
+    tail_cutoff_ratio: float = 0.60
     max_tool_rounds: int = 4
     max_expands_per_turn: int = 6
     max_merge_redirect_hops: int = 16
@@ -400,6 +444,9 @@ class ProjectionConfig:
         _require_float("n2_min_score", self.n2_min_score, min_value=0.0, max_value=1.0)
         _require_float(
             "beacon_min_score", self.beacon_min_score, min_value=0.0, max_value=1.0
+        )
+        _require_float(
+            "tail_cutoff_ratio", self.tail_cutoff_ratio, min_value=0.0, max_value=0.99
         )
         _require_int("max_tool_rounds", self.max_tool_rounds, min_value=1)
         _require_int("max_expands_per_turn", self.max_expands_per_turn, min_value=1)

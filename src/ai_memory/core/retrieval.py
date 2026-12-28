@@ -32,9 +32,11 @@ from ai_memory.core.models import (
     Edge,
     Event,
     Node,
+    TokenForms,
     estimate_tokens,
 )
 from ai_memory.core.ports import CandidateChannel, StoragePort, TextAnalyzer
+from ai_memory.nlp.zipf import zipf_to_ic
 
 RELATION_MULT: dict[str, float] = {
     "contradicts": 1.15,
@@ -109,6 +111,193 @@ class PendingFallbackResult:
     tokens_used: int
 
 
+@dataclass(frozen=True, slots=True)
+class _QueryIcPlan:
+    """Per-group continuous Information Content (Zipf + smoothed L2-DF + POS) & filtered FTS query."""
+
+    effective_fts_query: str
+    group_ics: tuple[float, ...]
+    total_ic: float
+    content_group_count: int
+    form_ic_map: dict[str, float]
+    total_docs: int
+    df_map: dict[str, int]
+
+
+def _quote_fts_term(term: str) -> str:
+    clean = term.replace('"', "").strip()
+    return f'"{clean}"'
+
+
+def _format_fts_query_from_groups(groups: Sequence[TokenForms]) -> str:
+    if not groups:
+        return ""
+    parts: list[str] = []
+    for grp in groups:
+        quoted = [
+            _quote_fts_term(f) for f in grp.forms if f.replace('"', "").strip()
+        ]
+        if not quoted:
+            continue
+        if len(quoted) == 1:
+            parts.append(quoted[0])
+        else:
+            parts.append("(" + " OR ".join(quoted) + ")")
+    return " OR ".join(parts)
+
+
+def _phrase_groups(analyzer: TextAnalyzer, phrase: str) -> tuple[TokenForms, ...]:
+    fn = getattr(analyzer, "phrase_token_groups", None)
+    if callable(fn):
+        return fn(phrase)
+    return analyzer.analyze(phrase).groups
+
+
+def _local_df_to_ic(df: int, total_docs: int, prior: float) -> tuple[float, float]:
+    """Return `(p_local, ic_local)` with Dirichlet smoothing against small-N cold-start collapse."""
+    if total_docs <= 0 or df <= 0:
+        return 0.0, 1.0
+    p_local = df / (total_docs + prior)
+    if p_local <= 0.02:
+        return p_local, 1.0
+    # Linear in Shannon self-information (-log10(p)) from p=0.02 (1.70) to p=0.30 (0.52)
+    ic_local = 0.10 + 0.90 * ((-math.log10(p_local) - 0.52) / (1.70 - 0.52))
+    return p_local, max(0.10, min(1.0, ic_local))
+
+
+def _compute_query_ic_plan(
+    storage: StoragePort,
+    analyzed_query: AnalyzedText,
+    cfg: RetrievalConfig,
+    *,
+    max_event_id: int | None = None,
+) -> _QueryIcPlan:
+    """Compute continuous per-group IC (Zipf + L2-DF + POS) and conservative MATCH query."""
+    groups = analyzed_query.groups
+    if not groups:
+        return _QueryIcPlan(
+            effective_fts_query="",
+            group_ics=(),
+            total_ic=0.0,
+            content_group_count=0,
+            form_ic_map={},
+            total_docs=0,
+            df_map={},
+        )
+
+    lookup_keys = [
+        (grp.lemmas[0] if grp.lemmas else grp.raw_norm) for grp in groups
+    ]
+    df_fn = getattr(storage, "get_events_fts_term_df", None)
+    if callable(df_fn):
+        total_docs, df_map = df_fn(lookup_keys, max_event_id=max_event_id)
+    else:
+        total_docs, df_map = 0, {}
+
+    group_ics: list[float] = []
+    match_groups: list[TokenForms] = []
+    form_ic_map: dict[str, float] = {}
+    content_count = 0
+    for grp, key in zip(groups, lookup_keys):
+        ic_zipf = zipf_to_ic(grp.zipf)
+        df = df_map.get(key, 0)
+        p_local, ic_local = _local_df_to_ic(df, total_docs, cfg.df_smoothing_prior)
+        ic = max(0.05, min(ic_zipf, ic_local) * grp.pos_weight)
+        group_ics.append(ic)
+        if ic >= cfg.content_ic_threshold:
+            content_count += 1
+        for form in grp.forms:
+            prev = form_ic_map.get(form)
+            if prev is None or ic > prev:
+                form_ic_map[form] = ic
+
+        is_low_ic_filler = (
+            grp.is_functional_pos
+            or (grp.zipf >= cfg.fts_filler_zipf_threshold)
+            or (total_docs > 0 and p_local >= cfg.fts_filler_df_ratio)
+        )
+        if not is_low_ic_filler:
+            match_groups.append(grp)
+
+    if match_groups:
+        effective_fts_query = _format_fts_query_from_groups(match_groups)
+    else:
+        # Safe fallback: when the entire query consists of high-frequency/functional tokens,
+        # keep original MATCH query and let low IC weights damp scoring below tau_gate.
+        effective_fts_query = analyzed_query.fts_query
+
+    return _QueryIcPlan(
+        effective_fts_query=effective_fts_query,
+        group_ics=tuple(group_ics),
+        total_ic=sum(group_ics),
+        content_group_count=content_count,
+        form_ic_map=form_ic_map,
+        total_docs=total_docs,
+        df_map=df_map,
+    )
+
+
+def _coordination_factor(
+    *,
+    content_group_count: int,
+    matched_content_count: int,
+    ic_coverage: float,
+    single_term_coord_min: float,
+) -> float:
+    """Standard Lucene-style coordination factor against 1-term accidental hits on multi-term queries."""
+    if content_group_count <= 1 or matched_content_count >= 2:
+        return 1.0
+    if matched_content_count == 1:
+        return max(single_term_coord_min, min(1.0, ic_coverage))
+    # Only low-IC filler tokens matched
+    return single_term_coord_min * ic_coverage
+
+
+def _phrase_token_ic(tg: TokenForms, ic_plan: _QueryIcPlan) -> float:
+    """Look up a matched phrase token's IC from the query IC plan (fallback to Zipf*POS)."""
+    best: float | None = None
+    for form in tg.forms:
+        val = ic_plan.form_ic_map.get(form)
+        if val is not None and (best is None or val > best):
+            best = val
+    if best is not None:
+        return best
+    return max(0.05, zipf_to_ic(tg.zipf) * tg.pos_weight)
+
+
+def _trigger_df_specificity(phrase_len: int, trigger_node_df: int) -> float:
+    """Compute active-node trigger IDF specificity factor (shared by phrase and union floors)."""
+    df_extra = max(0, trigger_node_df - 1)
+    if phrase_len >= 2:
+        # Multi-word phrase match: gentle IDF damping only across broad topic clusters.
+        return 1.0 / (1.0 + 0.05 * df_extra)
+    return 1.0 / (1.0 + 0.50 * df_extra)
+
+
+def _differentiated_phrase_floor(
+    base_floor: float,
+    phrase_groups: Sequence[TokenForms],
+    ic_plan: _QueryIcPlan,
+    *,
+    trigger_node_df: int = 1,
+) -> float:
+    """Compute specificity-aware trigger/title floor (token IC + query share + L1 trigger IDF)."""
+    if not phrase_groups:
+        return 0.0
+    total_query_ic = max(1e-6, ic_plan.total_ic)
+    phrase_ic = sum(_phrase_token_ic(tg, ic_plan) for tg in phrase_groups)
+    df_spec = _trigger_df_specificity(len(phrase_groups), trigger_node_df)
+    if len(phrase_groups) >= 2:
+        return base_floor * min(1.0, phrase_ic) * df_spec
+    # Single-word trigger/title: scales with term IC, active-node specificity (IDF), and
+    # share of query explained (rare proper/technical terms with ic >= 0.95 keep full share
+    # even inside long conversational questions, while everyday nouns damp by query share).
+    base_share = 0.20 + 0.80 * min(1.0, (phrase_ic / total_query_ic) / 0.50)
+    rarity_bonus = max(0.0, min(1.0, (phrase_ic - 0.70) / 0.25))
+    share_factor = base_share + (1.0 - base_share) * rarity_bonus
+    return base_floor * min(1.0, phrase_ic) * share_factor * df_spec
+
+
 class Fts5CandidateChannel:
     """Sole MVP CandidateChannel: lemmatized FTS5 over active nodes + triggers (§4.2)."""
 
@@ -128,8 +317,12 @@ class Fts5CandidateChannel:
         if not analyzed_query.groups or not analyzed_query.fts_query or limit < 1:
             return []
 
+        ic_plan = _compute_query_ic_plan(self._storage, analyzed_query, self._cfg)
+        if not ic_plan.effective_fts_query:
+            return []
+
         rows = self._storage.search_nodes_fts(
-            analyzed_query.fts_query,
+            ic_plan.effective_fts_query,
             w_title=self._cfg.w_title,
             w_triggers=self._cfg.w_triggers,
             w_summary=self._cfg.w_summary,
@@ -144,11 +337,32 @@ class Fts5CandidateChannel:
             form for grp in query_groups for form in grp.forms if form
         }
         num_query_groups = len(query_groups)
+        total_ic = max(1e-6, ic_plan.total_ic)
+
+        # Pre-collect matched triggers per candidate row so we can batch-query active-node DF once.
+        matched_trigs_per_row: list[list[tuple[str, tuple[TokenForms, ...]]]] = []
+        all_matched_trig_phrases: list[str] = []
+        for row in rows:
+            row_trigs: list[tuple[str, tuple[TokenForms, ...]]] = []
+            for norm_phrase, _lem_phrase in row.triggers:
+                trig_groups = _phrase_groups(self._analyzer, norm_phrase)
+                if trig_groups and all(
+                    any(f in query_all_forms for f in tg.forms) for tg in trig_groups
+                ):
+                    row_trigs.append((norm_phrase, trig_groups))
+                    all_matched_trig_phrases.append(norm_phrase)
+            matched_trigs_per_row.append(row_trigs)
+
+        trig_df_fn = getattr(self._storage, "get_trigger_node_df", None)
+        if all_matched_trig_phrases and callable(trig_df_fn):
+            trig_df_map: dict[str, int] = trig_df_fn(all_matched_trig_phrases)
+        else:
+            trig_df_map = {}
 
         hits: list[CandidateHit] = []
-        for row in rows:
+        for row, row_trigs in zip(rows, matched_trigs_per_row):
             raw_pos = max(0.0, -float(row.raw_bm25))
-            bm25_norm = raw_pos / (raw_pos + self._cfg.k_sat)
+            bm25_raw_norm = raw_pos / (raw_pos + self._cfg.k_sat)
 
             node_tokens: set[str] = (
                 set(row.fts_title.split())
@@ -156,39 +370,78 @@ class Fts5CandidateChannel:
                 | set(row.fts_summary.split())
                 | set(row.fts_body.split())
             )
-            matched_terms: list[str] = [
-                grp.raw_norm
-                for grp in query_groups
-                if any(f in node_tokens for f in grp.forms)
-            ]
-            query_coverage = len(matched_terms) / num_query_groups
+            matched_terms: list[str] = []
+            matched_ic = 0.0
+            matched_content_count = 0
+            for grp, g_ic in zip(query_groups, ic_plan.group_ics):
+                if any(f in node_tokens for f in grp.forms):
+                    matched_terms.append(grp.raw_norm)
+                    matched_ic += g_ic
+                    if g_ic >= self._cfg.content_ic_threshold:
+                        matched_content_count += 1
 
-            # 1) trigger_floor: checked strictly per individual trigger row (never merged fts_triggers!)
+            ic_coverage = matched_ic / total_ic
+            ic_damping = min(1.0, matched_ic / self._cfg.ic_match_full_weight)
+            coord = _coordination_factor(
+                content_group_count=ic_plan.content_group_count,
+                matched_content_count=matched_content_count,
+                ic_coverage=ic_coverage,
+                single_term_coord_min=self._cfg.single_term_coord_min,
+            )
+            bm25_norm = bm25_raw_norm * ic_damping * coord
+
+            # 1) Differentiated trigger_floor: checked strictly per individual trigger row
             matched_triggers: list[str] = []
-            for norm_phrase, _lem_phrase in row.triggers:
-                trig_groups = self._analyzer.analyze(norm_phrase).groups
-                if trig_groups and all(
-                    any(f in query_all_forms for f in tg.forms) for tg in trig_groups
-                ):
-                    matched_triggers.append(norm_phrase)
-            trigger_floor = self._cfg.trigger_floor if matched_triggers else 0.0
-
-            # 2) title_floor: all meaningful tokens of node.title matched query
-            if row.title:
-                title_groups = self._analyzer.analyze(row.title).groups
-                title_matched = bool(title_groups) and all(
-                    any(f in query_all_forms for f in tg.forms) for tg in title_groups
+            trigger_floor = 0.0
+            matched_trig_token_ics: dict[tuple[str, ...], float] = {}
+            for norm_phrase, trig_groups in row_trigs:
+                matched_triggers.append(norm_phrase)
+                t_df = max(1, trig_df_map.get(norm_phrase, 1))
+                tr_score = _differentiated_phrase_floor(
+                    self._cfg.trigger_floor,
+                    trig_groups,
+                    ic_plan,
+                    trigger_node_df=t_df,
                 )
+                if tr_score > trigger_floor:
+                    trigger_floor = tr_score
+                df_spec = _trigger_df_specificity(len(trig_groups), t_df)
+                for tg in trig_groups:
+                    t_ic = _phrase_token_ic(tg, ic_plan) * df_spec
+                    prev = matched_trig_token_ics.get(tg.forms)
+                    if prev is None or t_ic > prev:
+                        matched_trig_token_ics[tg.forms] = t_ic
+            if len(matched_trig_token_ics) >= 2:
+                # Multiple distinct trigger tokens corroborated on the same node (e.g., БД + WAL + ёжик)
+                union_ic = sum(matched_trig_token_ics.values())
+                union_floor = self._cfg.trigger_floor * min(1.0, union_ic / 1.5)
+                if union_floor > trigger_floor:
+                    trigger_floor = union_floor
+
+            # 2) Differentiated title_floor: all meaningful tokens of node.title matched query
+            title_floor = 0.0
+            if row.title:
+                title_groups = _phrase_groups(self._analyzer, row.title)
+                if title_groups and all(
+                    any(f in query_all_forms for f in tg.forms) for tg in title_groups
+                ):
+                    title_floor = _differentiated_phrase_floor(
+                        self._cfg.title_floor, title_groups, ic_plan
+                    )
             else:
                 title_toks = set(row.fts_title.split())
-                title_matched = bool(title_toks) and title_toks.issubset(query_all_forms)
-            title_floor = self._cfg.title_floor if title_matched else 0.0
+                if title_toks and title_toks.issubset(query_all_forms):
+                    title_floor = self._cfg.title_floor * ic_damping
 
-            # 3) overlap_floor: active when >=2 query groups matched OR 1-term query matched
-            if len(matched_terms) >= 2 or (
-                num_query_groups == 1 and len(matched_terms) == 1
+            # 3) overlap_floor: active when >=2 content groups matched OR short <=1-content query matched
+            if matched_content_count >= 2 or (
+                ic_plan.content_group_count <= 1
+                and (num_query_groups == 1 or matched_content_count == 1)
+                and len(matched_terms) >= 1
             ):
-                overlap_floor = self._cfg.overlap_floor_weight * query_coverage
+                overlap_floor = (
+                    self._cfg.overlap_floor_weight * ic_coverage * ic_damping
+                )
             else:
                 overlap_floor = 0.0
 
@@ -621,16 +874,25 @@ class ProjectionBuilder:
         protected_n2_ids: set[str] = set()
 
         if mode == "gradient":
+            top_rank_score = max(a.rank_score for a in candidates)
+            primary_rel_floor = cfg.tail_cutoff_ratio * top_rank_score
+            # Hop-2 beacons naturally decay by gamma_hop1 * gamma_hop2 / sqrt(deg) (~0.16-0.22),
+            # so scale beacon tail cutoff proportionally (0.20x) to preserve genuine 2-hop beacons.
+            beacon_rel_floor = (cfg.tail_cutoff_ratio * 0.20) * top_rank_score
+
             # 1) N1 tier: hop==0 >= n1_seed_min_score OR hop==1 bridge (k>=2) >= n1_bridge_min_score
             n1_eligible = sorted(
                 [
                     a
                     for a in candidates
-                    if (a.hop == 0 and a.base_score >= cfg.n1_seed_min_score)
-                    or (
-                        a.hop == 1
-                        and a.seed_count >= 2
-                        and a.base_score >= cfg.n1_bridge_min_score
+                    if a.rank_score >= primary_rel_floor
+                    and (
+                        (a.hop == 0 and a.base_score >= cfg.n1_seed_min_score)
+                        or (
+                            a.hop == 1
+                            and a.seed_count >= 2
+                            and a.base_score >= cfg.n1_bridge_min_score
+                        )
                     )
                 ],
                 key=_sort_key,
@@ -671,7 +933,7 @@ class ProjectionBuilder:
                 )
             )
 
-            # 3) N2 tier: protected rejected_option neighbors first, then hop<=1 >= n2_min_score
+            # 3) N2 tier: protected rejected_option neighbors first, then hop<=1 >= n2_min_score & tail_cutoff
             n2_pool: list[Node] = []
             for rn in rake_nodes:
                 if rn.node_id not in chosen_ids:
@@ -685,6 +947,7 @@ class ProjectionBuilder:
                     if a.node.node_id not in chosen_ids
                     and a.hop <= 1
                     and a.base_score >= cfg.n2_min_score
+                    and a.rank_score >= primary_rel_floor
                 ],
                 key=_sort_key,
             )
@@ -700,7 +963,7 @@ class ProjectionBuilder:
                 n2_nodes = n2_pool + [a.node for a in regular_n2[:remaining_n2_slots]]
                 chosen_ids |= {n.node_id for n in n2_nodes}
 
-            # 4) Beacon tier: remaining hop<=2 >= beacon_min_score (including overflow from N1/N2)
+            # 4) Beacon tier: remaining hop<=2 >= beacon_min_score & scaled tail_cutoff
             beacon_eligible = sorted(
                 [
                     a
@@ -708,35 +971,69 @@ class ProjectionBuilder:
                     if a.node.node_id not in chosen_ids
                     and a.hop <= 2
                     and a.base_score >= cfg.beacon_min_score
+                    and a.rank_score >= beacon_rel_floor
                 ],
                 key=_sort_key,
             )
             beacon_nodes = [a.node for a in beacon_eligible[: cfg.max_beacons]]
 
-            # 5) Bottom-up graceful budget degradation: beacon->drop, N2->beacon, N1->N2
+            # 5) Balanced graceful budget degradation: trim weakest excess tail (beacons > 2,
+            #    non-protected N2 > 2), then demote secondary N1 -> N2 BEFORE wiping out the
+            #    remaining N2/Beacon gradient, preserving rake-protected rejected_option nodes.
+            min_reserved_beacons = min(2, cfg.max_beacons)
+            min_reserved_n2 = min(2, cfg.max_n2_nodes)
+
+            def _insert_demoted_n1(node: Node) -> None:
+                if cfg.max_n2_nodes > 0:
+                    insert_pos = sum(
+                        1 for n in n2_nodes if n.node_id in protected_n2_ids
+                    )
+                    n2_nodes.insert(insert_pos, node)
+                elif cfg.max_beacons > 0:
+                    beacon_nodes.insert(0, node)
+
+            def _last_non_protected_n2_idx() -> int | None:
+                return next(
+                    (
+                        idx
+                        for idx in range(len(n2_nodes) - 1, -1, -1)
+                        if n2_nodes[idx].node_id not in protected_n2_ids
+                    ),
+                    None,
+                )
+
             rendered = _render_recalled_memory(n1_nodes, n2_nodes, beacon_nodes)
             while rendered and estimate_tokens(rendered) > budget:
-                if beacon_nodes:
+                # Phase A: trim weakest excess beacons down to reserved floor
+                if len(beacon_nodes) > min_reserved_beacons:
+                    beacon_nodes.pop()
+                # Phase B: trim weakest excess non-protected N2 down to reserved floor
+                elif (
+                    len(n2_nodes) > min_reserved_n2
+                    and _last_non_protected_n2_idx() is not None
+                ):
+                    idx_drop = _last_non_protected_n2_idx()
+                    assert idx_drop is not None
+                    n2_nodes.pop(idx_drop)
+                # Phase C: demote secondary N1 -> N2 BEFORE wiping out reserved N2/Beacons
+                elif len(n1_nodes) > 1:
+                    _insert_demoted_n1(n1_nodes.pop())
+                # Phase D: trim remaining beacons
+                elif beacon_nodes:
                     beacon_nodes.pop()
                 else:
-                    # Prefer demoting a non-protected N2 -> beacon first
-                    non_prot_idx = next(
-                        (
-                            idx
-                            for idx in range(len(n2_nodes) - 1, -1, -1)
-                            if n2_nodes[idx].node_id not in protected_n2_ids
-                        ),
-                        None,
-                    )
+                    # Phase E: demote remaining non-protected N2 -> beacon, then top N1 -> N2, then protected N2
+                    non_prot_idx = _last_non_protected_n2_idx()
                     if non_prot_idx is not None:
                         demoted = n2_nodes.pop(non_prot_idx)
-                        beacon_nodes.append(demoted)
+                        if cfg.max_beacons > 0:
+                            beacon_nodes.append(demoted)
                     elif n1_nodes:
-                        demoted = n1_nodes.pop()
-                        n2_nodes.append(demoted)
+                        _insert_demoted_n1(n1_nodes.pop())
                     elif n2_nodes:
                         demoted = n2_nodes.pop()
-                        beacon_nodes.append(demoted)
+                        if cfg.max_beacons > 0:
+                            beacon_nodes.append(demoted)
                     else:
                         break
                 rendered = _render_recalled_memory(n1_nodes, n2_nodes, beacon_nodes)
@@ -802,31 +1099,58 @@ def retrieve_pending_fallback(
     ):
         return PendingFallbackResult(xml="", events=(), event_ids=(), tokens_used=0)
 
+    ic_plan = _compute_query_ic_plan(
+        storage, analyzed_query, rcfg, max_event_id=max_event_id
+    )
+    if not ic_plan.effective_fts_query:
+        return PendingFallbackResult(xml="", events=(), event_ids=(), tokens_used=0)
+
     raw_hits = storage.search_events_fts(
-        analyzed_query.fts_query,
+        ic_plan.effective_fts_query,
         pending_only=True,
         exclude_session_id=session_id,
         before_event_id=window_start_id,
         max_event_id=max_event_id,
-        limit=max(10, rcfg.pending_max_fragments * 3),
+        limit=max(rcfg.pending_candidate_limit, rcfg.pending_max_fragments * 3),
     )
     if not raw_hits:
         return PendingFallbackResult(xml="", events=(), event_ids=(), tokens_used=0)
 
     query_groups = analyzed_query.groups
     num_query_groups = len(query_groups)
+    total_ic = max(1e-6, ic_plan.total_ic)
     scored: list[tuple[float, Event]] = []
 
     for hit in raw_hits:
         raw_pos = max(0.0, -float(hit.raw_bm25))
-        bm25_norm = raw_pos / (raw_pos + rcfg.k_sat)
+        bm25_raw_norm = raw_pos / (raw_pos + rcfg.pending_k_sat)
         event_tokens = set(analyzer.build_fts_document(hit.event.content).split())
-        matched_count = sum(
-            1 for grp in query_groups if any(f in event_tokens for f in grp.forms)
+        matched_count = 0
+        matched_content_count = 0
+        matched_ic = 0.0
+        for grp, g_ic in zip(query_groups, ic_plan.group_ics):
+            if any(f in event_tokens for f in grp.forms):
+                matched_count += 1
+                matched_ic += g_ic
+                if g_ic >= rcfg.content_ic_threshold:
+                    matched_content_count += 1
+        ic_coverage = matched_ic / total_ic
+        ic_damping = min(1.0, matched_ic / rcfg.ic_match_full_weight)
+        coord = _coordination_factor(
+            content_group_count=ic_plan.content_group_count,
+            matched_content_count=matched_content_count,
+            ic_coverage=ic_coverage,
+            single_term_coord_min=rcfg.single_term_coord_min,
         )
-        query_coverage = matched_count / num_query_groups
-        if matched_count >= 2 or (num_query_groups == 1 and matched_count == 1):
-            pending_overlap_floor = rcfg.pending_overlap_floor_weight * query_coverage
+        bm25_norm = bm25_raw_norm * ic_damping * coord
+        if matched_content_count >= 2 or (
+            ic_plan.content_group_count <= 1
+            and (num_query_groups == 1 or matched_content_count == 1)
+            and matched_count >= 1
+        ):
+            pending_overlap_floor = (
+                rcfg.pending_overlap_floor_weight * ic_coverage * ic_damping
+            )
         else:
             pending_overlap_floor = 0.0
         score = min(1.0, max(bm25_norm, pending_overlap_floor))

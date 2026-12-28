@@ -160,3 +160,10 @@ ai-memory bench --mode live --base-url http://127.0.0.1:1235/v1 --model qwen/qwe
 # Полный набор юнит-, интеграционных и приёмочных тестов (deterministic)
 pytest -v
 ```
+
+---
+
+## Лицензия и сторонние данные
+
+- Исходный код `ai-memory` распространяется под лицензией **MIT** ([`LICENSE`](LICENSE)).
+- Встроенный компактный частотный словарь лемм `src/ai_memory/nlp/data/ru_en_zipf.zlib` (~108 КБ, используется для непрерывной оценки информативности токенов без дополнительных runtime-зависимостей) является производным набором данных от `HermitDave/FrequencyWords` (`ru_50k` / `en_50k`, OpenSubtitles 2018) и распространяется отдельно под лицензией **CC BY-SA 4.0** — подробности и воспроизводимый генератор (`scripts/build_ru_en_zipf.py`) указаны в [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
