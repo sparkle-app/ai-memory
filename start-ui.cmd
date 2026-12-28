@@ -93,12 +93,11 @@ exit /b 0
 
 :check_status
 where curl.exe >nul 2>nul
-if not errorlevel 1 (
-  curl.exe -fsS -o nul -I --connect-timeout 1 --max-time 2 "%STATUS_URL%" >nul 2>nul
-  exit /b %errorlevel%
-)
-if exist "%PY_EXE%" (
-  "%PY_EXE%" -c "import sys, urllib.request; req = urllib.request.Request(sys.argv[1], method='HEAD'); resp = urllib.request.urlopen(req, timeout=2); sys.exit(0 if 200 <= resp.status < 300 else 1)" "%STATUS_URL%" >nul 2>nul
-  exit /b %errorlevel%
-)
-exit /b 1
+if errorlevel 1 goto :check_status_py
+curl.exe -fsS -o nul -I --connect-timeout 1 --max-time 2 "%STATUS_URL%" >nul 2>nul
+exit /b %errorlevel%
+
+:check_status_py
+if not exist "%PY_EXE%" exit /b 1
+"%PY_EXE%" -c "import sys, urllib.request; req = urllib.request.Request(sys.argv[1], method='HEAD'); resp = urllib.request.urlopen(req, timeout=2); sys.exit(0 if 200 <= resp.status < 300 else 1)" "%STATUS_URL%" >nul 2>nul
+exit /b %errorlevel%
