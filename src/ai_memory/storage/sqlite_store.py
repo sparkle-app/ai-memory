@@ -2229,7 +2229,7 @@ class SQLiteStore:
 
                 session_tick_bumped = False
                 session_seq_cache: dict[str, int] = {}
-                anonymous_tick_bumped = False
+                anonymous_seq: int | None = None
                 reuse_per_session = seq_mode == "session" and reuse_session_seq
 
                 for turn_items in turns_with_events:
@@ -2296,11 +2296,16 @@ class SQLiteStore:
                                     else:
                                         item_seq = cur_seq
                             else:
-                                if sleep_status != "skipped" and not anonymous_tick_bumped:
-                                    cur_seq += 1
-                                    ticks_added += 1
-                                    anonymous_tick_bumped = True
-                                item_seq = cur_seq
+                                if anonymous_seq is None:
+                                    if sleep_status != "skipped":
+                                        cur_seq += 1
+                                        ticks_added += 1
+                                        anonymous_seq = cur_seq
+                                        item_seq = anonymous_seq
+                                    else:
+                                        item_seq = cur_seq
+                                else:
+                                    item_seq = anonymous_seq
                         else:
                             item_seq = turn_seq
                         meta_json = _canonical_json(dict(item.get("metadata") or {}))

@@ -817,6 +817,14 @@ def run_eval(
         raise ValidationError(
             f"Unsupported mode {mode!r}; allowed: {sorted(ALLOWED_EVAL_MODES)}"
         )
+    if seq_mode not in ("turns", "session"):
+        raise ValidationError(f"Unsupported seq_mode: {seq_mode!r}")
+    if (
+        isinstance(forgetting_interval_turns, bool)
+        or not isinstance(forgetting_interval_turns, int)
+        or forgetting_interval_turns < 1
+    ):
+        raise ValidationError("forgetting_interval_turns must be an int >= 1")
     if mode == "retrieval_and_solver" and solver_llm is None:
         raise ValidationError("mode='retrieval_and_solver' requires solver_llm")
 

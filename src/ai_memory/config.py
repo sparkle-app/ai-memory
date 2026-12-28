@@ -562,6 +562,10 @@ class SleepConfig:
     strict_batch_atomicity: bool = True
     drop_invalid_ops_after_max_retries: bool = False
     pre_retrieval_limit: int = 25
+    pre_retrieval_max_tokens: int = 3500
+    pre_retrieval_n1_limit: int = 8
+    max_retry_context_tokens: int = 18000
+    escalation_retries: int = 2
     default_tokens_per_minute: float = 1500.0
     lock_timeout_sec: float = 5.0
 
@@ -575,6 +579,20 @@ class SleepConfig:
         if not isinstance(self.drop_invalid_ops_after_max_retries, bool):
             raise ConfigError("drop_invalid_ops_after_max_retries must be a bool")
         _require_int("pre_retrieval_limit", self.pre_retrieval_limit, min_value=1)
+        _require_int(
+            "pre_retrieval_max_tokens", self.pre_retrieval_max_tokens, min_value=256
+        )
+        _require_int(
+            "pre_retrieval_n1_limit", self.pre_retrieval_n1_limit, min_value=0
+        )
+        _require_int(
+            "max_retry_context_tokens", self.max_retry_context_tokens, min_value=2048
+        )
+        _require_int("escalation_retries", self.escalation_retries, min_value=0)
+        if self.escalation_retries > 4:
+            raise ConfigError(
+                f"escalation_retries must be <= 4, got {self.escalation_retries}"
+            )
         _require_float(
             "default_tokens_per_minute",
             self.default_tokens_per_minute,

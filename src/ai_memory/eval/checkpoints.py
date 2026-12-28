@@ -389,11 +389,19 @@ def build_checkpoints(
     """Build or resume chronological O(N) SQLite checkpoints under `<suite_dir>/.lock`."""
     if seq_mode not in ("turns", "session"):
         raise ValidationError(f"Unsupported seq_mode: {seq_mode!r}")
-    if isinstance(forgetting_interval_turns, bool) or forgetting_interval_turns < 1:
+    if (
+        isinstance(forgetting_interval_turns, bool)
+        or not isinstance(forgetting_interval_turns, int)
+        or forgetting_interval_turns < 1
+    ):
         raise ValidationError("forgetting_interval_turns must be an int >= 1")
-    if limit_batches is not None and (isinstance(limit_batches, bool) or limit_batches < 1):
+    if limit_batches is not None and (
+        isinstance(limit_batches, bool) or not isinstance(limit_batches, int) or limit_batches < 1
+    ):
         raise ValidationError("limit_batches must be an int >= 1")
-    if limit_cases is not None and (isinstance(limit_cases, bool) or limit_cases < 1):
+    if limit_cases is not None and (
+        isinstance(limit_cases, bool) or not isinstance(limit_cases, int) or limit_cases < 1
+    ):
         raise ValidationError("limit_cases must be an int >= 1")
 
     corpus, _distances = validate_dataset_and_parse(suite_dir, dataset)
@@ -594,6 +602,9 @@ def build_checkpoints(
                     pending_now = store.get_unprocessed_events()
                     if not pending_now:
                         if want_forgetting:
+                            if should_stop is not None and should_stop():
+                                stopped_reason = "stopped_by_user"
+                                return False
                             # Run maintenance forgetting at 0 pending only when explicitly requested
                             t_b0 = time.perf_counter()
                             rep_f = sleep_pipeline.run_sleep(

@@ -129,7 +129,11 @@ def _append_fallback_schema(system_prompt: str, schema: dict[str, Any], include_
     )
 
 
-def build_retry_feedback_message(errors: Sequence[ValidationErrorDetail]) -> dict[str, Any]:
+def build_retry_feedback_message(
+    errors: Sequence[ValidationErrorDetail],
+    *,
+    targeted_excerpt_json: str | None = None,
+) -> dict[str, Any]:
     """Format structured Tier-2 REJECT_RETRY errors for Archivist self-correction (§6.2)."""
     lines = [
         "Предыдущий JSON отклонён детерминированным валидатором Tier-2. "
@@ -140,7 +144,31 @@ def build_retry_feedback_message(errors: Sequence[ValidationErrorDetail]) -> dic
             f"- [{err.op_type}#{err.op_index}] field={err.field!r} "
             f"code={err.error_code}: {err.hint}"
         )
+    if targeted_excerpt_json:
+        lines.append("")
+        lines.append("Проблемные фрагменты предыдущего ответа (для точечного исправления):")
+        lines.append(targeted_excerpt_json)
     return {"role": "user", "content": "\n".join(lines)}
+
+
+def build_overflow_retry_message(
+    *,
+    shrunk_pre_retrieval: bool = False,
+) -> dict[str, Any]:
+    """Concise recovery instruction after truncated/empty output without appending broken JSON."""
+    if shrunk_pre_retrieval:
+        text = (
+            "Предыдущий ответ был обрезан по лимиту длины или оказался пустым; "
+            "контекст pre-retrieval сокращён. Верни лаконичный, синтаксически полный "
+            "JSON-объект строго по схеме без повторений и лишних рассуждений."
+        )
+    else:
+        text = (
+            "Предыдущий ответ был обрезан по лимиту длины или оказался пустым. "
+            "Верни лаконичный, синтаксически полный JSON-объект строго по схеме "
+            "без повторений и лишних рассуждений."
+        )
+    return {"role": "user", "content": text}
 
 
 def build_phase0_messages(
@@ -182,6 +210,37 @@ def build_phase0_messages(
     ]
 
 
+def _format_phase1_l1_node_n1(
+    n: Node, triggers_by_node: Mapping[str, Sequence[str]]
+) -> str:
+    trigs = ", ".join(triggers_by_node.get(n.node_id, ()))
+    rat_part = f" | rationale={n.rationale}" if n.rationale else ""
+    return (
+        f"- {n.node_id} [{n.trust_tier} | {n.node_type} | l0={n.l0_status} | "
+        f"ep={n.epistemic_status} | cluster={n.cluster_id}] {n.title}\n"
+        f"  n1_full: {n.n1_full}{rat_part}\n"
+        f"  triggers: [{trigs}]"
+    )
+
+
+def _format_phase1_l1_node_n2(
+    n: Node, triggers_by_node: Mapping[str, Sequence[str]]
+) -> str:
+    raw_trigs = list(triggers_by_node.get(n.node_id, ()))
+    trigs = ", ".join(raw_trigs[:6])
+    rat_part = (
+        f" | rationale={n.rationale}"
+        if (n.node_type == "rejected_option" and n.rationale)
+        else ""
+    )
+    return (
+        f"- {n.node_id} [{n.trust_tier} | {n.node_type} | l0={n.l0_status} | "
+        f"ep={n.epistemic_status} | cluster={n.cluster_id}] {n.title}\n"
+        f"  n2_summary: {n.n2_summary}{rat_part}\n"
+        f"  triggers: [{trigs}]"
+    )
+
+
 def build_phase1_messages(
     *,
     batch_events: Sequence[Event],
@@ -190,6 +249,8 @@ def build_phase1_messages(
     l0_nodes: Sequence[Node],
     open_conflicts: Sequence[Conflict],
     include_schema_in_prompt: bool = False,
+    pre_retrieval_max_tokens: int | None = None,
+    pre_retrieval_n1_limit: int | None = None,
 ) -> list[dict[str, Any]]:
     """Build Phase 1 (Extract) messages with short-confirmation & Trust Ring rules (§6.2)."""
     sys_text = (
@@ -239,17 +300,54 @@ def build_phase1_messages(
         sections.append("\n".join(l0_lines))
 
     if existing_l1_nodes:
-        l1_lines = ["=== Релевантные активные узлы L1 (pre-retrieval) ==="]
-        for n in existing_l1_nodes:
-            trigs = ", ".join(triggers_by_node.get(n.node_id, ()))
-            rat_part = f" | rationale={n.rationale}" if n.rationale else ""
-            l1_lines.append(
-                f"- {n.node_id} [{n.trust_tier} | {n.node_type} | l0={n.l0_status} | "
-                f"ep={n.epistemic_status} | cluster={n.cluster_id}] {n.title}\n"
-                f"  n1_full: {n.n1_full}{rat_part}\n"
-                f"  triggers: [{trigs}]"
+        header = "=== Релевантные активные узлы L1 (pre-retrieval) ==="
+        if pre_retrieval_max_tokens is None and pre_retrieval_n1_limit is None:
+            l1_lines = [header]
+            for n in existing_l1_nodes:
+                l1_lines.append(_format_phase1_l1_node_n1(n, triggers_by_node))
+            sections.append("\n".join(l1_lines))
+        else:
+            n1_cap = (
+                len(existing_l1_nodes)
+                if pre_retrieval_n1_limit is None
+                else max(0, int(pre_retrieval_n1_limit))
             )
-        sections.append("\n".join(l1_lines))
+            max_tok = (
+                None
+                if pre_retrieval_max_tokens is None
+                else max(64, int(pre_retrieval_max_tokens))
+            )
+            l1_lines = [header]
+            rendered_count = 0
+            for idx, n in enumerate(existing_l1_nodes):
+                prefer_n1 = idx < n1_cap
+                entry = (
+                    _format_phase1_l1_node_n1(n, triggers_by_node)
+                    if prefer_n1
+                    else _format_phase1_l1_node_n2(n, triggers_by_node)
+                )
+                if max_tok is not None:
+                    trial = "\n".join([*l1_lines, entry])
+                    if estimate_tokens(trial) > max_tok:
+                        if prefer_n1:
+                            # Downgrade oversized N1 card to compact N2 before dropping
+                            n2_entry = _format_phase1_l1_node_n2(n, triggers_by_node)
+                            trial_n2 = "\n".join([*l1_lines, n2_entry])
+                            if estimate_tokens(trial_n2) <= max_tok:
+                                entry = n2_entry
+                            else:
+                                break
+                        else:
+                            break
+                l1_lines.append(entry)
+                rendered_count += 1
+            omitted = len(existing_l1_nodes) - rendered_count
+            if omitted > 0:
+                note = f"... (+{omitted} узлов опущено по лимиту бюджета pre-retrieval)"
+                if max_tok is None or estimate_tokens("\n".join([*l1_lines, note])) <= max_tok:
+                    l1_lines.append(note)
+            if rendered_count > 0:
+                sections.append("\n".join(l1_lines))
 
     if open_conflicts:
         c_lines = ["=== Открытые конфликты ==="]

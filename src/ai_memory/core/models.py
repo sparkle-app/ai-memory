@@ -554,6 +554,7 @@ class StructuredResponse:
     raw_text: str
     think_stripped: bool = False
     usage: dict[str, int] = field(default_factory=dict)
+    finish_reason: str | None = None
 
 
 # ----------------------------------------------------------------------

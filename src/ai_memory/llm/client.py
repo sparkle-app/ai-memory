@@ -14,6 +14,7 @@ Implements docs/ARCHITECTURE.md §0.3 п. 2, §1.2, and §1.6:
 from __future__ import annotations
 
 import json
+import math
 import re
 from collections.abc import Callable
 from typing import Any
@@ -83,11 +84,40 @@ def _extract_usage(raw_usage: Any) -> dict[str, int]:
     return out
 
 
-def _parse_json_object(cleaned_text: str) -> dict[str, Any]:
+def _looks_like_truncated_json(
+    candidate: str,
+    exc: json.JSONDecodeError,
+    finish_reason: str | None,
+) -> bool:
+    if finish_reason == "length":
+        return True
+    msg_low = exc.msg.lower()
+    if "unterminated string" in msg_low:
+        return True
+    if exc.pos >= max(0, len(candidate) - 2):
+        return True
+    stripped = candidate.lstrip()
+    if stripped.startswith(("{", "[")):
+        # Rough unclosed-delimiter heuristic (outside obvious balanced objects)
+        if candidate.count("{") > candidate.count("}") or candidate.count("[") > candidate.count("]"):
+            return True
+    return False
+
+
+def _parse_json_object(
+    cleaned_text: str,
+    *,
+    finish_reason: str | None = None,
+) -> dict[str, Any]:
     """Parse a JSON object from cleaned model text (handling markdown code fences)."""
     candidate = cleaned_text.strip()
     if not candidate:
-        raise LLMStructuredOutputError("LLM returned empty content for structured output")
+        raise LLMStructuredOutputError(
+            "LLM returned empty content for structured output",
+            finish_reason=finish_reason,
+            is_truncated=(finish_reason == "length"),
+            is_empty=True,
+        )
 
     try:
         parsed = json.loads(candidate)
@@ -96,19 +126,31 @@ def _parse_json_object(cleaned_text: str) -> dict[str, Any]:
         fence_match = _JSON_FENCE_RE.search(candidate)
         if fence_match is None:
             raise LLMStructuredOutputError(
-                f"LLM structured output is not valid JSON: {first_exc.msg}"
+                f"LLM structured output is not valid JSON: {first_exc.msg}",
+                finish_reason=finish_reason,
+                is_truncated=_looks_like_truncated_json(candidate, first_exc, finish_reason),
+                is_empty=False,
+                raw_excerpt=candidate[:300],
             ) from first_exc
         inner = fence_match.group(1).strip()
         try:
             parsed = json.loads(inner)
         except json.JSONDecodeError as second_exc:
             raise LLMStructuredOutputError(
-                f"LLM fenced structured output is not valid JSON: {second_exc.msg}"
+                f"LLM fenced structured output is not valid JSON: {second_exc.msg}",
+                finish_reason=finish_reason,
+                is_truncated=_looks_like_truncated_json(inner, second_exc, finish_reason),
+                is_empty=False,
+                raw_excerpt=inner[:300],
             ) from second_exc
 
     if not isinstance(parsed, dict):
         raise LLMStructuredOutputError(
-            f"LLM structured output must be a JSON object, got {type(parsed).__name__}"
+            f"LLM structured output must be a JSON object, got {type(parsed).__name__}",
+            finish_reason=finish_reason,
+            is_truncated=(finish_reason == "length"),
+            is_empty=False,
+            raw_excerpt=candidate[:300],
         )
     return parsed
 
@@ -259,7 +301,7 @@ class OpenAICompatClient:
         return data
 
     @staticmethod
-    def _extract_first_message(envelope: dict[str, Any]) -> dict[str, Any]:
+    def _extract_first_choice(envelope: dict[str, Any]) -> tuple[dict[str, Any], str | None]:
         choices = envelope.get("choices")
         if not isinstance(choices, list) or not choices:
             raise LLMTransportError("LLM API response missing non-empty 'choices' array")
@@ -269,6 +311,13 @@ class OpenAICompatClient:
         msg = first.get("message")
         if not isinstance(msg, dict):
             raise LLMTransportError("LLM API choices[0].message must be an object")
+        raw_fr = first.get("finish_reason")
+        finish_reason = raw_fr.strip() if isinstance(raw_fr, str) and raw_fr.strip() else None
+        return msg, finish_reason
+
+    @staticmethod
+    def _extract_first_message(envelope: dict[str, Any]) -> dict[str, Any]:
+        msg, _fr = OpenAICompatClient._extract_first_choice(envelope)
         return msg
 
     def chat_with_tools(
@@ -334,11 +383,25 @@ class OpenAICompatClient:
         messages: list[dict[str, Any]],
         schema_name: str,
         json_schema: dict[str, Any],
+        *,
+        temperature: float | None = None,
     ) -> StructuredResponse:
         """Offline Archivist call: sets `response_format`, NEVER sets `tools`."""
         if not isinstance(schema_name, str) or not schema_name.strip():
             raise ValueError("schema_name must be a non-empty string")
         payload = self._base_payload(messages)
+        if temperature is not None:
+            if (
+                isinstance(temperature, bool)
+                or not isinstance(temperature, (int, float))
+                or not math.isfinite(float(temperature))
+                or float(temperature) < 0.0
+                or float(temperature) > 2.0
+            ):
+                raise ValueError(
+                    f"temperature override must be a finite number in [0.0, 2.0], got {temperature!r}"
+                )
+            payload["temperature"] = float(temperature)
 
         if self._profile.structured_mode == "json_schema":
             payload["response_format"] = {
@@ -368,15 +431,16 @@ class OpenAICompatClient:
                 else:
                     raise
 
-        msg = self._extract_first_message(envelope)
+        msg, finish_reason = self._extract_first_choice(envelope)
 
         raw_content = _extract_text_content(msg.get("content"))
         cleaned_content, think_stripped = strip_think_blocks(raw_content)
-        parsed_data = _parse_json_object(cleaned_content)
+        parsed_data = _parse_json_object(cleaned_content, finish_reason=finish_reason)
 
         return StructuredResponse(
             data=parsed_data,
             raw_text=cleaned_content,
             think_stripped=think_stripped,
             usage=_extract_usage(envelope.get("usage")),
+            finish_reason=finish_reason,
         )

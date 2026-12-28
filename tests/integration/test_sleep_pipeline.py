@@ -898,3 +898,645 @@ def test_iter3_minor2_phase4_storage_error_marks_run_failed_and_never_masks_orig
                     llm_client=h_b.client,
                     snapshots=snaps,
                 ).run_sleep()
+
+
+def test_step2_phase1_pre_retrieval_hard_token_budget_and_n2_tail() -> None:
+    """Step 2: build_phase1_messages renders top-N in N1, tail in N2, and strictly obeys max_tokens."""
+    from ai_memory.core.models import Event, Node, estimate_tokens
+    from ai_memory.llm.prompts import build_phase1_messages
+
+    nodes: list[Node] = []
+    triggers: dict[str, list[str]] = {}
+    for i in range(15):
+        nid = f"n_{i:012d}"
+        nodes.append(
+            Node(
+                node_id=nid,
+                node_type="fact",
+                title=f"Узел {i}",
+                beacon=f"Маяк {i}",
+                n2_summary=f"Компактная сводка узла {i}.",
+                n1_full=f"Очень подробный полный текст узла {i}. " * 18,
+                trust_tier="U",
+                created_event_seq=1,
+                last_activated_event_seq=1,
+                created_at="2026-12-28T00:00:00Z",
+                updated_at="2026-12-28T00:00:00Z",
+            )
+        )
+        triggers[nid] = [f"триггер_{i}_{k}" for k in range(10)]
+
+    ev = Event(
+        id=1,
+        session_id="s1",
+        event_seq=1,
+        role="user",
+        trust_tier="U",
+        content="Обсуждаем узлы 0..14.",
+        tool_name=None,
+        tool_call_id=None,
+        source="cli_chat",
+        external_id=None,
+        content_hash="h",
+        sleep_status="pending",
+        sleep_run_id=None,
+        processed_at=None,
+        created_at="2026-12-28T00:00:00Z",
+    )
+    msgs = build_phase1_messages(
+        batch_events=[ev],
+        existing_l1_nodes=nodes,
+        triggers_by_node=triggers,
+        l0_nodes=(),
+        open_conflicts=(),
+        pre_retrieval_max_tokens=900,
+        pre_retrieval_n1_limit=2,
+    )
+    user_body = msgs[1]["content"]
+    pre_section = user_body.split("\n\n=== События батча")[0]
+    assert estimate_tokens(pre_section) <= 900
+    # Top-2 rendered in N1, tail rendered in N2, and excess truncated with note
+    assert "n1_full: Очень подробный полный текст узла 0." in pre_section
+    assert "n1_full: Очень подробный полный текст узла 1." in pre_section
+    assert "n2_summary: Компактная сводка узла 2." in pre_section
+    assert "n1_full: Очень подробный полный текст узла 2." not in pre_section
+    # Tail triggers capped at 6
+    assert "триггер_2_5" in pre_section
+    assert "триггер_2_6" not in pre_section
+
+
+def test_step2_phase1_context_overflow_shrinks_pre_retrieval_and_bisects_without_escalation(
+    tmp_path: Path,
+) -> None:
+    """Step 2: HTTP 400 context overflow in Phase 1 first shrinks pre-retrieval (N2-only / empty),
+    NEVER appends broken JSON, and if still overflowing on multi-turn batch goes straight to bisect
+    without wasting escalation retries.
+    """
+    from ai_memory.llm.client import OpenAICompatClient
+
+    cfg = MemoryConfig(
+        data_dir=tmp_path,
+        sleep=SleepConfig(
+            max_phase_retries=3,
+            escalation_retries=2,
+            strict_batch_atomicity=True,
+            pre_retrieval_n1_limit=4,
+            pre_retrieval_max_tokens=1500,
+        ),
+    )
+    analyzer = RuEnTextAnalyzer()
+    with SQLiteStore(tmp_path, analyzer=analyzer) as store:
+        snaps = GitSnapshotStore(cfg.snapshots_dir)
+        snaps.ensure_initialized()
+        store.ensure_session("s1")
+        e0, _ = store.append_event(session_id="s1", role="user", content="seed", sleep_status="processed")
+        store.create_node(
+            NodeCreateInput(
+                node_id="n_exist",
+                node_type="fact",
+                title="Сервис Альфа",
+                beacon="Сервис Альфа",
+                n2_summary="Компактная сводка Альфа.",
+                n1_full="Полное описание сервиса Альфа. " * 20,
+                trust_tier="U",
+                created_event_seq=1,
+                sources=(NodeSourceInput(e0.id, "seed"),),
+                triggers=(TriggerInput("Альфа"),),
+            )
+        )
+        snaps.save("base", {"snapshot_kind": "manual_checkpoint", "sleep_run_id": None, "event_seq": 1}, store.export_l1_snapshot())
+
+        e1, _ = store.append_event(session_id="s1", role="user", content="Сервис Альфа переехал на порт 7001.", increment_seq=True)
+        store.append_event(session_id="s1", role="assistant", content="Понял, 7001.", event_seq=1)
+        e3, _ = store.append_event(session_id="s1", role="user", content="Сервис Альфа использует протокол gRPC.", increment_seq=True)
+        store.append_event(session_id="s1", role="assistant", content="Понял, gRPC.", event_seq=2)
+
+        seen_bodies: list[dict[str, Any]] = []
+        call_idx = {"i": 0}
+
+        def handler(body: dict[str, Any], _headers: dict[str, str]) -> tuple[int, dict[str, Any]]:
+            seen_bodies.append(body)
+            i = call_idx["i"]
+            call_idx["i"] += 1
+            # Call 0 (stage 0, full N1 pre-retrieval): HTTP 400 context length overflow!
+            if i == 0:
+                return 400, {"error": "This model's maximum context length is 24586 tokens"}
+            # Call 1 (stage 1, compact N2 pre-retrieval): HTTP 400 again!
+            if i == 1:
+                return 400, {"error": "Prompt exceeds n_ctx context window"}
+            # Call 2 (stage 2, omitted pre-retrieval): STILL HTTP 400 -> must go straight to bisect (0 escalation)!
+            if i == 2:
+                return 400, {"error": "context_length_exceeded"}
+            # Calls 3 & 4: bisected left & right 1-turn halves succeed with empty no-op extract!
+            return 200, make_chat_response(json.dumps(_empty_p1(), ensure_ascii=False))
+
+        with OpenAICompatClient.from_mock_handler(cfg.archivist_llm, handler) as client:
+            series = SleepPipeline(
+                config=cfg, storage=store, analyzer=analyzer, llm_client=client, snapshots=snaps
+            ).run_sleep()
+
+        # Parent failed + 2 bisected halves succeeded
+        assert len(series.runs) == 3
+        assert series.runs[0].status == "failed"
+        assert series.pending_remaining == 0
+        # Verify stage 0 had n1_full, stage 1 downgraded to n2_summary, stage 2 omitted pre-retrieval!
+        assert "n1_full: Полное описание сервиса Альфа." in seen_bodies[0]["messages"][1]["content"]
+        assert "n2_summary: Компактная сводка Альфа." in seen_bodies[1]["messages"][1]["content"]
+        assert "n1_full: Полное описание сервиса Альфа." not in seen_bodies[1]["messages"][1]["content"]
+        assert "pre-retrieval" not in seen_bodies[2]["messages"][1]["content"]
+        # ZERO escalation calls (all 5 calls stayed at base temperature 0.0!)
+        assert [b["temperature"] for b in seen_bodies] == [0.0, 0.0, 0.0, 0.0, 0.0]
+
+
+def test_step2_split_retry_truncation_never_appends_broken_raw_and_compact_excerpt_on_tight_ctx(
+    tmp_path: Path,
+) -> None:
+    """Step 2: (1) Truncated JSON (finish_reason='length' / Unterminated string) resets messages
+    cleanly without appending broken raw_text; (2) Tier-2 error exceeding max_retry_context_tokens
+    sends a compact targeted excerpt instead of full raw_text.
+    """
+    from ai_memory.llm.client import OpenAICompatClient
+
+    cfg = MemoryConfig(
+        data_dir=tmp_path,
+        sleep=SleepConfig(
+            max_phase_retries=3,
+            escalation_retries=0,
+            max_retry_context_tokens=2048,
+        ),
+    )
+    analyzer = RuEnTextAnalyzer()
+    with SQLiteStore(tmp_path, analyzer=analyzer) as store:
+        snaps = GitSnapshotStore(cfg.snapshots_dir)
+        snaps.ensure_initialized()
+        store.ensure_session("s1")
+        e1, _ = store.append_event(
+            session_id="s1",
+            role="user",
+            content="Решили выбрать протокол HTTP/3 для шлюза.",
+            increment_seq=True,
+        )
+
+        # Giant Tier-2 invalid payload (> 2048 tokens) with 1 bad quote on add_nodes[0]
+        giant_bad_p1 = _empty_p1(
+            add_nodes=[
+                {
+                    "draft_id": "d_big",
+                    "node_type": "fact",
+                    "title": "Протокол шлюза",
+                    "n1_full": "Подробное описание протокола HTTP/3. " * 250,
+                    "rationale": None,
+                    "epistemic_status": "confirmed",
+                    "cluster_id": None,
+                    "triggers": ["HTTP/3"],
+                    "sources": [{"event_id": e1.id, "quote": "несуществующая цитата"}],
+                    "propose_l0_reason": None,
+                }
+            ]
+        )
+        good_p1 = _empty_p1(
+            add_nodes=[
+                {
+                    "draft_id": "d_ok",
+                    "node_type": "fact",
+                    "title": "Протокол HTTP/3",
+                    "n1_full": "Выбран протокол HTTP/3 для шлюза.",
+                    "rationale": None,
+                    "epistemic_status": "confirmed",
+                    "cluster_id": None,
+                    "triggers": ["HTTP/3"],
+                    "sources": [{"event_id": e1.id, "quote": "выбрать протокол HTTP/3 для шлюза"}],
+                    "propose_l0_reason": None,
+                }
+            ]
+        )
+        good_p3 = {
+            "compressed_nodes": [
+                {"node_id": "d_ok", "n2_summary": "Выбран HTTP/3.", "beacon": "HTTP/3 шлюз", "extra_levels": []}
+            ]
+        }
+
+        seen: list[dict[str, Any]] = []
+        raw_responses = [
+            # Attempt 1 (Phase 1): truncated JSON with finish_reason="length"
+            {
+                "choices": [
+                    {
+                        "finish_reason": "length",
+                        "message": {"role": "assistant", "content": '{"add_nodes": [{"draft_id": "d_trunc'},
+                    }
+                ]
+            },
+            # Attempt 2 (Phase 1): huge valid JSON failing Tier-2 quote check (> max_retry_context_tokens)
+            make_chat_response(json.dumps(giant_bad_p1, ensure_ascii=False)),
+            # Attempt 3 (Phase 1): clean corrected response
+            make_chat_response(json.dumps(good_p1, ensure_ascii=False)),
+            # Phase 3: valid compression
+            make_chat_response(json.dumps(good_p3, ensure_ascii=False)),
+        ]
+        idx = {"i": 0}
+
+        def handler(body: dict[str, Any], _headers: dict[str, str]) -> tuple[int, dict[str, Any]]:
+            seen.append(body)
+            res = raw_responses[idx["i"]]
+            idx["i"] += 1
+            return 200, res
+
+        with OpenAICompatClient.from_mock_handler(cfg.archivist_llm, handler) as client:
+            series = SleepPipeline(
+                config=cfg, storage=store, analyzer=analyzer, llm_client=client, snapshots=snaps
+            ).run_sleep()
+
+        assert series.runs[0].status == "committed"
+        # Retry after truncation (call 1) MUST NOT contain broken raw_text or an assistant message!
+        call1_roles = [m["role"] for m in seen[1]["messages"]]
+        assert "assistant" not in call1_roles
+        assert "d_trunc" not in json.dumps(seen[1]["messages"], ensure_ascii=False)
+        # Retry after huge Tier-2 failure (call 2) exceeded 2048 tok -> sent targeted excerpt, NOT full assistant raw_text!
+        call2_roles = [m["role"] for m in seen[2]["messages"]]
+        assert "assistant" not in call2_roles
+        assert "Проблемные фрагменты" in seen[2]["messages"][-1]["content"]
+        assert "d_big" in seen[2]["messages"][-1]["content"]
+
+
+def test_step2_stuck_escalation_temperature_and_early_loop_break(tmp_path: Path) -> None:
+    """Step 2: identical repeated Tier-2 error at temp 0.0 triggers early loop-break into
+    escalation (0.25 -> 0.45) and commits cleanly when 0.45 succeeds.
+    """
+    cfg = MemoryConfig(
+        data_dir=tmp_path,
+        sleep=SleepConfig(max_phase_retries=3, escalation_retries=2),
+    )
+    analyzer = RuEnTextAnalyzer()
+    with SQLiteStore(tmp_path, analyzer=analyzer) as store:
+        snaps = GitSnapshotStore(cfg.snapshots_dir)
+        snaps.ensure_initialized()
+        store.ensure_session("s1")
+        e1, _ = store.append_event(
+            session_id="s1",
+            role="user",
+            content="Релизная ветка называется Меркурий-9.",
+            increment_seq=True,
+        )
+        bad_p1 = _empty_p1(
+            add_nodes=[
+                {
+                    "draft_id": "d_m",
+                    "node_type": "fact",
+                    "title": "Ветка",
+                    "n1_full": "Ветка Меркурий-9.",
+                    "rationale": None,
+                    "epistemic_status": "confirmed",
+                    "cluster_id": None,
+                    "triggers": ["Меркурий-9"],
+                    "sources": [{"event_id": e1.id, "quote": "выдуманная цитата"}],
+                    "propose_l0_reason": None,
+                }
+            ]
+        )
+        good_p1 = _empty_p1(
+            add_nodes=[
+                {
+                    "draft_id": "d_m",
+                    "node_type": "fact",
+                    "title": "Ветка Меркурий-9",
+                    "n1_full": "Релизная ветка называется Меркурий-9.",
+                    "rationale": None,
+                    "epistemic_status": "confirmed",
+                    "cluster_id": None,
+                    "triggers": ["Меркурий-9"],
+                    "sources": [{"event_id": e1.id, "quote": "ветка называется Меркурий-9"}],
+                    "propose_l0_reason": None,
+                }
+            ]
+        )
+        good_p3 = {
+            "compressed_nodes": [
+                {"node_id": "d_m", "n2_summary": "Ветка Меркурий-9.", "beacon": "Меркурий-9", "extra_levels": []}
+            ]
+        }
+
+        with ScriptedLLMHarness(
+            [
+                # Attempt 1 (temp 0.0): bad quote
+                make_chat_response(json.dumps(bad_p1, ensure_ascii=False)),
+                # Attempt 2 (temp 0.0): IDENTICAL bad quote -> early break (skips 3rd 0.0 attempt!)
+                make_chat_response(json.dumps(bad_p1, ensure_ascii=False)),
+                # Escalation 1 (temp 0.25): still bad quote
+                make_chat_response(json.dumps(bad_p1, ensure_ascii=False)),
+                # Escalation 2 (temp 0.45): succeeds!
+                make_chat_response(json.dumps(good_p1, ensure_ascii=False)),
+                # Phase 3 (temp 0.0): succeeds on 1st try
+                make_chat_response(json.dumps(good_p3, ensure_ascii=False)),
+            ]
+        ) as harness:
+            series = SleepPipeline(
+                config=cfg, storage=store, analyzer=analyzer, llm_client=harness.client, snapshots=snaps
+            ).run_sleep()
+
+        assert series.runs[0].status == "committed"
+        assert series.pending_remaining == 0
+        # Phase 1 temps: [0.0, 0.0, 0.25, 0.45], Phase 3 temp: [0.0]
+        assert [r["temperature"] for r in harness.requests] == [0.0, 0.0, 0.25, 0.45, 0.0]
+        assert series.runs[0].phase_retries["phase1"] == 3
+        assert series.runs[0].phase_retries["phase3"] == 0
+
+
+def test_step2_phase3_per_node_fallback_rescues_missing_and_forbidden_items(
+    tmp_path: Path,
+) -> None:
+    """Step 2: when Phase 3 fails batch retries + escalation, per-node fallback keeps ONLY
+    cleanly validated items (never items with forbidden fields like n1_full), compresses each
+    remaining node 1-by-1 (with 0.0 -> 0.25 escalation if needed), and commits atomically.
+    """
+    cfg = MemoryConfig(
+        data_dir=tmp_path,
+        sleep=SleepConfig(max_phase_retries=2, escalation_retries=1),
+    )
+    analyzer = RuEnTextAnalyzer()
+    with SQLiteStore(tmp_path, analyzer=analyzer) as store:
+        snaps = GitSnapshotStore(cfg.snapshots_dir)
+        snaps.ensure_initialized()
+        store.ensure_session("s1")
+        e1, _ = store.append_event(
+            session_id="s1",
+            role="user",
+            content="Фиксируем три модуля: Гамма-1, Дельта-2 и Эпсилон-3.",
+            increment_seq=True,
+        )
+        p1 = _empty_p1(
+            add_nodes=[
+                {
+                    "draft_id": "d_1",
+                    "node_type": "fact",
+                    "title": "Гамма-1",
+                    "n1_full": "Модуль Гамма-1 отвечает за сеть.",
+                    "rationale": None,
+                    "epistemic_status": "confirmed",
+                    "cluster_id": None,
+                    "triggers": ["Гамма-1"],
+                    "sources": [{"event_id": e1.id, "quote": "три модуля: Гамма-1"}],
+                    "propose_l0_reason": None,
+                },
+                {
+                    "draft_id": "d_2",
+                    "node_type": "fact",
+                    "title": "Дельта-2",
+                    "n1_full": "Модуль Дельта-2 отвечает за диск.",
+                    "rationale": None,
+                    "epistemic_status": "confirmed",
+                    "cluster_id": None,
+                    "triggers": ["Дельта-2"],
+                    "sources": [{"event_id": e1.id, "quote": "Гамма-1, Дельта-2 и Эпсилон-3"}],
+                    "propose_l0_reason": None,
+                },
+                {
+                    "draft_id": "d_3",
+                    "node_type": "fact",
+                    "title": "Эпсилон-3",
+                    "n1_full": "Модуль Эпсилон-3 отвечает за кэш.",
+                    "rationale": None,
+                    "epistemic_status": "confirmed",
+                    "cluster_id": None,
+                    "triggers": ["Эпсилон-3"],
+                    "sources": [{"event_id": e1.id, "quote": "Дельта-2 и Эпсилон-3"}],
+                    "propose_l0_reason": None,
+                },
+            ]
+        )
+        # Batch P3 attempts always return:
+        # - d_1 VALID (should be preserved!)
+        # - d_2 DIRTY (includes forbidden field n1_full -> MUST NOT be cached as valid!)
+        # - d_3 MISSING
+        bad_batch_p3 = {
+            "compressed_nodes": [
+                {"node_id": "d_1", "n2_summary": "Модуль Гамма-1.", "beacon": "Гамма-1", "extra_levels": []},
+                {
+                    "node_id": "d_2",
+                    "n2_summary": "Модуль Дельта-2.",
+                    "beacon": "Дельта-2",
+                    "n1_full": "FORBIDDEN!",
+                    "extra_levels": [],
+                },
+            ]
+        }
+        good_single_d2 = {
+            "compressed_nodes": [
+                {"node_id": "d_2", "n2_summary": "Модуль Дельта-2 (диск).", "beacon": "Дельта-2", "extra_levels": []}
+            ]
+        }
+        bad_single_d3 = {
+            "compressed_nodes": [
+                {
+                    "node_id": "d_3",
+                    "n2_summary": "Модуль Эпсилон-3.",
+                    "beacon": "Слишком длинный маяк из семи лишних слов",
+                    "extra_levels": [],
+                }
+            ]
+        }
+        good_single_d3 = {
+            "compressed_nodes": [
+                {"node_id": "d_3", "n2_summary": "Модуль Эпсилон-3 (кэш).", "beacon": "Эпсилон-3", "extra_levels": []}
+            ]
+        }
+
+        with ScriptedLLMHarness(
+            [
+                make_chat_response(json.dumps(p1, ensure_ascii=False)),
+                # Batch P3: attempt 1 (0.0), attempt 2 (0.0), escalation 1 (0.25) -> all fail
+                make_chat_response(json.dumps(bad_batch_p3, ensure_ascii=False)),
+                make_chat_response(json.dumps(bad_batch_p3, ensure_ascii=False)),
+                make_chat_response(json.dumps(bad_batch_p3, ensure_ascii=False)),
+                # Per-node fallback: skips d_1! Compresses d_2 (0.0 succeeds) and d_3 (0.0 fails -> 0.25 succeeds)
+                make_chat_response(json.dumps(good_single_d2, ensure_ascii=False)),
+                make_chat_response(json.dumps(bad_single_d3, ensure_ascii=False)),
+                make_chat_response(json.dumps(good_single_d3, ensure_ascii=False)),
+            ]
+        ) as harness:
+            series = SleepPipeline(
+                config=cfg, storage=store, analyzer=analyzer, llm_client=harness.client, snapshots=snaps
+            ).run_sleep()
+
+        assert len(series.runs) == 1
+        assert series.runs[0].status == "committed"
+        assert series.pending_remaining == 0
+        # Verify temperatures: P1(0.0), P3 batch(0.0, 0.0, 0.25), P3 single d_2(0.0), d_3(0.0, 0.25)
+        assert [r["temperature"] for r in harness.requests] == [0.0, 0.0, 0.0, 0.25, 0.0, 0.0, 0.25]
+        # Verify d_1 was NOT re-requested in per-node fallback calls (requests[4..6])
+        assert "d_1" not in harness.requests[4]["messages"][1]["content"]
+        assert "d_2" in harness.requests[4]["messages"][1]["content"]
+        assert "d_3" in harness.requests[5]["messages"][1]["content"]
+        # All 3 nodes committed atomically with clean N2 summaries
+        by_title = {n.title: n for n in store.export_l1_snapshot().nodes}
+        assert set(by_title) == {"Гамма-1", "Дельта-2", "Эпсилон-3"}
+        assert by_title["Дельта-2"].n2_summary == "Модуль Дельта-2 (диск)."
+        assert by_title["Эпсилон-3"].n2_summary == "Модуль Эпсилон-3 (кэш)."
+
+
+def test_step2_phase3_context_overflow_jumps_straight_to_per_node_fallback(
+    tmp_path: Path,
+) -> None:
+    """Step 2: HTTP 400 context overflow in batch Phase 3 skips batch retries/escalation and
+    immediately rescues all nodes via 1-by-1 per-node fallback.
+    """
+    from ai_memory.llm.client import OpenAICompatClient
+
+    cfg = MemoryConfig(
+        data_dir=tmp_path,
+        sleep=SleepConfig(max_phase_retries=3, escalation_retries=2),
+    )
+    analyzer = RuEnTextAnalyzer()
+    with SQLiteStore(tmp_path, analyzer=analyzer) as store:
+        snaps = GitSnapshotStore(cfg.snapshots_dir)
+        snaps.ensure_initialized()
+        store.ensure_session("s1")
+        e1, _ = store.append_event(
+            session_id="s1", role="user", content="Факты: Омега-1 и Сигма-2.", increment_seq=True
+        )
+        p1 = _empty_p1(
+            add_nodes=[
+                {
+                    "draft_id": "d_a",
+                    "node_type": "fact",
+                    "title": "Омега-1",
+                    "n1_full": "Модуль Омега-1.",
+                    "rationale": None,
+                    "epistemic_status": "confirmed",
+                    "cluster_id": None,
+                    "triggers": ["Омега-1"],
+                    "sources": [{"event_id": e1.id, "quote": "Факты: Омега-1"}],
+                    "propose_l0_reason": None,
+                },
+                {
+                    "draft_id": "d_b",
+                    "node_type": "fact",
+                    "title": "Сигма-2",
+                    "n1_full": "Модуль Сигма-2.",
+                    "rationale": None,
+                    "epistemic_status": "confirmed",
+                    "cluster_id": None,
+                    "triggers": ["Сигма-2"],
+                    "sources": [{"event_id": e1.id, "quote": "Омега-1 и Сигма-2"}],
+                    "propose_l0_reason": None,
+                },
+            ]
+        )
+        seen_temps: list[float] = []
+        step = {"i": 0}
+
+        def handler(body: dict[str, Any], _headers: dict[str, str]) -> tuple[int, dict[str, Any]]:
+            seen_temps.append(body["temperature"])
+            i = step["i"]
+            step["i"] += 1
+            if i == 0:
+                return 200, make_chat_response(json.dumps(p1, ensure_ascii=False))
+            if i == 1:
+                return 400, {"error": "maximum context length exceeded"}
+            if i == 2:
+                return 200, make_chat_response(
+                    json.dumps(
+                        {"compressed_nodes": [{"node_id": "d_a", "n2_summary": "Омега-1.", "beacon": "Омега-1", "extra_levels": []}]},
+                        ensure_ascii=False,
+                    )
+                )
+            return 200, make_chat_response(
+                json.dumps(
+                    {"compressed_nodes": [{"node_id": "d_b", "n2_summary": "Сигма-2.", "beacon": "Сигма-2", "extra_levels": []}]},
+                    ensure_ascii=False,
+                )
+            )
+
+        with OpenAICompatClient.from_mock_handler(cfg.archivist_llm, handler) as client:
+            series = SleepPipeline(
+                config=cfg, storage=store, analyzer=analyzer, llm_client=client, snapshots=snaps
+            ).run_sleep()
+
+        assert series.runs[0].status == "committed"
+        # Exactly 4 calls total: P1(0.0), batch P3 overflow(0.0), single d_a(0.0), single d_b(0.0)
+        assert seen_temps == [0.0, 0.0, 0.0, 0.0]
+        assert len(store.export_l1_snapshot().nodes) == 2
+
+
+def test_step2_minor1_and_minor2_retry_budget_plain_fb_and_stage0_to_stage2_skip(
+    tmp_path: Path,
+) -> None:
+    """Step 2 MINOR-1..2 regressions:
+    1) _build_retry_messages returns compact plain_fb (never appends targeted excerpt past budget)
+       when base + fb already exhaust max_retry_context_tokens;
+    2) minimal pre-retrieval config (max_tokens=256, n1_limit=0) jumps stage 0 -> stage 2
+       directly on overflow instead of re-sending an identical stage 1 prompt.
+    """
+    from ai_memory.core.models import ValidationErrorDetail
+    from ai_memory.llm.client import OpenAICompatClient
+    from ai_memory.pipelines.sleep import _build_retry_messages
+
+    # 1) MINOR-1: tight remaining budget -> compact plain_fb without targeted excerpt
+    big_base = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "Длинный текст батча. " * 400},
+    ]
+    err = ValidationErrorDetail("add_node", 0, "sources", "QUOTE_NOT_FOUND", "bad quote")
+    msgs = _build_retry_messages(
+        base_messages=big_base,
+        phase="phase1",
+        last_payload=_empty_p1(add_nodes=[{"draft_id": "d_1", "title": "T"}]),
+        last_raw_text='{"add_nodes": [{"draft_id": "d_1"}]}',
+        errors=(err,),
+        max_retry_context_tokens=2048,
+    )
+    assert [m["role"] for m in msgs] == ["system", "user", "user"]
+    assert "Проблемные фрагменты" not in msgs[-1]["content"]
+    assert "QUOTE_NOT_FOUND" in msgs[-1]["content"]
+
+    # 2) MINOR-2: minimal pre-retrieval (256 tok, n1_limit=0) jumps straight from stage 0 to stage 2!
+    cfg = MemoryConfig(
+        data_dir=tmp_path,
+        sleep=SleepConfig(
+            max_phase_retries=2,
+            escalation_retries=0,
+            pre_retrieval_max_tokens=256,
+            pre_retrieval_n1_limit=0,
+        ),
+    )
+    analyzer = RuEnTextAnalyzer()
+    with SQLiteStore(tmp_path, analyzer=analyzer) as store:
+        snaps = GitSnapshotStore(cfg.snapshots_dir)
+        snaps.ensure_initialized()
+        store.ensure_session("s1")
+        e0, _ = store.append_event(session_id="s1", role="user", content="seed", sleep_status="processed")
+        store.create_node(
+            NodeCreateInput(
+                node_id="n_min",
+                node_type="fact",
+                title="Модуль Бета",
+                beacon="Модуль Бета",
+                n2_summary="Кратко о модуле Бета.",
+                n1_full="Полный текст модуля Бета.",
+                trust_tier="U",
+                created_event_seq=1,
+                sources=(NodeSourceInput(e0.id, "seed"),),
+                triggers=(TriggerInput("Бета"),),
+            )
+        )
+        snaps.save("base", {"snapshot_kind": "manual_checkpoint", "sleep_run_id": None, "event_seq": 1}, store.export_l1_snapshot())
+        store.append_event(session_id="s1", role="user", content="Обновляем модуль Бета.", increment_seq=True)
+
+        seen_user_prompts: list[str] = []
+
+        def handler(body: dict[str, Any], _headers: dict[str, str]) -> tuple[int, dict[str, Any]]:
+            seen_user_prompts.append(body["messages"][1]["content"])
+            if len(seen_user_prompts) == 1:
+                return 400, {"error": "maximum context length exceeded"}
+            return 200, make_chat_response(json.dumps(_empty_p1(), ensure_ascii=False))
+
+        with OpenAICompatClient.from_mock_handler(cfg.archivist_llm, handler) as client:
+            series = SleepPipeline(
+                config=cfg, storage=store, analyzer=analyzer, llm_client=client, snapshots=snaps
+            ).run_sleep()
+
+        assert series.pending_remaining == 0
+        assert len(seen_user_prompts) == 2
+        # Call 0 had N2 pre-retrieval; Call 1 skipped identical stage 1 and jumped directly to stage 2 (no pre-retrieval)!
+        assert "pre-retrieval" in seen_user_prompts[0]
+        assert "pre-retrieval" not in seen_user_prompts[1]

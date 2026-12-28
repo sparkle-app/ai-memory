@@ -22,6 +22,8 @@ Implements:
 from __future__ import annotations
 
 import copy
+import inspect
+import json
 import time
 from collections import defaultdict
 from collections.abc import Callable, Mapping, Sequence
@@ -58,8 +60,15 @@ from ai_memory.core.validator import (
     ValidatedPhase2Result,
     ValidatedPhase3Result,
 )
-from ai_memory.errors import LLMStructuredOutputError, StorageError, ValidationError
+from ai_memory.errors import (
+    LLMStructuredOutputError,
+    LLMTimeoutError,
+    LLMTransportError,
+    StorageError,
+    ValidationError,
+)
 from ai_memory.llm.prompts import (
+    build_overflow_retry_message,
     build_phase0_messages,
     build_phase1_messages,
     build_phase2_messages,
@@ -90,6 +99,188 @@ _PHASE1_OP_TYPE_TO_KEY: dict[str, str] = {
     "archive_node": "archive_nodes",
     "propose_l0_candidate": "propose_l0_candidates",
 }
+
+_PHASE2_OP_TYPE_TO_KEY: dict[str, str] = {
+    "mark_distinct": "distinct_marks",
+    "merge_nodes": "merges",
+}
+
+_CONTEXT_OVERFLOW_MARKERS: tuple[str, ...] = (
+    "context length",
+    "context_length",
+    "n_ctx",
+    "maximum context",
+    "exceeds the context",
+    "prompt is too long",
+    "too many tokens",
+    "context window",
+    "tokens to keep",
+)
+
+_ESCALATION_TEMP_SCHEDULE: tuple[float, ...] = (0.25, 0.45, 0.55, 0.65)
+
+
+def _is_context_overflow_transport_error(exc: LLMTransportError) -> bool:
+    """Detect HTTP 400 context-length overflow errors (never matches timeouts or 5xx)."""
+    if isinstance(exc, LLMTimeoutError):
+        return False
+    low = str(exc).lower()
+    return ("http 400" in low) and any(marker in low for marker in _CONTEXT_OVERFLOW_MARKERS)
+
+
+def _error_signature(
+    errors: Sequence[ValidationErrorDetail],
+) -> tuple[tuple[str, int, str, str], ...]:
+    """Deterministic signature of Tier-2/parse errors for stuck-loop detection."""
+    return tuple((e.op_type, e.op_index, e.field, e.error_code) for e in errors)
+
+
+def _escalation_temperatures(base_temp: float, count: int) -> list[float]:
+    """Compute strictly elevated temperatures for stuck-case escalation retries."""
+    if count <= 0:
+        return []
+    out: list[float] = []
+    prev = float(base_temp)
+    for step in _ESCALATION_TEMP_SCHEDULE[:count]:
+        if base_temp <= 0.0:
+            t = step
+        else:
+            t = min(0.7, round(max(step, base_temp + step), 2))
+            if t <= prev:
+                t = min(0.7, round(prev + 0.15, 2))
+        out.append(t)
+        prev = t
+    return out
+
+
+def _extract_targeted_error_excerpt(
+    phase: str,
+    payload: Mapping[str, Any],
+    errors: Sequence[ValidationErrorDetail],
+    *,
+    max_tokens: int = 1500,
+) -> str:
+    """Extract only offending items from a large JSON payload for compact Tier-2 retry."""
+    picked: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    seen: set[tuple[str, int]] = set()
+    extra: dict[str, Any] = {}
+
+    for err in errors:
+        arr_key: str | None = None
+        if phase == "phase0":
+            arr_key = "turns"
+        elif phase == "phase1":
+            arr_key = _PHASE1_OP_TYPE_TO_KEY.get(err.op_type)
+        elif phase == "phase2":
+            arr_key = _PHASE2_OP_TYPE_TO_KEY.get(err.op_type)
+        elif phase == "phase3":
+            arr_key = "compressed_nodes"
+            if err.error_code == "INCOMPLETE_COMPRESS_RESULT":
+                raw_items = payload.get("compressed_nodes")
+                if isinstance(raw_items, list):
+                    extra["returned_node_ids"] = [
+                        item.get("node_id")
+                        for item in raw_items
+                        if isinstance(item, dict) and "node_id" in item
+                    ]
+                continue
+
+        if arr_key is None or (arr_key, err.op_index) in seen:
+            continue
+        arr = payload.get(arr_key)
+        if isinstance(arr, list) and 0 <= err.op_index < len(arr):
+            seen.add((arr_key, err.op_index))
+            picked[arr_key].append({"index": err.op_index, "item": arr[err.op_index]})
+
+    summary_obj: dict[str, Any] = {}
+    if picked:
+        summary_obj["problematic_items"] = dict(picked)
+    if extra:
+        summary_obj.update(extra)
+    if not summary_obj:
+        # Fallback: include top-level key counts only
+        summary_obj["payload_counts"] = {
+            str(k): (len(v) if isinstance(v, list) else type(v).__name__)
+            for k, v in payload.items()
+        }
+
+    serialized = json.dumps(summary_obj, ensure_ascii=False, separators=(",", ":"))
+    return _truncate_text(serialized, max(64, max_tokens * 3))
+
+
+def _build_retry_messages(
+    *,
+    base_messages: Sequence[dict[str, Any]],
+    phase: str,
+    last_payload: dict[str, Any] | None,
+    last_raw_text: str | None,
+    errors: Sequence[ValidationErrorDetail],
+    max_retry_context_tokens: int,
+    is_trunc_or_empty: bool = False,
+    shrunk_pre_retrieval: bool = False,
+) -> list[dict[str, Any]]:
+    """Build bounded O(1) retry messages with split overflow vs Tier-2 validation paths."""
+    fresh_base = [dict(m) for m in base_messages]
+    if is_trunc_or_empty:
+        # Overflow / truncation / empty path: NEVER append broken raw_text!
+        return [
+            *fresh_base,
+            build_overflow_retry_message(shrunk_pre_retrieval=shrunk_pre_retrieval),
+        ]
+
+    # Tier-2 validation path: keep self-correction context within max_retry_context_tokens
+    base_tok = sum(estimate_tokens(str(m.get("content", ""))) for m in fresh_base)
+    plain_fb = build_retry_feedback_message(errors)
+    fb_tok = estimate_tokens(str(plain_fb["content"]))
+
+    if last_raw_text:
+        raw_tok = estimate_tokens(last_raw_text)
+        if base_tok + raw_tok + fb_tok <= max_retry_context_tokens:
+            return [
+                *fresh_base,
+                {"role": "assistant", "content": last_raw_text},
+                plain_fb,
+            ]
+        # Full raw_text would blow context budget -> send targeted offending excerpt if budget allows
+        avail = max_retry_context_tokens - base_tok - fb_tok - 128
+        if isinstance(last_payload, dict) and avail >= 128:
+            excerpt_budget = min(1500, avail)
+            excerpt = _extract_targeted_error_excerpt(
+                phase, last_payload, errors, max_tokens=excerpt_budget
+            )
+            return [
+                *fresh_base,
+                build_retry_feedback_message(errors, targeted_excerpt_json=excerpt),
+            ]
+
+    return [*fresh_base, plain_fb]
+
+
+def _collect_valid_phase3_items(
+    payload: Mapping[str, Any],
+    *,
+    expected_set: set[str],
+    compression_cfg: CompressionConfig,
+    validator: Tier2Validator,
+    valid_raw_by_id: dict[str, dict[str, Any]],
+) -> None:
+    """Validate and accumulate individually clean Phase 3 items across failed batch attempts."""
+    raw_items = payload.get("compressed_nodes")
+    if not isinstance(raw_items, list):
+        return
+    for item in raw_items:
+        if not isinstance(item, dict):
+            continue
+        nid = item.get("node_id")
+        if not isinstance(nid, str) or nid not in expected_set or nid in valid_raw_by_id:
+            continue
+        single_check = validator.validate_phase3_compress(
+            {"compressed_nodes": [item]},
+            expected_ids=[nid],
+            compression_cfg=compression_cfg,
+        )
+        if not single_check.has_retry_errors:
+            valid_raw_by_id[nid] = copy.deepcopy(item)
 
 
 class _PhaseValidationExhaustedError(Exception):
@@ -303,6 +494,40 @@ class SleepPipeline:
         self._pre_retrieval_channel = Fts5CandidateChannel(
             storage, analyzer, config.retrieval
         )
+        try:
+            sig = inspect.signature(llm_client.chat_structured)
+            self._llm_accepts_temperature = (
+                "temperature" in sig.parameters
+                or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD
+                    for p in sig.parameters.values()
+                )
+            )
+        except (TypeError, ValueError):
+            self._llm_accepts_temperature = False
+
+    def _call_chat_structured(
+        self,
+        messages: list[dict[str, Any]],
+        schema_name: str,
+        json_schema: dict[str, Any],
+        *,
+        temperature: float | None = None,
+    ) -> Any:
+        if temperature is not None and self._llm_accepts_temperature:
+            return self._llm.chat_structured(
+                messages, schema_name, json_schema, temperature=temperature
+            )
+        return self._llm.chat_structured(messages, schema_name, json_schema)
+
+    def _effective_escalation_temps(self) -> list[float]:
+        # When max_phase_retries == 1, retries are explicitly disabled (no escalation).
+        if self._config.sleep.max_phase_retries <= 1:
+            return []
+        return _escalation_temperatures(
+            self._config.archivist_llm.temperature,
+            self._config.sleep.escalation_retries,
+        )
 
     @property
     def _include_schema_in_prompt(self) -> bool:
@@ -369,8 +594,9 @@ class SleepPipeline:
         validator: Tier2Validator,
         dropped_ops: list[dict[str, Any]],
         retry_log: list[dict[str, Any]] | None = None,
+        can_bisect: bool = False,
     ) -> tuple[ValidatedPhase0Result, int]:
-        """Execute Phase 0 (RecordUsed) with fast-path and <= max_phase_retries."""
+        """Execute Phase 0 (RecordUsed) with fast-path, split retries, and stuck escalation."""
         db_nodes = {n.node_id: n for n in l1_snap.nodes}
         existing_conscious_by_seq: dict[int, set[str]] = defaultdict(set)
         for act in l1_snap.node_activations:
@@ -423,67 +649,193 @@ class SleepPipeline:
         if not turn_cards:
             return ValidatedPhase0Result(errors=(), allowed_items=()), 0
 
-        messages = build_phase0_messages(
+        base_messages = build_phase0_messages(
             turn_items=turn_cards,
             include_schema_in_prompt=self._include_schema_in_prompt,
         )
+        messages = [dict(m) for m in base_messages]
         max_retries = self._config.sleep.max_phase_retries
+        max_ctx_tok = self._config.sleep.max_retry_context_tokens
+        esc_temps = self._effective_escalation_temps()
         retries_used = 0
         last_res: ValidatedPhase0Result | None = None
         last_payload: dict[str, Any] | None = None
+        last_raw_text: str | None = None
+        last_was_context_overflow = False
+        last_was_trunc = False
+        prev_sig: tuple[tuple[str, int, str, str], ...] | None = None
+        short_circuit_to_bisect = False
 
-        for attempt in range(max_retries):
+        def _invoke_p0(
+            cur_msgs: list[dict[str, Any]], *, temp: float | None
+        ) -> tuple[ValidatedPhase0Result, dict[str, Any] | None, str | None, bool, bool]:
             try:
-                resp = self._llm.chat_structured(
-                    messages, SLEEP_PHASE0_SCHEMA_NAME, SLEEP_PHASE0_SCHEMA
+                resp = self._call_chat_structured(
+                    cur_msgs,
+                    SLEEP_PHASE0_SCHEMA_NAME,
+                    SLEEP_PHASE0_SCHEMA,
+                    temperature=temp,
                 )
-                last_payload = resp.data
-                res = validator.validate_phase0_used_in_answer(
+                v_res = validator.validate_phase0_used_in_answer(
                     resp.data,
                     shown_n1_n2_by_assistant_event_id=shown_whitelist,
                 )
-            except LLMStructuredOutputError as exc:
-                res = ValidatedPhase0Result(
-                    errors=(
-                        ValidationErrorDetail(
-                            "record_used_in_answer",
-                            0,
-                            "json",
-                            "INVALID_JSON",
-                            str(exc),
-                        ),
-                    ),
-                    allowed_items=(),
+                trunc = resp.finish_reason == "length"
+                return (
+                    v_res,
+                    resp.data,
+                    None if trunc else resp.raw_text,
+                    False,
+                    trunc,
                 )
-                last_payload = None
+            except LLMStructuredOutputError as exc:
+                trunc = exc.is_truncated or exc.is_empty
+                code = "OUTPUT_TRUNCATED_OR_EMPTY" if trunc else "INVALID_JSON"
+                return (
+                    ValidatedPhase0Result(
+                        errors=(
+                            ValidationErrorDetail(
+                                "record_used_in_answer", 0, "json", code, str(exc)
+                            ),
+                        ),
+                        allowed_items=(),
+                    ),
+                    None,
+                    None,
+                    False,
+                    trunc,
+                )
+            except LLMTransportError as exc:
+                if not _is_context_overflow_transport_error(exc):
+                    raise
+                return (
+                    ValidatedPhase0Result(
+                        errors=(
+                            ValidationErrorDetail(
+                                "record_used_in_answer",
+                                0,
+                                "context",
+                                "CONTEXT_OVERFLOW",
+                                str(exc),
+                            ),
+                        ),
+                        allowed_items=(),
+                    ),
+                    None,
+                    None,
+                    True,
+                    True,
+                )
 
+        def _log_p0_errors(
+            errs: Sequence[ValidationErrorDetail],
+            attempt_num: int,
+            *,
+            escalated: bool = False,
+            temp: float | None = None,
+        ) -> None:
+            if retry_log is None:
+                return
+            for err in errs:
+                entry: dict[str, Any] = {
+                    "phase": "phase0",
+                    "attempt": attempt_num,
+                    "op_type": err.op_type,
+                    "op_index": err.op_index,
+                    "field": err.field,
+                    "error_code": err.error_code,
+                    "hint": err.hint,
+                }
+                if escalated:
+                    entry["escalated"] = True
+                    entry["temperature"] = temp
+                retry_log.append(entry)
+
+        # 1. Normal base-temperature attempts (0.0 by default)
+        for attempt in range(max_retries):
+            res, payload, raw_text, is_overflow, is_trunc = _invoke_p0(
+                messages, temp=None
+            )
             last_res = res
+            last_payload = payload
+            last_raw_text = raw_text
+            last_was_context_overflow = is_overflow
+            last_was_trunc = is_trunc
+
             if not res.has_retry_errors:
                 return res, retries_used
 
+            if is_overflow:
+                _log_p0_errors(res.errors, attempt + 1)
+                short_circuit_to_bisect = can_bisect
+                break
+
+            cur_sig = _error_signature(res.errors)
+            repeated_sig = prev_sig is not None and cur_sig == prev_sig
+            prev_sig = cur_sig
+
+            if is_trunc and repeated_sig and can_bisect:
+                _log_p0_errors(res.errors, attempt + 1)
+                short_circuit_to_bisect = True
+                break
+
+            if repeated_sig and esc_temps:
+                _log_p0_errors(res.errors, attempt + 1)
+                break
+
             if attempt + 1 < max_retries:
                 retries_used += 1
-                if retry_log is not None:
-                    for err in res.errors:
-                        retry_log.append(
-                            {
-                                "phase": "phase0",
-                                "attempt": attempt + 1,
-                                "op_type": err.op_type,
-                                "op_index": err.op_index,
-                                "field": err.field,
-                                "error_code": err.error_code,
-                                "hint": err.hint,
-                            }
-                        )
-                if last_payload is not None:
-                    messages.append(
-                        {"role": "assistant", "content": resp.raw_text}
-                    )
-                messages.append(build_retry_feedback_message(res.errors))
+                _log_p0_errors(res.errors, attempt + 1)
+                messages = _build_retry_messages(
+                    base_messages=base_messages,
+                    phase="phase0",
+                    last_payload=last_payload,
+                    last_raw_text=last_raw_text,
+                    errors=res.errors,
+                    max_retry_context_tokens=max_ctx_tok,
+                    is_trunc_or_empty=is_trunc,
+                )
+
+        # 2. Stuck-case temperature escalation (ONLY if normal retries failed/stuck)
+        assert last_res is not None
+        if (
+            last_res.has_retry_errors
+            and esc_temps
+            and not last_was_context_overflow
+            and not short_circuit_to_bisect
+            and not (last_was_trunc and can_bisect)
+        ):
+            for esc_idx, esc_temp in enumerate(esc_temps, start=1):
+                retries_used += 1
+                esc_messages = _build_retry_messages(
+                    base_messages=base_messages,
+                    phase="phase0",
+                    last_payload=last_payload,
+                    last_raw_text=last_raw_text,
+                    errors=last_res.errors,
+                    max_retry_context_tokens=max_ctx_tok,
+                    is_trunc_or_empty=last_was_trunc,
+                )
+                res, payload, raw_text, is_overflow, is_trunc = _invoke_p0(
+                    esc_messages, temp=esc_temp
+                )
+                last_res = res
+                last_payload = payload
+                last_raw_text = raw_text
+                last_was_context_overflow = is_overflow
+                last_was_trunc = is_trunc
+                if not res.has_retry_errors:
+                    return res, retries_used
+                _log_p0_errors(
+                    res.errors,
+                    max_retries + esc_idx,
+                    escalated=True,
+                    temp=esc_temp,
+                )
+                if is_overflow:
+                    break
 
         # Exhausted retries
-        assert last_res is not None
         if self._config.sleep.drop_invalid_ops_after_max_retries:
             for err in last_res.errors:
                 dropped_ops.append(
@@ -510,8 +862,9 @@ class SleepPipeline:
         validator: Tier2Validator,
         dropped_ops: list[dict[str, Any]],
         retry_log: list[dict[str, Any]] | None = None,
+        can_bisect: bool = False,
     ) -> tuple[ValidatedPhase1Result, ShadowState, int]:
-        """Execute Phase 1 (Extract) with top-25 pre-retrieval and <= max_phase_retries."""
+        """Execute Phase 1 (Extract) with bounded pre-retrieval, split retries, and stuck escalation."""
         db_nodes = {n.node_id: n for n in l1_snap.nodes}
         l0_nodes = [
             n
@@ -552,79 +905,280 @@ class SleepPipeline:
             )
         ]
 
-        messages = build_phase1_messages(
-            batch_events=batch_events,
-            existing_l1_nodes=existing_l1_nodes,
-            triggers_by_node=triggers_by_node,
-            l0_nodes=l0_nodes,
-            open_conflicts=open_conflicts,
-            include_schema_in_prompt=self._include_schema_in_prompt,
+        sleep_cfg = self._config.sleep
+        max_pre_stage = 2 if existing_l1_nodes else 0
+        stage1_budget = max(256, sleep_cfg.pre_retrieval_max_tokens // 2)
+        stage1_same_as_stage0 = (
+            sleep_cfg.pre_retrieval_n1_limit == 0
+            and stage1_budget == sleep_cfg.pre_retrieval_max_tokens
         )
 
-        max_retries = self._config.sleep.max_phase_retries
+        def _next_pre_stage(cur_stage: int) -> int:
+            if cur_stage == 0 and stage1_same_as_stage0:
+                return 2
+            return cur_stage + 1
+
+        def _build_p1_base(stage: int) -> list[dict[str, Any]]:
+            if stage <= 0:
+                return build_phase1_messages(
+                    batch_events=batch_events,
+                    existing_l1_nodes=existing_l1_nodes,
+                    triggers_by_node=triggers_by_node,
+                    l0_nodes=l0_nodes,
+                    open_conflicts=open_conflicts,
+                    include_schema_in_prompt=self._include_schema_in_prompt,
+                    pre_retrieval_max_tokens=sleep_cfg.pre_retrieval_max_tokens,
+                    pre_retrieval_n1_limit=sleep_cfg.pre_retrieval_n1_limit,
+                )
+            if stage == 1:
+                return build_phase1_messages(
+                    batch_events=batch_events,
+                    existing_l1_nodes=existing_l1_nodes,
+                    triggers_by_node=triggers_by_node,
+                    l0_nodes=l0_nodes,
+                    open_conflicts=open_conflicts,
+                    include_schema_in_prompt=self._include_schema_in_prompt,
+                    pre_retrieval_max_tokens=stage1_budget,
+                    pre_retrieval_n1_limit=0,
+                )
+            return build_phase1_messages(
+                batch_events=batch_events,
+                existing_l1_nodes=(),
+                triggers_by_node=triggers_by_node,
+                l0_nodes=l0_nodes,
+                open_conflicts=open_conflicts,
+                include_schema_in_prompt=self._include_schema_in_prompt,
+            )
+
+        pre_stage = 0
+        base_messages = _build_p1_base(pre_stage)
+        messages = [dict(m) for m in base_messages]
+
+        max_retries = sleep_cfg.max_phase_retries
+        max_ctx_tok = sleep_cfg.max_retry_context_tokens
+        esc_temps = self._effective_escalation_temps()
         retries_used = 0
         last_res: ValidatedPhase1Result | None = None
         last_shadow = ShadowState()
         last_payload: dict[str, Any] | None = None
+        last_dict_payload: dict[str, Any] | None = None
+        last_raw_text: str | None = None
+        last_was_context_overflow = False
+        last_was_trunc = False
+        prev_sig: tuple[tuple[str, int, str, str], ...] | None = None
+        short_circuit_to_bisect = False
 
-        for attempt in range(max_retries):
+        def _empty_p1_error(field_name: str, code: str, msg: str) -> ValidatedPhase1Result:
+            return ValidatedPhase1Result(
+                errors=(ValidationErrorDetail("phase1", 0, field_name, code, msg),),
+                allowed_add_nodes=(),
+                allowed_update_nodes=(),
+                allowed_supersede_nodes=(),
+                allowed_reconsider_rejected=(),
+                allowed_add_edges=(),
+                allowed_deprecate_edges=(),
+                allowed_archive_nodes=(),
+                allowed_propose_l0=(),
+                conflicts=(),
+                dropped_cross_quarantine_edges=(),
+            )
+
+        def _invoke_p1(
+            cur_msgs: list[dict[str, Any]], *, temp: float | None
+        ) -> tuple[ValidatedPhase1Result, ShadowState, dict[str, Any] | None, str | None, bool, bool]:
             trial_shadow = ShadowState()
             try:
-                resp = self._llm.chat_structured(
-                    messages, SLEEP_PHASE1_SCHEMA_NAME, SLEEP_PHASE1_SCHEMA
+                resp = self._call_chat_structured(
+                    cur_msgs,
+                    SLEEP_PHASE1_SCHEMA_NAME,
+                    SLEEP_PHASE1_SCHEMA,
+                    temperature=temp,
                 )
-                last_payload = resp.data
-                res = validator.validate_phase1_extract(resp.data, trial_shadow)
+                v_res = validator.validate_phase1_extract(resp.data, trial_shadow)
+                trunc = resp.finish_reason == "length"
+                return (
+                    v_res,
+                    trial_shadow,
+                    resp.data,
+                    None if trunc else resp.raw_text,
+                    False,
+                    trunc,
+                )
             except LLMStructuredOutputError as exc:
-                res = ValidatedPhase1Result(
-                    errors=(
-                        ValidationErrorDetail(
-                            "phase1", 0, "json", "INVALID_JSON", str(exc)
-                        ),
-                    ),
-                    allowed_add_nodes=(),
-                    allowed_update_nodes=(),
-                    allowed_supersede_nodes=(),
-                    allowed_reconsider_rejected=(),
-                    allowed_add_edges=(),
-                    allowed_deprecate_edges=(),
-                    allowed_archive_nodes=(),
-                    allowed_propose_l0=(),
-                    conflicts=(),
-                    dropped_cross_quarantine_edges=(),
+                trunc = exc.is_truncated or exc.is_empty
+                code = "OUTPUT_TRUNCATED_OR_EMPTY" if trunc else "INVALID_JSON"
+                return (
+                    _empty_p1_error("json", code, str(exc)),
+                    trial_shadow,
+                    None,
+                    None,
+                    False,
+                    trunc,
                 )
-                last_payload = None
+            except LLMTransportError as exc:
+                if not _is_context_overflow_transport_error(exc):
+                    raise
+                return (
+                    _empty_p1_error("context", "CONTEXT_OVERFLOW", str(exc)),
+                    trial_shadow,
+                    None,
+                    None,
+                    True,
+                    True,
+                )
 
+        def _log_p1_errors(
+            errs: Sequence[ValidationErrorDetail],
+            attempt_num: int,
+            *,
+            escalated: bool = False,
+            temp: float | None = None,
+            pre_stage_after: int | None = None,
+        ) -> None:
+            if retry_log is None:
+                return
+            for err in errs:
+                entry: dict[str, Any] = {
+                    "phase": "phase1",
+                    "attempt": attempt_num,
+                    "op_type": err.op_type,
+                    "op_index": err.op_index,
+                    "field": err.field,
+                    "error_code": err.error_code,
+                    "hint": err.hint,
+                }
+                if escalated:
+                    entry["escalated"] = True
+                    entry["temperature"] = temp
+                if pre_stage_after is not None:
+                    entry["pre_retrieval_stage"] = pre_stage_after
+                retry_log.append(entry)
+
+        # 1. Normal base-temperature attempts (0.0 by default)
+        for attempt in range(max_retries):
+            res, trial_shadow, payload, raw_text, is_overflow, is_trunc = _invoke_p1(
+                messages, temp=None
+            )
             last_res = res
             last_shadow = trial_shadow
+            last_payload = payload
+            if isinstance(payload, dict):
+                last_dict_payload = payload
+            last_raw_text = raw_text
+            last_was_context_overflow = is_overflow
+            last_was_trunc = is_trunc
+
             if not res.has_retry_errors:
                 return res, trial_shadow, retries_used
 
+            if is_overflow:
+                if attempt + 1 < max_retries and pre_stage < max_pre_stage:
+                    pre_stage = _next_pre_stage(pre_stage)
+                    retries_used += 1
+                    _log_p1_errors(
+                        res.errors, attempt + 1, pre_stage_after=pre_stage
+                    )
+                    base_messages = _build_p1_base(pre_stage)
+                    messages = [dict(m) for m in base_messages]
+                    continue
+                _log_p1_errors(res.errors, attempt + 1)
+                short_circuit_to_bisect = can_bisect
+                break
+
+            if is_trunc:
+                if attempt + 1 < max_retries and pre_stage < max_pre_stage:
+                    pre_stage = _next_pre_stage(pre_stage)
+                    retries_used += 1
+                    _log_p1_errors(
+                        res.errors, attempt + 1, pre_stage_after=pre_stage
+                    )
+                    base_messages = _build_p1_base(pre_stage)
+                    messages = _build_retry_messages(
+                        base_messages=base_messages,
+                        phase="phase1",
+                        last_payload=None,
+                        last_raw_text=None,
+                        errors=res.errors,
+                        max_retry_context_tokens=max_ctx_tok,
+                        is_trunc_or_empty=True,
+                        shrunk_pre_retrieval=True,
+                    )
+                    prev_sig = _error_signature(res.errors)
+                    continue
+
+            cur_sig = _error_signature(res.errors)
+            repeated_sig = prev_sig is not None and cur_sig == prev_sig
+            prev_sig = cur_sig
+
+            if is_trunc and repeated_sig and can_bisect:
+                _log_p1_errors(res.errors, attempt + 1)
+                short_circuit_to_bisect = True
+                break
+
+            if repeated_sig and esc_temps:
+                _log_p1_errors(res.errors, attempt + 1)
+                break
+
             if attempt + 1 < max_retries:
                 retries_used += 1
-                if retry_log is not None:
-                    for err in res.errors:
-                        retry_log.append(
-                            {
-                                "phase": "phase1",
-                                "attempt": attempt + 1,
-                                "op_type": err.op_type,
-                                "op_index": err.op_index,
-                                "field": err.field,
-                                "error_code": err.error_code,
-                                "hint": err.hint,
-                            }
-                        )
-                if last_payload is not None:
-                    messages.append({"role": "assistant", "content": resp.raw_text})
-                messages.append(build_retry_feedback_message(res.errors))
+                _log_p1_errors(res.errors, attempt + 1)
+                messages = _build_retry_messages(
+                    base_messages=base_messages,
+                    phase="phase1",
+                    last_payload=last_payload,
+                    last_raw_text=last_raw_text,
+                    errors=res.errors,
+                    max_retry_context_tokens=max_ctx_tok,
+                    is_trunc_or_empty=is_trunc,
+                )
 
+        # 2. Stuck-case temperature escalation (skipped on context overflow or multi-turn truncation -> bisect)
         assert last_res is not None
         if (
-            self._config.sleep.drop_invalid_ops_after_max_retries
-            and isinstance(last_payload, dict)
+            last_res.has_retry_errors
+            and esc_temps
+            and not last_was_context_overflow
+            and not short_circuit_to_bisect
+            and not (last_was_trunc and can_bisect)
         ):
-            filtered = copy.deepcopy(last_payload)
+            for esc_idx, esc_temp in enumerate(esc_temps, start=1):
+                retries_used += 1
+                esc_messages = _build_retry_messages(
+                    base_messages=base_messages,
+                    phase="phase1",
+                    last_payload=last_payload,
+                    last_raw_text=last_raw_text,
+                    errors=last_res.errors,
+                    max_retry_context_tokens=max_ctx_tok,
+                    is_trunc_or_empty=last_was_trunc,
+                )
+                res, trial_shadow, payload, raw_text, is_overflow, is_trunc = _invoke_p1(
+                    esc_messages, temp=esc_temp
+                )
+                last_res = res
+                last_shadow = trial_shadow
+                last_payload = payload
+                if isinstance(payload, dict):
+                    last_dict_payload = payload
+                last_raw_text = raw_text
+                last_was_context_overflow = is_overflow
+                last_was_trunc = is_trunc
+                if not res.has_retry_errors:
+                    return res, trial_shadow, retries_used
+                _log_p1_errors(
+                    res.errors,
+                    max_retries + esc_idx,
+                    escalated=True,
+                    temp=esc_temp,
+                )
+                if is_overflow:
+                    break
+
+        if (
+            self._config.sleep.drop_invalid_ops_after_max_retries
+            and isinstance(last_dict_payload, dict)
+        ):
+            filtered = copy.deepcopy(last_dict_payload)
             # Ensure all array keys are lists before filtering
             for k in _PHASE1_OP_TYPE_TO_KEY.values():
                 if not isinstance(filtered.get(k), list):
@@ -949,71 +1503,194 @@ class SleepPipeline:
         ]
         allowed_pairs = [(c.node_a_id, c.node_b_id) for c in candidates]
 
-        messages = build_phase2_messages(
+        base_messages = build_phase2_messages(
             pair_cards=pair_cards,
             include_schema_in_prompt=self._include_schema_in_prompt,
         )
+        messages = [dict(m) for m in base_messages]
         max_retries = self._config.sleep.max_phase_retries
+        max_ctx_tok = self._config.sleep.max_retry_context_tokens
+        esc_temps = self._effective_escalation_temps()
         retries_used = 0
         last_res: ValidatedPhase2Result | None = None
         last_shadow = _clone_shadow(base_shadow)
         last_payload: dict[str, Any] | None = None
+        last_dict_payload: dict[str, Any] | None = None
+        last_raw_text: str | None = None
+        last_was_context_overflow = False
+        last_was_trunc = False
+        prev_sig: tuple[tuple[str, int, str, str], ...] | None = None
 
-        for attempt in range(max_retries):
+        def _invoke_p2(
+            cur_msgs: list[dict[str, Any]], *, temp: float | None
+        ) -> tuple[ValidatedPhase2Result, ShadowState, dict[str, Any] | None, str | None, bool, bool]:
             trial_shadow = _clone_shadow(base_shadow)
             try:
-                resp = self._llm.chat_structured(
-                    messages, SLEEP_PHASE2_SCHEMA_NAME, SLEEP_PHASE2_SCHEMA
+                resp = self._call_chat_structured(
+                    cur_msgs,
+                    SLEEP_PHASE2_SCHEMA_NAME,
+                    SLEEP_PHASE2_SCHEMA,
+                    temperature=temp,
                 )
-                last_payload = resp.data
-                res = validator.validate_phase2_resolve(
+                v_res = validator.validate_phase2_resolve(
                     resp.data,
                     trial_shadow,
                     allowed_structural_merge_pairs=allowed_pairs,
                 )
-            except LLMStructuredOutputError as exc:
-                res = ValidatedPhase2Result(
-                    errors=(
-                        ValidationErrorDetail(
-                            "phase2", 0, "json", "INVALID_JSON", str(exc)
-                        ),
-                    ),
-                    allowed_distinct_marks=(),
-                    allowed_merges=(),
-                    conflicts=(),
+                trunc = resp.finish_reason == "length"
+                return (
+                    v_res,
+                    trial_shadow,
+                    resp.data,
+                    None if trunc else resp.raw_text,
+                    False,
+                    trunc,
                 )
-                last_payload = None
+            except LLMStructuredOutputError as exc:
+                trunc = exc.is_truncated or exc.is_empty
+                code = "OUTPUT_TRUNCATED_OR_EMPTY" if trunc else "INVALID_JSON"
+                return (
+                    ValidatedPhase2Result(
+                        errors=(
+                            ValidationErrorDetail("phase2", 0, "json", code, str(exc)),
+                        ),
+                        allowed_distinct_marks=(),
+                        allowed_merges=(),
+                        conflicts=(),
+                    ),
+                    trial_shadow,
+                    None,
+                    None,
+                    False,
+                    trunc,
+                )
+            except LLMTransportError as exc:
+                if not _is_context_overflow_transport_error(exc):
+                    raise
+                return (
+                    ValidatedPhase2Result(
+                        errors=(
+                            ValidationErrorDetail(
+                                "phase2", 0, "context", "CONTEXT_OVERFLOW", str(exc)
+                            ),
+                        ),
+                        allowed_distinct_marks=(),
+                        allowed_merges=(),
+                        conflicts=(),
+                    ),
+                    trial_shadow,
+                    None,
+                    None,
+                    True,
+                    True,
+                )
 
+        def _log_p2_errors(
+            errs: Sequence[ValidationErrorDetail],
+            attempt_num: int,
+            *,
+            escalated: bool = False,
+            temp: float | None = None,
+        ) -> None:
+            if retry_log is None:
+                return
+            for err in errs:
+                entry: dict[str, Any] = {
+                    "phase": "phase2",
+                    "attempt": attempt_num,
+                    "op_type": err.op_type,
+                    "op_index": err.op_index,
+                    "field": err.field,
+                    "error_code": err.error_code,
+                    "hint": err.hint,
+                }
+                if escalated:
+                    entry["escalated"] = True
+                    entry["temperature"] = temp
+                retry_log.append(entry)
+
+        # 1. Normal base-temperature attempts (0.0 by default)
+        for attempt in range(max_retries):
+            res, trial_shadow, payload, raw_text, is_overflow, is_trunc = _invoke_p2(
+                messages, temp=None
+            )
             last_res = res
             last_shadow = trial_shadow
+            last_payload = payload
+            if isinstance(payload, dict):
+                last_dict_payload = payload
+            last_raw_text = raw_text
+            last_was_context_overflow = is_overflow
+            last_was_trunc = is_trunc
+
             if not res.has_retry_errors:
                 return res, trial_shadow, retries_used
 
+            if is_overflow:
+                _log_p2_errors(res.errors, attempt + 1)
+                break
+
+            cur_sig = _error_signature(res.errors)
+            repeated_sig = prev_sig is not None and cur_sig == prev_sig
+            prev_sig = cur_sig
+            if repeated_sig and esc_temps:
+                _log_p2_errors(res.errors, attempt + 1)
+                break
+
             if attempt + 1 < max_retries:
                 retries_used += 1
-                if retry_log is not None:
-                    for err in res.errors:
-                        retry_log.append(
-                            {
-                                "phase": "phase2",
-                                "attempt": attempt + 1,
-                                "op_type": err.op_type,
-                                "op_index": err.op_index,
-                                "field": err.field,
-                                "error_code": err.error_code,
-                                "hint": err.hint,
-                            }
-                        )
-                if last_payload is not None:
-                    messages.append({"role": "assistant", "content": resp.raw_text})
-                messages.append(build_retry_feedback_message(res.errors))
+                _log_p2_errors(res.errors, attempt + 1)
+                messages = _build_retry_messages(
+                    base_messages=base_messages,
+                    phase="phase2",
+                    last_payload=last_payload,
+                    last_raw_text=last_raw_text,
+                    errors=res.errors,
+                    max_retry_context_tokens=max_ctx_tok,
+                    is_trunc_or_empty=is_trunc,
+                )
 
+        # 2. Stuck-case temperature escalation
         assert last_res is not None
+        if last_res.has_retry_errors and esc_temps and not last_was_context_overflow:
+            for esc_idx, esc_temp in enumerate(esc_temps, start=1):
+                retries_used += 1
+                esc_messages = _build_retry_messages(
+                    base_messages=base_messages,
+                    phase="phase2",
+                    last_payload=last_payload,
+                    last_raw_text=last_raw_text,
+                    errors=last_res.errors,
+                    max_retry_context_tokens=max_ctx_tok,
+                    is_trunc_or_empty=last_was_trunc,
+                )
+                res, trial_shadow, payload, raw_text, is_overflow, is_trunc = _invoke_p2(
+                    esc_messages, temp=esc_temp
+                )
+                last_res = res
+                last_shadow = trial_shadow
+                last_payload = payload
+                if isinstance(payload, dict):
+                    last_dict_payload = payload
+                last_raw_text = raw_text
+                last_was_context_overflow = is_overflow
+                last_was_trunc = is_trunc
+                if not res.has_retry_errors:
+                    return res, trial_shadow, retries_used
+                _log_p2_errors(
+                    res.errors,
+                    max_retries + esc_idx,
+                    escalated=True,
+                    temp=esc_temp,
+                )
+                if is_overflow:
+                    break
+
         if (
             self._config.sleep.drop_invalid_ops_after_max_retries
-            and isinstance(last_payload, dict)
+            and isinstance(last_dict_payload, dict)
         ):
-            filtered = copy.deepcopy(last_payload)
+            filtered = copy.deepcopy(last_dict_payload)
             for k in ("distinct_marks", "merges"):
                 if not isinstance(filtered.get(k), list):
                     filtered[k] = []
@@ -1185,67 +1862,271 @@ class SleepPipeline:
         validator: Tier2Validator,
         retry_log: list[dict[str, Any]] | None = None,
     ) -> tuple[ValidatedPhase3Result, int]:
-        """Execute Phase 3 (Star Compress) with fast-path and <= max_phase_retries."""
+        """Execute Phase 3 (Star Compress) with split retries, escalation, and per-node fallback."""
         if not nodes_to_compress:
             return ValidatedPhase3Result(errors=(), compressed_by_id={}), 0
 
         expected_ids = [str(item["node_id"]) for item in nodes_to_compress]
-        messages = build_phase3_messages(
+        expected_set = set(expected_ids)
+        item_by_id = {str(item["node_id"]): item for item in nodes_to_compress}
+        base_messages = build_phase3_messages(
             nodes_to_compress=nodes_to_compress,
             compression_cfg=compression_cfg,
             include_schema_in_prompt=self._include_schema_in_prompt,
         )
+        messages = [dict(m) for m in base_messages]
         max_retries = self._config.sleep.max_phase_retries
+        max_ctx_tok = self._config.sleep.max_retry_context_tokens
+        esc_temps = self._effective_escalation_temps()
         retries_used = 0
         last_res: ValidatedPhase3Result | None = None
+        last_payload: dict[str, Any] | None = None
         last_raw_text: str | None = None
+        last_was_context_overflow = False
+        last_was_trunc = False
+        prev_sig: tuple[tuple[str, int, str, str], ...] | None = None
+        valid_raw_by_id: dict[str, dict[str, Any]] = {}
 
-        for attempt in range(max_retries):
+        def _invoke_p3(
+            cur_msgs: list[dict[str, Any]],
+            *,
+            target_ids: Sequence[str],
+            temp: float | None,
+        ) -> tuple[ValidatedPhase3Result, dict[str, Any] | None, str | None, bool, bool]:
             try:
-                resp = self._llm.chat_structured(
-                    messages, SLEEP_PHASE3_SCHEMA_NAME, SLEEP_PHASE3_SCHEMA
+                resp = self._call_chat_structured(
+                    cur_msgs,
+                    SLEEP_PHASE3_SCHEMA_NAME,
+                    SLEEP_PHASE3_SCHEMA,
+                    temperature=temp,
                 )
-                last_raw_text = resp.raw_text
-                res = validator.validate_phase3_compress(
+                v_res = validator.validate_phase3_compress(
                     resp.data,
-                    expected_ids=expected_ids,
+                    expected_ids=target_ids,
                     compression_cfg=compression_cfg,
                 )
-            except LLMStructuredOutputError as exc:
-                res = ValidatedPhase3Result(
-                    errors=(
-                        ValidationErrorDetail(
-                            "recompress_node", 0, "json", "INVALID_JSON", str(exc)
-                        ),
-                    ),
-                    compressed_by_id={},
+                trunc = resp.finish_reason == "length"
+                return (
+                    v_res,
+                    resp.data,
+                    None if trunc else resp.raw_text,
+                    False,
+                    trunc,
                 )
-                last_raw_text = None
+            except LLMStructuredOutputError as exc:
+                trunc = exc.is_truncated or exc.is_empty
+                code = "OUTPUT_TRUNCATED_OR_EMPTY" if trunc else "INVALID_JSON"
+                return (
+                    ValidatedPhase3Result(
+                        errors=(
+                            ValidationErrorDetail(
+                                "recompress_node", 0, "json", code, str(exc)
+                            ),
+                        ),
+                        compressed_by_id={},
+                    ),
+                    None,
+                    None,
+                    False,
+                    trunc,
+                )
+            except LLMTransportError as exc:
+                if not _is_context_overflow_transport_error(exc):
+                    raise
+                return (
+                    ValidatedPhase3Result(
+                        errors=(
+                            ValidationErrorDetail(
+                                "recompress_node",
+                                0,
+                                "context",
+                                "CONTEXT_OVERFLOW",
+                                str(exc),
+                            ),
+                        ),
+                        compressed_by_id={},
+                    ),
+                    None,
+                    None,
+                    True,
+                    True,
+                )
 
+        def _log_p3_errors(
+            errs: Sequence[ValidationErrorDetail],
+            attempt_num: int,
+            *,
+            escalated: bool = False,
+            temp: float | None = None,
+            fallback_node_id: str | None = None,
+        ) -> None:
+            if retry_log is None:
+                return
+            for err in errs:
+                entry: dict[str, Any] = {
+                    "phase": "phase3",
+                    "attempt": attempt_num,
+                    "op_type": err.op_type,
+                    "op_index": err.op_index,
+                    "field": err.field,
+                    "error_code": err.error_code,
+                    "hint": err.hint,
+                }
+                if escalated:
+                    entry["escalated"] = True
+                    entry["temperature"] = temp
+                if fallback_node_id is not None:
+                    entry["fallback_node_id"] = fallback_node_id
+                retry_log.append(entry)
+
+        # 1. Normal base-temperature attempts (0.0 by default)
+        for attempt in range(max_retries):
+            res, payload, raw_text, is_overflow, is_trunc = _invoke_p3(
+                messages, target_ids=expected_ids, temp=None
+            )
             last_res = res
+            last_payload = payload
+            last_raw_text = raw_text
+            last_was_context_overflow = is_overflow
+            last_was_trunc = is_trunc
+            if isinstance(payload, dict):
+                _collect_valid_phase3_items(
+                    payload,
+                    expected_set=expected_set,
+                    compression_cfg=compression_cfg,
+                    validator=validator,
+                    valid_raw_by_id=valid_raw_by_id,
+                )
+
             if not res.has_retry_errors:
                 return res, retries_used
 
+            if is_overflow:
+                _log_p3_errors(res.errors, attempt + 1)
+                break
+
+            cur_sig = _error_signature(res.errors)
+            repeated_sig = prev_sig is not None and cur_sig == prev_sig
+            prev_sig = cur_sig
+            if repeated_sig and esc_temps:
+                _log_p3_errors(res.errors, attempt + 1)
+                break
+
             if attempt + 1 < max_retries:
                 retries_used += 1
-                if retry_log is not None:
-                    for err in res.errors:
-                        retry_log.append(
-                            {
-                                "phase": "phase3",
-                                "attempt": attempt + 1,
-                                "op_type": err.op_type,
-                                "op_index": err.op_index,
-                                "field": err.field,
-                                "error_code": err.error_code,
-                                "hint": err.hint,
-                            }
-                        )
-                if last_raw_text is not None:
-                    messages.append({"role": "assistant", "content": last_raw_text})
-                messages.append(build_retry_feedback_message(res.errors))
+                _log_p3_errors(res.errors, attempt + 1)
+                messages = _build_retry_messages(
+                    base_messages=base_messages,
+                    phase="phase3",
+                    last_payload=last_payload,
+                    last_raw_text=last_raw_text,
+                    errors=res.errors,
+                    max_retry_context_tokens=max_ctx_tok,
+                    is_trunc_or_empty=is_trunc,
+                )
 
+        # 2. Stuck-case temperature escalation on full batch (skipped on context overflow)
         assert last_res is not None
+        if last_res.has_retry_errors and esc_temps and not last_was_context_overflow:
+            for esc_idx, esc_temp in enumerate(esc_temps, start=1):
+                retries_used += 1
+                esc_messages = _build_retry_messages(
+                    base_messages=base_messages,
+                    phase="phase3",
+                    last_payload=last_payload,
+                    last_raw_text=last_raw_text,
+                    errors=last_res.errors,
+                    max_retry_context_tokens=max_ctx_tok,
+                    is_trunc_or_empty=last_was_trunc,
+                )
+                res, payload, raw_text, is_overflow, is_trunc = _invoke_p3(
+                    esc_messages, target_ids=expected_ids, temp=esc_temp
+                )
+                last_res = res
+                last_payload = payload
+                last_raw_text = raw_text
+                last_was_context_overflow = is_overflow
+                last_was_trunc = is_trunc
+                if isinstance(payload, dict):
+                    _collect_valid_phase3_items(
+                        payload,
+                        expected_set=expected_set,
+                        compression_cfg=compression_cfg,
+                        validator=validator,
+                        valid_raw_by_id=valid_raw_by_id,
+                    )
+                if not res.has_retry_errors:
+                    return res, retries_used
+                _log_p3_errors(
+                    res.errors,
+                    max_retries + esc_idx,
+                    escalated=True,
+                    temp=esc_temp,
+                )
+                if is_overflow:
+                    break
+
+        # 3. Per-node fallback for missing/invalid node_ids (only when retries enabled & >=2 nodes)
+        if last_res.has_retry_errors and max_retries > 1 and len(expected_ids) >= 2:
+            missing_ids = [nid for nid in expected_ids if nid not in valid_raw_by_id]
+            single_temps: list[float | None] = [None]
+            if esc_temps:
+                single_temps.append(esc_temps[0])
+
+            for nid in missing_ids:
+                single_base = build_phase3_messages(
+                    nodes_to_compress=[item_by_id[nid]],
+                    compression_cfg=compression_cfg,
+                    include_schema_in_prompt=self._include_schema_in_prompt,
+                )
+                s_msgs = [dict(m) for m in single_base]
+                for s_idx, s_temp in enumerate(single_temps):
+                    retries_used += 1
+                    s_res, s_payload, s_raw, s_over, s_trunc = _invoke_p3(
+                        s_msgs, target_ids=[nid], temp=s_temp
+                    )
+                    if not s_res.has_retry_errors and isinstance(s_payload, dict):
+                        _collect_valid_phase3_items(
+                            s_payload,
+                            expected_set={nid},
+                            compression_cfg=compression_cfg,
+                            validator=validator,
+                            valid_raw_by_id=valid_raw_by_id,
+                        )
+                        if nid in valid_raw_by_id:
+                            break
+                    _log_p3_errors(
+                        s_res.errors,
+                        s_idx + 1,
+                        escalated=(s_temp is not None),
+                        temp=s_temp,
+                        fallback_node_id=nid,
+                    )
+                    if s_over:
+                        break
+                    if s_idx + 1 < len(single_temps):
+                        s_msgs = _build_retry_messages(
+                            base_messages=single_base,
+                            phase="phase3",
+                            last_payload=s_payload,
+                            last_raw_text=s_raw,
+                            errors=s_res.errors,
+                            max_retry_context_tokens=max_ctx_tok,
+                            is_trunc_or_empty=s_trunc,
+                        )
+
+            combined_payload = {
+                "compressed_nodes": [
+                    valid_raw_by_id[nid] for nid in expected_ids if nid in valid_raw_by_id
+                ]
+            }
+            assembled = validator.validate_phase3_compress(
+                combined_payload,
+                expected_ids=expected_ids,
+                compression_cfg=compression_cfg,
+            )
+            return assembled, retries_used
+
         return last_res, retries_used
 
     def _ensure_pre_sleep_snapshot(self) -> str:
@@ -1288,6 +2169,7 @@ class SleepPipeline:
         series_created_node_ids: set[str],
         series_l1_changed_before: bool,
         phase_progress_fn: Callable[[str], None] | None = None,
+        can_bisect: bool = False,
     ) -> tuple[SleepReport, bool]:
         """Execute Phases 0-4 for a single atomic sleep_run.
 
@@ -1374,6 +2256,7 @@ class SleepPipeline:
                     validator=validator,
                     dropped_ops=dropped_ops,
                     retry_log=phase_retry_errors,
+                    can_bisect=can_bisect,
                 )
             else:
                 phase0_res, r0 = ValidatedPhase0Result(errors=(), allowed_items=()), 0
@@ -1395,6 +2278,7 @@ class SleepPipeline:
                     validator=validator,
                     dropped_ops=dropped_ops,
                     retry_log=phase_retry_errors,
+                    can_bisect=can_bisect,
                 )
             else:
                 phase1_res = ValidatedPhase1Result(
@@ -1779,6 +2663,11 @@ class SleepPipeline:
     ) -> bool:
         """Execute a batch of logical turns, bisecting strictly on Phase 0/1 failures (§6.2)."""
         flat_events = [ev for turn in logical_turns for ev in turn]
+        can_bisect_here = (
+            len(logical_turns) >= 2
+            and self._config.sleep.strict_batch_atomicity
+            and not self._config.sleep.drop_invalid_ops_after_max_retries
+        )
         try:
             rep, changed = self._execute_single_batch(
                 batch_events=flat_events,
@@ -1788,6 +2677,7 @@ class SleepPipeline:
                 series_created_node_ids=series_created_node_ids,
                 series_l1_changed_before=bool(series_state["l1_changed"]),
                 phase_progress_fn=phase_progress_fn,
+                can_bisect=can_bisect_here,
             )
             runs_out.append(rep)
             if changed:

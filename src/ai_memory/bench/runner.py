@@ -170,12 +170,16 @@ class MetricsRecordingLLMClient:
         messages: list[dict[str, Any]],
         schema_name: str,
         json_schema: dict[str, Any],
+        *,
+        temperature: float | None = None,
     ) -> StructuredResponse:
         t0 = time.perf_counter()
         self.structured_calls += 1
         self.schema_counts[schema_name] += 1
         try:
-            resp = self._inner.chat_structured(messages, schema_name, json_schema)
+            resp = self._inner.chat_structured(
+                messages, schema_name, json_schema, temperature=temperature
+            )
         except LLMError as exc:
             self.latencies_ms.append(round((time.perf_counter() - t0) * 1000.0, 2))
             self.errors.append(f"{schema_name}:{type(exc).__name__}:{exc}")

@@ -253,3 +253,91 @@ def test_list_models_and_lmstudio_json_object_to_text_fallback() -> None:
     # First call tried json_object -> HTTP 400 -> degraded to text; second call went straight to text!
     assert seen_rf == [{"type": "json_object"}, {"type": "text"}, {"type": "text"}]
 
+
+def test_chat_structured_temperature_override_and_truncation_metadata() -> None:
+    """Step 2: temperature override in chat_structured + finish_reason/is_truncated/is_empty metadata."""
+    seen_temps: list[float] = []
+    responses = [
+        (
+            200,
+            {
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {"role": "assistant", "content": '{"ok": true}'},
+                    }
+                ]
+            },
+        ),
+        (
+            200,
+            {
+                "choices": [
+                    {
+                        "finish_reason": "length",
+                        "message": {"role": "assistant", "content": '{"items": ["unterminated'},
+                    }
+                ]
+            },
+        ),
+        (
+            200,
+            {
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {"role": "assistant", "content": "<think>loop</think>   "},
+                    }
+                ]
+            },
+        ),
+        (
+            200,
+            {
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {"role": "assistant", "content": "plain non json text"},
+                    }
+                ]
+            },
+        ),
+    ]
+    idx = {"i": 0}
+
+    def handler(body: dict[str, Any], _headers: dict[str, str]) -> tuple[int, dict[str, Any]]:
+        seen_temps.append(body["temperature"])
+        res = responses[idx["i"]]
+        idx["i"] += 1
+        return res
+
+    profile = LLMProfileConfig(temperature=0.0)
+    with OpenAICompatClient.from_mock_handler(profile, handler) as client:
+        r_ok = client.chat_structured(
+            [{"role": "user", "content": "go"}], "s", {}, temperature=0.25
+        )
+        assert r_ok.data == {"ok": True}
+        assert r_ok.finish_reason == "stop"
+
+        with pytest.raises(LLMStructuredOutputError) as exc_trunc:
+            client.chat_structured([{"role": "user", "content": "go"}], "s", {})
+        assert exc_trunc.value.finish_reason == "length"
+        assert exc_trunc.value.is_truncated is True
+        assert exc_trunc.value.is_empty is False
+
+        with pytest.raises(LLMStructuredOutputError) as exc_empty:
+            client.chat_structured([{"role": "user", "content": "go"}], "s", {}, temperature=0.45)
+        assert exc_empty.value.is_empty is True
+
+        with pytest.raises(LLMStructuredOutputError) as exc_bad:
+            client.chat_structured([{"role": "user", "content": "go"}], "s", {})
+        assert exc_bad.value.is_truncated is False
+        assert exc_bad.value.is_empty is False
+
+        with pytest.raises(ValueError):
+            client.chat_structured([{"role": "user", "content": "go"}], "s", {}, temperature=True)  # type: ignore[arg-type]
+        with pytest.raises(ValueError):
+            client.chat_structured([{"role": "user", "content": "go"}], "s", {}, temperature=3.0)
+
+    assert seen_temps == [0.25, 0.0, 0.45, 0.0]
+

@@ -1727,3 +1727,170 @@ def test_scoring_tail_cutoff_pruned_node_classified_as_wave_too_weak() -> None:
         in_history_window=False,
     )
     assert res_budget["outcome"] == "MISS_BUDGET_DROPPED"
+
+
+def test_step2_minor_fixes_anonymous_seq_runner_validation_and_stop_before_maintenance_forgetting(
+    tmp_path: Path,
+) -> None:
+    """Step 2 (3 Step-3a MINORs):
+    1) sqlite_store: anonymous_seq keeps interleaved empty-session events on their own tick;
+    2) runner.run_eval: validates seq_mode and forgetting_interval_turns (>=1, not bool);
+    3) checkpoints: should_stop() checked before maintenance forgetting at 0 pending.
+    """
+    analyzer = RuEnTextAnalyzer()
+
+    # 1) Interleaved empty -> named -> empty session events in one call under reuse_session_seq=True
+    with SQLiteStore(tmp_path / "anon_interleaved", analyzer=analyzer) as store:
+        res = store.import_events_batch_atomic(
+            sessions=[
+                {"session_id": "", "source": "eval_replay"},
+                {"session_id": "named_s1", "source": "eval_replay"},
+            ],
+            turns_with_events=[
+                [{"session_id": "", "role": "user", "content": "anon first", "source": "eval_replay", "sleep_status": "pending", "external_id": "i:1"}],
+                [{"session_id": "named_s1", "role": "user", "content": "named mid", "source": "eval_replay", "sleep_status": "pending", "external_id": "i:2"}],
+                [{"session_id": "", "role": "user", "content": "anon second", "source": "eval_replay", "sleep_status": "pending", "external_id": "i:3"}],
+            ],
+            seq_mode="session",
+            reuse_session_seq=True,
+        )
+        assert res["ticks_added"] == 2
+        rows = store.conn.execute(
+            "SELECT external_id, event_seq FROM events ORDER BY id ASC"
+        ).fetchall()
+        seqs = {str(r["external_id"]): int(r["event_seq"]) for r in rows}
+        # Second anonymous event MUST stay on tick 1 (not steal named_s1's tick 2!)
+        assert seqs == {"i:1": 1, "i:2": 2, "i:3": 1}
+
+    # 2) run_eval validates seq_mode and forgetting_interval_turns upfront
+    suite_dir = tmp_path / "benchmarks" / "val_suite"
+    (suite_dir / "sources").mkdir(parents=True)
+    p1 = suite_dir / "sources" / "01.md"
+    p1.write_text(
+        "*User prompt: Утверждаем правило один.*\n\n"
+        "Response: Принял.\n\n"
+        "*User prompt: Привет, как дела?*\n\n"
+        "Response: Отлично.\n",
+        encoding="utf-8",
+    )
+    ds_payload = {
+        "schema_version": 1,
+        "suite_id": "val_suite",
+        "dataset_version": "v1",
+        "sources": [
+            {
+                "id": "c1",
+                "path": "sources/01.md",
+                "sha256": hashlib.sha256(p1.read_bytes()).hexdigest(),
+                "order": 1,
+            }
+        ],
+        "cases": [
+            {
+                "case_id": "a01_hi",
+                "category": "absent",
+                "absent_subtype": "small_talk",
+                "title": "Hi",
+                "source_id": "c1",
+                "cut_msg_index": 2,
+                "query_prompt": "Привет, как дела?",
+            }
+        ],
+    }
+    (suite_dir / "dataset.json").write_text(
+        json.dumps(ds_payload, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+    ds = load_dataset(suite_dir)
+    cfg = MemoryConfig(data_dir=tmp_path / "unused")
+
+    with pytest.raises(ValidationError, match="seq_mode"):
+        run_eval(
+            suite_dir=suite_dir,
+            dataset=ds,
+            config=cfg,
+            analyzer=analyzer,
+            profile="blind_spot_pending",
+            seq_mode="invalid_mode",
+            save_to_runs=False,
+        )
+    for bad_fit in (0, -5, True):
+        with pytest.raises(ValidationError, match="forgetting_interval_turns"):
+            run_eval(
+                suite_dir=suite_dir,
+                dataset=ds,
+                config=cfg,
+                analyzer=analyzer,
+                profile="blind_spot_pending",
+                forgetting_interval_turns=bad_fit,  # type: ignore[arg-type]
+                save_to_runs=False,
+            )
+
+    # 3) checkpoints: should_stop() checked BEFORE maintenance forgetting when 0 pending remain
+    def _empty_archivist(body: dict[str, Any]) -> dict[str, Any]:
+        schema_name = body.get("response_format", {}).get("json_schema", {}).get("name", "")
+        if schema_name == "sleep_phase0_used_in_answer_v1":
+            return make_chat_response(json.dumps({"turns": []}))
+        if schema_name == "sleep_phase1_extract_v1":
+            return make_chat_response(
+                json.dumps(
+                    {
+                        "add_nodes": [],
+                        "update_nodes": [],
+                        "supersede_nodes": [],
+                        "reconsider_rejected": [],
+                        "add_edges": [],
+                        "deprecate_edges": [],
+                        "archive_nodes": [],
+                        "propose_l0_candidates": [],
+                    }
+                )
+            )
+        if schema_name == "sleep_phase2_resolve_v1":
+            return make_chat_response(json.dumps({"merges": [], "distinct_marks": [], "keep_separate": []}))
+        return make_chat_response(json.dumps({"compressed_nodes": []}))
+
+    with ScriptedLLMHarness([_empty_archivist] * 10) as arch_h:
+        # First pass: complete 1 batch (drained pending) with limit_batches=1, then force forgetting_due=True
+        rep1 = build_checkpoints(
+            suite_dir=suite_dir,
+            dataset=ds,
+            config=cfg,
+            analyzer=analyzer,
+            archivist_llm=arch_h.client,
+            forgetting_interval_turns=100,
+            limit_batches=1,
+            resume=False,
+        )
+        fp_dir = suite_dir / "checkpoints" / rep1["fingerprint"]
+        man_path = fp_dir / "manifest.json"
+        man = json.loads(man_path.read_text(encoding="utf-8"))
+        # Simulate resume state: 0 pending events left in _work/memory.db, forgetting_due=True, case not snapshotted
+        man["complete"] = False
+        man["completed_cases"] = []
+        man["forgetting_due"] = True
+        man_path.write_text(json.dumps(man, ensure_ascii=False, indent=2), encoding="utf-8")
+        (fp_dir / "cp_a01_hi.db").unlink(missing_ok=True)
+
+        calls = {"n": 0}
+
+        def _stop_at_maintenance() -> bool:
+            calls["n"] += 1
+            # Call 1: case-loop check (False); Call 2: right before maintenance forgetting (True!)
+            return calls["n"] >= 2
+
+        rep_stopped = build_checkpoints(
+            suite_dir=suite_dir,
+            dataset=ds,
+            config=cfg,
+            analyzer=analyzer,
+            archivist_llm=arch_h.client,
+            forgetting_interval_turns=100,
+            resume=True,
+            should_stop=_stop_at_maintenance,
+        )
+
+    assert rep_stopped["complete"] is False
+    assert rep_stopped["stopped_reason"] == "stopped_by_user"
+    man_after = json.loads(man_path.read_text(encoding="utf-8"))
+    # Maintenance forgetting did NOT run, so forgetting_due stayed True!
+    assert man_after["forgetting_due"] is True

@@ -76,6 +76,8 @@ class LLMClient(Protocol):
         messages: list[dict[str, Any]],
         schema_name: str,
         json_schema: dict[str, Any],
+        *,
+        temperature: float | None = None,
     ) -> StructuredResponse: ...
 
     def close(self) -> None: ...

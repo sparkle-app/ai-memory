@@ -96,6 +96,21 @@ class LLMTimeoutError(LLMTransportError):
 class LLMStructuredOutputError(LLMError):
     """LLM response could not be parsed as valid structured JSON."""
 
+    def __init__(
+        self,
+        message: str,
+        *,
+        finish_reason: str | None = None,
+        is_truncated: bool = False,
+        is_empty: bool = False,
+        raw_excerpt: str = "",
+    ) -> None:
+        super().__init__(message)
+        self.finish_reason = finish_reason
+        self.is_truncated = bool(is_truncated)
+        self.is_empty = bool(is_empty)
+        self.raw_excerpt = raw_excerpt
+
 
 class ImportFormatError(AIMemoryError):
     """Invalid import file format, archive security violation, or attach error."""
