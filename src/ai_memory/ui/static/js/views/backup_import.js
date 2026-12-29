@@ -24,7 +24,7 @@ function shortPathTail(fullPath, segments = 1) {
     .split(/[\\/]+/)
     .filter(Boolean);
   if (parts.length <= segments) return fullPath;
-  return `.../${parts.slice(-segments).join("/")}`;
+  return `…/${parts.slice(-segments).join("/")}`;
 }
 
 function fileExtension(name) {
@@ -532,7 +532,7 @@ export class BackupImportView {
       this.lastPreview.dry_run === true &&
       Number(this.lastPreview.inserted_count) > 0;
 
-    previewBtn.disabled = this.importBusy;
+    previewBtn.disabled = this.importBusy || this.selectedImportFile === null;
     applyBtn.disabled = !canApply;
     previewBtn.textContent = hasPreview
       ? "Обновить предпросмотр"
@@ -815,6 +815,10 @@ export class BackupImportView {
     }
 
     attachBtn.disabled = this.backupBusy || this.selectedAttachFile === null;
+    const attachNote = document.getElementById("attach-footer-note");
+    if (attachNote) {
+      attachNote.textContent = "ai-memory.toml сохраняется";
+    }
   }
 
   async _handleExport(bundle) {

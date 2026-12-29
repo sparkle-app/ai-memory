@@ -101,18 +101,18 @@ const CONFLICT_STATUS_LABELS = {
 };
 
 const RUN_STATUS_LABELS = {
-  committed: "зафиксирован",
-  no_op: "без изменений",
-  rolled_back: "откачен",
-  failed: "ошибка",
-  running: "выполняется",
+  committed: "Зафиксирован",
+  no_op: "Без изменений",
+  rolled_back: "Откачен",
+  failed: "Ошибка",
+  running: "Выполняется",
 };
 
 const ROLLBACK_RULE_LABELS = {
-  1: "Правило 1 · откат к снимку после сна",
-  2: "Правило 2 · откат к снимку до сна",
-  3: "Правило 3 · откат к базовому снимку профиля",
-  4: "Правило 4 · откат к произвольному снимку/чекпоинту",
+  1: "Правило 1 · откат к версии графа L1 после сна",
+  2: "Правило 2 · откат к версии графа L1 до сна",
+  3: "Правило 3 · откат к базовой версии графа L1",
+  4: "Правило 4 · откат к выбранной версии графа L1",
 };
 
 const OP_TYPE_LABELS = {
@@ -1036,9 +1036,9 @@ export class ReviewView {
     if (hasUncommitted) {
       headMeta.textContent = "Есть несохранённые правки";
     } else if (data.head_ref) {
-      headMeta.textContent = "Синхронизировано со снимком";
+      headMeta.textContent = "Синхронизировано с версией графа L1";
     } else {
-      headMeta.textContent = "Снимков нет";
+      headMeta.textContent = "Версий L1 пока нет";
     }
     headMeta.title = data.head_ref ? `HEAD: ${data.head_ref}` : "";
 
@@ -1067,16 +1067,19 @@ export class ReviewView {
         const tdRef = document.createElement("td");
         tdRef.className = "mono-cell";
         const refToShow = r.post_snapshot_ref || r.pre_snapshot_ref;
+        const refWrap = document.createElement("div");
+        refWrap.className = "history-ref-cell";
         const refSpan = document.createElement("span");
         refSpan.textContent = shortSha(refToShow);
         if (refToShow) refSpan.title = refToShow;
-        tdRef.append(refSpan);
+        refWrap.append(refSpan);
         if (refToShow && data.head_ref && refToShow === data.head_ref) {
           const headTag = document.createElement("span");
           headTag.className = "head-tag";
           headTag.textContent = "HEAD";
-          tdRef.append(headTag);
+          refWrap.append(headTag);
         }
+        tdRef.append(refWrap);
 
         tr.dataset.preRef = r.pre_snapshot_ref || "";
         tr.dataset.postRef = r.post_snapshot_ref || "";
@@ -1101,6 +1104,10 @@ export class ReviewView {
           const actWrap = document.createElement("div");
           actWrap.className = "table-actions-wrap";
           const hasDiffBtn = Boolean(r.pre_ref_in_git && r.post_ref_in_git);
+          const targetRef = r.post_ref_in_git ? r.post_snapshot_ref : r.pre_snapshot_ref;
+          const isCurrentHead = Boolean(targetRef && data.head_ref && targetRef === data.head_ref);
+          const showRollbackBtn = !(isCurrentHead && !hasUncommitted);
+
           if (hasDiffBtn) {
             const diffBtn = document.createElement("button");
             diffBtn.type = "button";
@@ -1113,22 +1120,30 @@ export class ReviewView {
               this.loadDiff({ includeRaw: false });
             });
             actWrap.append(diffBtn);
-            const sep = document.createElement("span");
-            sep.className = "table-actions-sep";
-            sep.setAttribute("aria-hidden", "true");
-            actWrap.append(sep);
+            if (showRollbackBtn) {
+              const sep = document.createElement("span");
+              sep.className = "table-actions-sep";
+              sep.setAttribute("aria-hidden", "true");
+              actWrap.append(sep);
+            }
           }
 
-          const targetRef = r.post_ref_in_git ? r.post_snapshot_ref : r.pre_snapshot_ref;
-          const rbBtn = document.createElement("button");
-          rbBtn.type = "button";
-          rbBtn.className = "table-link-btn table-link-danger";
-          rbBtn.textContent = "Откатить";
-          rbBtn.title = `Откатить L1 к снимку ${shortSha(targetRef)}`;
-          rbBtn.addEventListener("click", () => {
-            this._openRollbackPlanDialog(targetRef);
-          });
-          actWrap.append(rbBtn);
+          if (showRollbackBtn) {
+            const rbBtn = document.createElement("button");
+            rbBtn.type = "button";
+            rbBtn.className = "table-link-btn table-link-danger";
+            rbBtn.textContent = isCurrentHead ? "Сбросить правки" : "Откатить";
+            rbBtn.title = `Откатить граф L1 к версии ${shortSha(targetRef)}`;
+            rbBtn.addEventListener("click", () => {
+              this._openRollbackPlanDialog(targetRef);
+            });
+            actWrap.append(rbBtn);
+          } else if (!hasDiffBtn) {
+            const curBadge = document.createElement("span");
+            curBadge.className = "head-current-badge";
+            curBadge.textContent = "Текущая версия";
+            actWrap.append(curBadge);
+          }
           tdAct.append(actWrap);
         }
 
@@ -1157,7 +1172,7 @@ export class ReviewView {
         shaEl.title = s.ref;
         const lbl = document.createElement("span");
         lbl.className = "snapshot-label";
-        lbl.textContent = s.label + (s.is_head ? " (HEAD)" : "");
+        lbl.textContent = s.label;
         const tm = document.createElement("span");
         tm.className = "review-row-meta";
         tm.textContent = formatShortDate(s.timestamp);
@@ -1177,17 +1192,30 @@ export class ReviewView {
           });
           acts.append(diffBtn);
         }
-        const rbBtn = document.createElement("button");
-        rbBtn.type = "button";
-        rbBtn.className = "table-link-btn table-link-danger";
-        rbBtn.textContent = "Откатить";
-        rbBtn.addEventListener("click", () => {
-          this._openRollbackPlanDialog(s.ref);
-        });
-        acts.append(rbBtn);
+        if (s.is_head && !hasUncommitted) {
+          const curBadge = document.createElement("span");
+          curBadge.className = "head-current-badge";
+          curBadge.textContent = "Текущая версия";
+          acts.append(curBadge);
+        } else {
+          const rbBtn = document.createElement("button");
+          rbBtn.type = "button";
+          rbBtn.className = "table-link-btn table-link-danger";
+          rbBtn.textContent = s.is_head ? "Сбросить правки" : "Откатить";
+          rbBtn.addEventListener("click", () => {
+            this._openRollbackPlanDialog(s.ref);
+          });
+          acts.append(rbBtn);
+        }
 
         li.append(copy, acts);
         snapsList.append(li);
+      }
+      if (snaps.length <= 1 && !hasUncommitted) {
+        const noteLi = document.createElement("li");
+        noteLi.className = "snapshot-empty-note";
+        noteLi.textContent = "Откатывать пока нечего — в истории только начальная версия графа L1.";
+        snapsList.append(noteLi);
       }
     }
   }
@@ -1235,6 +1263,8 @@ export class ReviewView {
       const diffBtn = tr.querySelector('[data-diff-action="1"]');
       if (diffBtn) {
         diffBtn.classList.toggle("is-active", exactRunMatch);
+        diffBtn.setAttribute("aria-pressed", String(exactRunMatch));
+        diffBtn.textContent = exactRunMatch ? "Открыт" : "Diff";
       }
     }
   }

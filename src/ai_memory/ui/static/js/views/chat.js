@@ -64,12 +64,12 @@ function formatPhaseLabel(phase) {
     P4: "Сохранение",
     done: "Завершение",
   };
-  return map[phase] || phase || "Консолидация";
+  return map[phase] || phase || "Сон памяти";
 }
 
 function formatTimingLabel(key) {
   const map = {
-    pre_flight_recovery: "Проверка снимков",
+    pre_flight_recovery: "Проверка версий L1",
     l2_write_user: "Запись реплики",
     retrieval_and_projection: "Поиск и сборка памяти",
     retrieval_fts: "Поиск FTS",
@@ -205,6 +205,15 @@ export class ChatView {
       e.preventDefault();
       this._handleSendMessage();
     });
+
+    const projSel = document.getElementById("chat-projection-mode");
+    const noMemChk = document.getElementById("chat-no-memory");
+    if (projSel) {
+      projSel.addEventListener("change", () => this._syncOptionsSummary());
+    }
+    if (noMemChk) {
+      noMemChk.addEventListener("change", () => this._syncOptionsSummary());
+    }
 
     // Sleep popover live plan refresh on open
     const sleepPopover = document.getElementById("sleep-popover");
@@ -528,7 +537,7 @@ export class ChatView {
       emptyEl.hidden = false;
       emptyTitle.textContent = "Начните диалог с активной памятью";
       emptyDesc.textContent =
-        "Реплики сохраняются в L2, а факты и связи переносятся в граф L1 после запуска сна.";
+        "Реплики сохраняются в L2, а факты и связи переносятся в граф L1 после запуска сна памяти.";
       return;
     }
 
@@ -605,19 +614,19 @@ export class ChatView {
 
     const cs = this.contextStatus;
     if (cs) {
-      histEl.textContent = `${cs.fill_percent}%`;
-      histEl.title = `${formatInt(cs.history_tokens_used)} / ${formatInt(cs.history_token_budget)} токенов`;
+      histEl.textContent = `${cs.fill_percent}% (${formatInt(cs.history_tokens_used)} / ${formatInt(cs.history_token_budget)} ток.)`;
+      histEl.title = `Использовано ${formatInt(cs.history_tokens_used)} из ${formatInt(cs.history_token_budget)} токенов окна истории`;
       const l0Used = cs.l0_tokens_used ?? this.l0TokensUsed;
       const l0Max = cs.max_l0_tokens ?? this.maxL0Tokens;
-      l0El.textContent = `${formatInt(l0Used)} / ${formatInt(l0Max)}`;
+      l0El.textContent = `${formatInt(l0Used)} / ${formatInt(l0Max)} ток.`;
       l0El.title = `Закреплённые факты L0 (мягкий порог ${formatInt(l0Max)} токенов)`;
       l0Wrap.classList.toggle("is-warn", Boolean(cs.l0_budget_exceeded));
 
       pendingEl.textContent = formatInt(this.pendingEventsCount);
       pendingEl.title =
         cs.estimated_sleep_minutes > 0
-          ? `Оценка длительности сна: ~${cs.estimated_sleep_minutes} мин`
-          : "Очередь событий на консолидацию";
+          ? `Оценка длительности сна памяти: ~${cs.estimated_sleep_minutes} мин`
+          : "Очередь сообщений на сон памяти";
 
       if (cs.is_overflow && cs.overflow_warning) {
         overflowBanner.hidden = false;
@@ -629,7 +638,7 @@ export class ChatView {
     } else {
       histEl.textContent = "0%";
       histEl.removeAttribute("title");
-      l0El.textContent = `${formatInt(this.l0TokensUsed)} / ${formatInt(this.maxL0Tokens)}`;
+      l0El.textContent = `${formatInt(this.l0TokensUsed)} / ${formatInt(this.maxL0Tokens)} ток.`;
       l0Wrap.classList.toggle("is-warn", this.l0BudgetExceeded);
       pendingEl.textContent = formatInt(this.pendingEventsCount);
       pendingEl.removeAttribute("title");
@@ -638,10 +647,28 @@ export class ChatView {
     }
   }
 
+  _syncOptionsSummary() {
+    const pill = document.getElementById("chat-options-active-pill");
+    const projSel = document.getElementById("chat-projection-mode");
+    const noMemChk = document.getElementById("chat-no-memory");
+    if (!pill || !projSel || !noMemChk) return;
+    if (noMemChk.checked) {
+      pill.textContent = "Без памяти";
+      pill.hidden = false;
+    } else if (projSel.value) {
+      pill.textContent = projSel.value;
+      pill.hidden = false;
+    } else {
+      pill.textContent = "";
+      pill.hidden = true;
+    }
+  }
+
   _syncControls() {
     const jobRunning = Boolean(this.activeJob && this.activeJob.status === "running");
     const sendBtn = document.getElementById("chat-send-btn");
     const chatInput = document.getElementById("chat-input");
+    const optsBtn = document.getElementById("chat-options-btn");
     const projSel = document.getElementById("chat-projection-mode");
     const noMemChk = document.getElementById("chat-no-memory");
     const sleepMenuBtn = document.getElementById("sleep-menu-btn");
@@ -651,9 +678,11 @@ export class ChatView {
     const disableChat = !this.profileInitialized || jobRunning || this.submittingTurn;
     sendBtn.disabled = disableChat;
     chatInput.disabled = !this.profileInitialized;
+    if (optsBtn) optsBtn.disabled = disableChat;
     projSel.disabled = disableChat;
     noMemChk.disabled = disableChat;
     newSessBtn.disabled = !this.profileInitialized;
+    this._syncOptionsSummary();
 
     sendBtn.classList.toggle("btn-primary", this.profileInitialized);
     sendBtn.classList.toggle("btn-tonal", !this.profileInitialized);
@@ -706,7 +735,7 @@ export class ChatView {
       const phaseLabel = formatPhaseLabel(p.phase);
       const batchStr =
         p.batches_total > 0 ? `батч ${p.batch_index || 1}/${p.batches_total}` : "подготовка";
-      labelEl.textContent = `Фоновый сон · ${batchStr} · ${phaseLabel}`;
+      labelEl.textContent = `Сон памяти · ${batchStr} · ${phaseLabel}`;
 
       const detailParts = [];
       if (typeof p.events_processed === "number" && p.batches_total > 0) {

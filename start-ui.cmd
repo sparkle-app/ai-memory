@@ -70,24 +70,68 @@ goto :wait_loop
 
 :open_ui
 set "BROWSER_EXE="
-if exist "%ProgramFiles(x86)%\Microsoft\Edge\Application\msedge.exe" set "BROWSER_EXE=%ProgramFiles(x86)%\Microsoft\Edge\Application\msedge.exe"
-if not defined BROWSER_EXE if exist "%ProgramFiles%\Microsoft\Edge\Application\msedge.exe" set "BROWSER_EXE=%ProgramFiles%\Microsoft\Edge\Application\msedge.exe"
-if not defined BROWSER_EXE if exist "%ProgramFiles%\Google\Chrome\Application\chrome.exe" set "BROWSER_EXE=%ProgramFiles%\Google\Chrome\Application\chrome.exe"
-if not defined BROWSER_EXE if exist "%ProgramFiles(x86)%\Google\Chrome\Application\chrome.exe" set "BROWSER_EXE=%ProgramFiles(x86)%\Google\Chrome\Application\chrome.exe"
-if not defined BROWSER_EXE if exist "%LocalAppData%\Google\Chrome\Application\chrome.exe" set "BROWSER_EXE=%LocalAppData%\Google\Chrome\Application\chrome.exe"
+set "BROWSER_KIND="
+set "DEFAULT_PROGID="
+for /f "tokens=2,*" %%A in ('reg query "HKCU\Software\Microsoft\Windows\Shell\Associations\UrlAssociations\https\UserChoice" /v ProgId 2^>nul ^| find /i "ProgId"') do set "DEFAULT_PROGID=%%B"
 
-if not defined BROWSER_EXE (
-  for /f "delims=" %%B in ('where msedge 2^>nul') do if not defined BROWSER_EXE set "BROWSER_EXE=%%B"
-)
-if not defined BROWSER_EXE (
-  for /f "delims=" %%B in ('where chrome 2^>nul') do if not defined BROWSER_EXE set "BROWSER_EXE=%%B"
+set "PREFER_EDGE=0"
+if defined DEFAULT_PROGID (
+  if /i "%DEFAULT_PROGID:~0,9%"=="MSEdgeHTM" set "PREFER_EDGE=1"
 )
 
-if defined BROWSER_EXE (
-  if not exist "%BROWSER_PROFILE_DIR%" mkdir "%BROWSER_PROFILE_DIR%" >nul 2>nul
-  start "" "%BROWSER_EXE%" "--user-data-dir=%BROWSER_PROFILE_DIR%" --no-first-run --no-default-browser-check --disable-extensions "--app=%UI_URL%"
+if "%PREFER_EDGE%"=="1" (
+  call :find_edge
+  if not defined BROWSER_EXE call :find_chrome
 ) else (
+  call :find_chrome
+  if not defined BROWSER_EXE call :find_edge
+)
+
+if not defined BROWSER_EXE (
   start "" "%UI_URL%"
+  exit /b 0
+)
+set "ACTIVE_BROWSER_PROFILE=%BROWSER_PROFILE_DIR%\%BROWSER_KIND%"
+if not exist "%ACTIVE_BROWSER_PROFILE%" mkdir "%ACTIVE_BROWSER_PROFILE%" >nul 2>nul
+start "" "%BROWSER_EXE%" "--user-data-dir=%ACTIVE_BROWSER_PROFILE%" --no-first-run --no-default-browser-check --disable-extensions "--app=%UI_URL%"
+exit /b 0
+
+:find_chrome
+if exist "%ProgramFiles%\Google\Chrome\Application\chrome.exe" (
+  set "BROWSER_EXE=%ProgramFiles%\Google\Chrome\Application\chrome.exe"
+  set "BROWSER_KIND=chrome"
+  exit /b 0
+)
+if exist "%ProgramFiles(x86)%\Google\Chrome\Application\chrome.exe" (
+  set "BROWSER_EXE=%ProgramFiles(x86)%\Google\Chrome\Application\chrome.exe"
+  set "BROWSER_KIND=chrome"
+  exit /b 0
+)
+if exist "%LocalAppData%\Google\Chrome\Application\chrome.exe" (
+  set "BROWSER_EXE=%LocalAppData%\Google\Chrome\Application\chrome.exe"
+  set "BROWSER_KIND=chrome"
+  exit /b 0
+)
+for /f "delims=" %%B in ('where chrome 2^>nul') do if not defined BROWSER_EXE (
+  set "BROWSER_EXE=%%B"
+  set "BROWSER_KIND=chrome"
+)
+exit /b 0
+
+:find_edge
+if exist "%ProgramFiles(x86)%\Microsoft\Edge\Application\msedge.exe" (
+  set "BROWSER_EXE=%ProgramFiles(x86)%\Microsoft\Edge\Application\msedge.exe"
+  set "BROWSER_KIND=edge"
+  exit /b 0
+)
+if exist "%ProgramFiles%\Microsoft\Edge\Application\msedge.exe" (
+  set "BROWSER_EXE=%ProgramFiles%\Microsoft\Edge\Application\msedge.exe"
+  set "BROWSER_KIND=edge"
+  exit /b 0
+)
+for /f "delims=" %%B in ('where msedge 2^>nul') do if not defined BROWSER_EXE (
+  set "BROWSER_EXE=%%B"
+  set "BROWSER_KIND=edge"
 )
 exit /b 0
 

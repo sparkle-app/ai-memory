@@ -590,6 +590,10 @@ body {
   grid-template-columns: repeat(3, minmax(0, 1fr));
 }
 
+.field-row-4 {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+
 .field {
   display: flex;
   flex-direction: column;
@@ -607,6 +611,13 @@ body {
 
 .label-row-inline {
   justify-content: flex-start;
+}
+
+.label-with-help {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3125rem;
+  min-inline-size: 0;
 }
 
 .field label {
@@ -791,9 +802,21 @@ textarea[aria-invalid="true"] {
   border-color: color-mix(in oklab, var(--ok) 40%, var(--border-subtle));
 }
 
+.probe-result.is-warn {
+  background-color: var(--warn-soft);
+  border-color: color-mix(in oklab, var(--warn) 48%, var(--border-subtle));
+  color: var(--ink-primary);
+}
+
 .probe-result.is-error {
   background-color: var(--danger-soft);
   border-color: color-mix(in oklab, var(--danger) 40%, var(--border-subtle));
+}
+
+.model-chip.is-selected {
+  border-color: var(--accent);
+  background-color: var(--accent-soft);
+  color: var(--accent-tonal-ink);
 }
 
 .chip-list {
@@ -854,11 +877,14 @@ textarea[aria-invalid="true"] {
 }
 
 .btn-primary:disabled,
-.btn-danger:disabled {
+.btn-secondary:disabled,
+.btn-tonal:disabled,
+.btn-danger:disabled,
+.btn-danger-tonal:disabled {
   opacity: 1;
   background-color: var(--bg-subtle);
-  border-color: transparent;
-  color: var(--ink-muted);
+  border-color: var(--border-subtle);
+  color: color-mix(in oklab, var(--ink-secondary) 78%, var(--bg-subtle));
 }
 
 .btn-primary {
@@ -2813,9 +2839,21 @@ dialog::backdrop {
 .history-table .num-col,
 .history-table .num-cell {
   text-align: end;
-  padding-inline-start: 0.75rem;
-  padding-inline-end: 1.5rem;
+  padding-inline-start: 0.5rem;
+  padding-inline-end: 1rem;
   white-space: nowrap;
+}
+
+.history-ref-cell {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.375rem;
+  flex-wrap: nowrap;
+  white-space: nowrap;
+}
+
+.history-ref-cell .head-tag {
+  margin-inline-start: 0;
 }
 
 .history-table tbody tr.is-selected td,
@@ -2870,16 +2908,23 @@ dialog::backdrop {
   cursor: pointer;
 }
 
+.th-with-help {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3125rem;
+}
+
 .table-link-btn[data-diff-action="1"] {
-  background-color: var(--accent-soft);
-  border-color: var(--accent-tonal-border);
+  background-color: transparent;
+  border-color: var(--border-subtle);
+  color: var(--ink-secondary);
 }
 
 .table-link-btn.is-active {
-  background-color: var(--accent);
-  border-color: var(--accent);
-  color: var(--accent-ink);
-  font-weight: 600;
+  background-color: var(--accent-soft);
+  border-color: color-mix(in oklab, var(--accent) 30%, var(--border-subtle));
+  color: var(--accent-tonal-ink);
+  font-weight: 560;
 }
 
 .table-link-danger {
@@ -2966,17 +3011,51 @@ dialog::backdrop {
   list-style: none;
   display: flex;
   flex-direction: column;
-  gap: 0.3125rem;
+  gap: 0;
 }
 
 .diff-node-row {
   display: flex;
   flex-direction: column;
   gap: 0.3125rem;
-  padding: 0.625rem 0.75rem;
-  border-radius: var(--radius-inner);
-  background-color: var(--bg-canvas);
-  border: 1px solid var(--border-subtle);
+  padding: 0.5625rem 0;
+  border: 0;
+  border-radius: 0;
+  background-color: transparent;
+  border-block-end: 1px solid var(--border-subtle);
+}
+
+.diff-node-row:first-child {
+  padding-block-start: 0.25rem;
+}
+
+.diff-node-row:last-child {
+  border-block-end: 0;
+  padding-block-end: 0.125rem;
+}
+
+.diff-node-row .node-title-group {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: nowrap;
+  gap: 0.75rem;
+  inline-size: 100%;
+}
+
+.diff-node-row .node-link-btn {
+  color: var(--ink-primary);
+  font-weight: 560;
+  text-decoration: none;
+  min-inline-size: 0;
+}
+
+.diff-node-row .tier-tag {
+  flex-shrink: 0;
+  background-color: transparent;
+  padding: 0;
+  color: var(--ink-muted);
+  font-size: 0.75rem;
 }
 
 .diff-change-list {
@@ -5040,6 +5119,276 @@ body:has(#node-drawer-dialog[open]) #eval-case-dialog[open]::backdrop {
   flex-shrink: 0;
 }
 
+/* ==========================================================================
+   Phase 4.3: Unified Settings (4 sections + live budget SVG), Chat options
+   popover, and Review current-HEAD badge
+   ========================================================================== */
+
+.settings-form-root {
+  display: flex;
+  flex-direction: column;
+  gap: var(--card-gap);
+  inline-size: 100%;
+}
+
+.settings-budget-viz {
+  display: flex;
+  flex-direction: column;
+  gap: 0.4375rem;
+  padding: 0.625rem 0.75rem;
+  border-radius: var(--radius-inner);
+  background-color: var(--bg-subtle);
+  border: 1px solid var(--border-subtle);
+}
+
+.settings-budget-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.5rem;
+  font-size: 0.75rem;
+}
+
+.settings-budget-title {
+  font-weight: 560;
+  color: var(--ink-secondary);
+}
+
+.settings-budget-total {
+  font-weight: 620;
+  color: var(--ink-primary);
+  font-variant-numeric: tabular-nums;
+}
+
+.settings-budget-svg {
+  display: block;
+  inline-size: 100%;
+  block-size: 0.75rem;
+}
+
+.settings-budget-seg.is-accent,
+.settings-budget-dot.is-accent {
+  fill: var(--accent);
+  background-color: var(--accent);
+}
+
+.settings-budget-seg.is-muted,
+.settings-budget-dot.is-muted {
+  fill: color-mix(in oklab, var(--ink-muted) 55%, var(--border-subtle));
+  background-color: color-mix(in oklab, var(--ink-muted) 55%, var(--border-subtle));
+}
+
+.settings-budget-seg.is-ok,
+.settings-budget-dot.is-ok {
+  fill: var(--ok);
+  background-color: var(--ok);
+}
+
+.settings-budget-seg.is-warn,
+.settings-budget-dot.is-warn {
+  fill: var(--warn);
+  background-color: var(--warn);
+}
+
+.settings-budget-legend {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.25rem 0.75rem;
+  font-size: 0.71875rem;
+  color: var(--ink-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.settings-budget-leg-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3125rem;
+}
+
+.settings-budget-dot {
+  inline-size: 0.4375rem;
+  block-size: 0.4375rem;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.advanced-body-retrieval {
+  display: flex;
+  flex-direction: column;
+  gap: var(--line-gap);
+  grid-template-columns: none;
+}
+
+.settings-save-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0.75rem 1rem;
+  padding: 0.875rem 1.25rem;
+  border-radius: var(--radius-outer);
+  background-color: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+}
+
+.settings-save-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 0.125rem;
+  min-inline-size: 0;
+}
+
+.settings-dirty-indicator {
+  font-size: 0.8125rem;
+  font-weight: 560;
+  color: var(--ink-secondary);
+}
+
+.settings-dirty-indicator.is-dirty {
+  color: var(--warn);
+}
+
+.proj-modes-help-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.25rem 0.375rem;
+  margin-block-start: 0.125rem;
+  font-family: var(--font-mono);
+  font-size: 0.71875rem;
+  color: var(--ink-muted);
+}
+
+.proj-mode-term {
+  font-family: var(--font-mono);
+  font-size: 0.71875rem;
+  color: var(--ink-secondary);
+}
+
+.chat-opt-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.125rem 0.5rem;
+  border-radius: var(--radius-pill);
+  background-color: var(--accent-soft);
+  border: 1px solid var(--accent-tonal-border);
+  color: var(--accent-tonal-ink);
+  font-family: var(--font-mono);
+  font-size: 0.71875rem;
+  font-weight: 540;
+}
+
+.chat-options-popover {
+  min-inline-size: 19rem;
+  max-inline-size: 22rem;
+  padding: 0.875rem;
+}
+
+.chat-opt-body {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+}
+
+@supports (position-area: block-start) {
+  #chat-options-btn {
+    anchor-name: --chat-options-btn;
+  }
+
+  .chat-options-popover {
+    position-anchor: --chat-options-btn;
+    position-area: block-start span-inline-end;
+    position-try-fallbacks: flip-block, flip-inline, flip-block flip-inline;
+    inset: auto;
+    margin: 0 0 0.5rem 0;
+  }
+}
+
+.head-current-badge {
+  display: inline-flex;
+  align-items: center;
+  font-size: 0.75rem;
+  font-weight: 500;
+  color: var(--ink-muted);
+  white-space: nowrap;
+}
+
+.snapshot-empty-note {
+  padding-block-start: 0.375rem;
+  font-size: 0.78125rem;
+  color: var(--ink-muted);
+}
+
+/* Import & Backups primary vs secondary visual hierarchy */
+:where(#view-backup-import) .settings-grid {
+  align-items: start;
+}
+
+@media (min-width: 1025px) {
+  :where(#view-backup-import) .settings-grid {
+    grid-template-columns: minmax(0, 1.38fr) minmax(0, 1fr);
+  }
+}
+
+#view-backup-import .card-primary .file-dropzone {
+  padding: 1.0625rem 1.125rem;
+  border-color: color-mix(in oklab, var(--accent) 44%, var(--border-control));
+  background-color: color-mix(in oklab, var(--accent-soft) 52%, var(--bg-surface));
+}
+
+#view-backup-import .card-primary .file-dropzone.has-file {
+  border-style: solid;
+  border-color: var(--border-strong);
+  background-color: var(--bg-surface);
+}
+
+#view-backup-import .card-primary .file-dropzone .dropzone-icon {
+  color: var(--accent);
+}
+
+#view-backup-import .card-secondary .card-title {
+  font-size: 0.9375rem;
+  font-weight: 580;
+  color: var(--ink-secondary);
+}
+
+#view-backup-import .card-secondary .verify-box {
+  background-color: var(--bg-canvas);
+  padding: 0.6875rem 0.875rem;
+}
+
+#view-backup-import .card-secondary .verify-status-row {
+  font-size: 0.8125rem;
+  font-weight: 560;
+}
+
+#view-backup-import .card-secondary .verify-item dd {
+  font-weight: 500;
+  color: var(--ink-secondary);
+}
+
+#view-backup-import .card-secondary .subsection-title {
+  font-size: 0.8125rem;
+  font-weight: 560;
+  color: var(--ink-secondary);
+}
+
+#view-backup-import .card-secondary .file-dropzone {
+  background-color: var(--bg-canvas);
+  border-color: var(--border-subtle);
+}
+
+#view-backup-import .card-secondary .dropzone-title {
+  font-size: 0.8125rem;
+  font-weight: 500;
+  color: var(--ink-secondary);
+}
+
+#view-backup-import .card-secondary .dropzone-icon {
+  color: var(--ink-muted);
+}
+
 /* Interactive states (:where keeps specificity low and consistent) */
 @media (hover: hover) {
   :where(.btn):hover:not(:disabled),
@@ -5196,6 +5545,7 @@ body:has(#node-drawer-dialog[open]) #eval-case-dialog[open]::backdrop {
   }
   .field-row-2,
   .field-row-3,
+  .field-row-4,
   .backup-actions-row,
   .verify-grid {
     grid-template-columns: minmax(0, 1fr);

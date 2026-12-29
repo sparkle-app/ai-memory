@@ -622,8 +622,9 @@ async function bootstrap() {
       getConfig(),
     ]);
     chatView.invalidateContext();
+    reviewView.invalidateAll();
     syncAllViewsStatus(statusPayload);
-    settingsView.renderFileConfig(configPayload);
+    settingsView.renderAll(configPayload);
     evalView.syncConfig(configPayload);
   };
 
@@ -634,10 +635,7 @@ async function bootstrap() {
       getConfig(),
     ]);
     syncAllViewsStatus(statusPayload);
-    settingsView.renderRuntimeConfig(
-      configPayload.initialized,
-      configPayload.runtime_settings
-    );
+    settingsView.renderAll(configPayload);
     evalView.syncConfig(configPayload);
     reviewView.resetForProfileChange();
     if (activeView === "review") {

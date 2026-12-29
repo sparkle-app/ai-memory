@@ -1,17 +1,35 @@
 /**
- * U1 Settings view: ai-memory.toml (Solver / Archivist + advanced) and kv_state runtime limits.
+ * Phase 4.3 Unified Settings view:
+ * - 4 logical sections, 0 duplicates (LLM connection, Chat & Memory budgets with live SVG visual,
+ *   Search & Noise Filter, Sleep/Compression/Forgetting ACT-R).
+ * - Fixed LLM probe status (green only when reachable AND configured model found; amber .is-warn when model missing;
+ *   clicking a model chip transitions probe box immediately to .is-ok).
+ * - Single unified "Сохранить настройки" action calling PUT /api/v1/config/file with sync_runtime: true.
  */
 
-import {
-  patchRuntimeSettings,
-  probeLlm,
-  saveConfigFile,
-} from "../api.js";
+import { probeLlm, saveConfigFile } from "../api.js";
 import { confirmAction } from "../components/dialogs.js";
 
+const SVG_NS = "http://www.w3.org/2000/svg";
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1"]);
 const STRICT_INT_RE = /^-?\d+$/;
 const STRICT_FLOAT_RE = /^-?\d+(?:\.\d+)?$/;
+
+function svgEl(tag, attrs = {}) {
+  const el = document.createElementNS(SVG_NS, tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (v !== undefined && v !== null) {
+      el.setAttribute(k, String(v));
+    }
+  }
+  return el;
+}
+
+function formatInt(val) {
+  const num = Number(val);
+  if (!Number.isFinite(num)) return "0";
+  return Math.round(num).toLocaleString("ru-RU");
+}
 
 function shortPathTail(fullPath, segments = 2) {
   const parts = String(fullPath || "")
@@ -88,10 +106,10 @@ function parseStrictFloat(raw) {
 function setFieldError(inputEl, errorElId, message) {
   const errEl = document.getElementById(errorElId);
   if (message) {
-    inputEl.setAttribute("aria-invalid", "true");
+    if (inputEl) inputEl.setAttribute("aria-invalid", "true");
     if (errEl) errEl.textContent = message;
   } else {
-    inputEl.removeAttribute("aria-invalid");
+    if (inputEl) inputEl.removeAttribute("aria-invalid");
     if (errEl) errEl.textContent = "";
   }
 }
@@ -116,11 +134,48 @@ export class SettingsView {
     };
     this._probeSeq = 0;
     this._probeAbort = null;
+    this._lastProbe = null;
+    this._isDirty = false;
+    this._saving = false;
 
     this._bindEvents();
   }
 
+  _markDirty() {
+    if (!this._isDirty) {
+      this._isDirty = true;
+      this._renderDirtyIndicator();
+    }
+  }
+
+  _clearDirty() {
+    this._isDirty = false;
+    this._renderDirtyIndicator();
+  }
+
+  _renderDirtyIndicator() {
+    const el = document.getElementById("settings-dirty-indicator");
+    if (!el) return;
+    if (this._isDirty) {
+      el.textContent = "● Есть несохранённые изменения";
+      el.classList.add("is-dirty");
+    } else {
+      el.textContent = "Все изменения сохранены";
+      el.classList.remove("is-dirty");
+    }
+  }
+
   _bindEvents() {
+    const unifiedForm = document.getElementById("settings-unified-form");
+    if (unifiedForm) {
+      unifiedForm.addEventListener("input", () => this._markDirty());
+      unifiedForm.addEventListener("change", () => this._markDirty());
+      unifiedForm.addEventListener("submit", (e) => {
+        e.preventDefault();
+        this._handleSaveAllSettings();
+      });
+    }
+
     // Solver / Archivist segmented tab switcher
     for (const btn of document.querySelectorAll("[data-llm-target]")) {
       btn.addEventListener("click", () => {
@@ -154,6 +209,13 @@ export class SettingsView {
     baseUrlInput.addEventListener("input", () => {
       setFieldError(baseUrlInput, "llm-base-url-err", "");
       this._updateExternalWarning(baseUrlInput.value);
+      const curUrl = baseUrlInput.value.trim();
+      if (this._probeAbort) {
+        this._cancelPendingProbe();
+      }
+      if (this._lastProbe && curUrl !== this._lastProbe.base_url) {
+        this._hideProbeResult();
+      }
     });
     baseUrlInput.addEventListener("blur", () => {
       setFieldError(baseUrlInput, "llm-base-url-err", validateUrlField(baseUrlInput.value));
@@ -162,6 +224,13 @@ export class SettingsView {
     const modelInput = document.getElementById("llm-model");
     modelInput.addEventListener("input", () => {
       setFieldError(modelInput, "llm-model-err", "");
+      if (
+        this._lastProbe &&
+        this._lastProbe.target === this.activeTarget &&
+        baseUrlInput.value.trim() === this._lastProbe.base_url
+      ) {
+        this._renderProbeBox(this._lastProbe, modelInput.value.trim());
+      }
     });
     modelInput.addEventListener("blur", () => {
       setFieldError(
@@ -171,7 +240,8 @@ export class SettingsView {
       );
     });
 
-    for (const [id, errId] of [
+    // Clear validation errors on input across all numeric fields
+    const clearOnInputIds = [
       ["llm-temperature", "llm-temperature-err"],
       ["llm-max-tokens", "llm-max-tokens-err"],
       ["llm-read-timeout", "llm-read-timeout-err"],
@@ -179,10 +249,21 @@ export class SettingsView {
       ["rt-max-l0", "rt-max-l0-err"],
       ["rt-dynamic-budget", "rt-dynamic-budget-err"],
       ["rt-pending-budget", "rt-pending-budget-err"],
+      ["ret-tau-gate", "ret-tau-gate-err"],
+      ["ret-k-sat", "ret-k-sat-err"],
+      ["ret-tail-cutoff", "ret-tail-cutoff-err"],
+      ["ret-tau-pending", "ret-tau-pending-err"],
+      ["ret-max-seeds", "ret-max-seeds-err"],
+      ["ret-filler-zipf", "ret-filler-zipf-err"],
+      ["ret-trigger-floor", "ret-trigger-floor-err"],
       ["adv-batch-events", "adv-batch-events-err"],
       ["adv-batch-tokens", "adv-batch-tokens-err"],
       ["adv-max-batches", "adv-max-batches-err"],
       ["adv-phase-retries", "adv-phase-retries-err"],
+      ["adv-pre-ret-tokens", "adv-pre-ret-tokens-err"],
+      ["adv-pre-ret-n1", "adv-pre-ret-n1-err"],
+      ["adv-retry-ctx-tokens", "adv-retry-ctx-tokens-err"],
+      ["adv-escalation-retries", "adv-escalation-retries-err"],
       ["adv-n1-tokens", "adv-n1-tokens-err"],
       ["adv-n2-tokens", "adv-n2-tokens-err"],
       ["adv-connect-timeout-solver", "adv-connect-timeout-solver-err"],
@@ -191,13 +272,14 @@ export class SettingsView {
       ["adv-cluster-floor", "adv-cluster-floor-err"],
       ["adv-du", "adv-du-err"],
       ["adv-da", "adv-da-err"],
-    ]) {
+    ];
+    for (const [id, errId] of clearOnInputIds) {
       const el = document.getElementById(id);
       if (!el) continue;
       el.addEventListener("input", () => setFieldError(el, errId, ""));
     }
 
-    // Blur validation for runtime integer fields
+    // Live SVG context budget recalculation & blur validation
     for (const [id, errId, minVal] of [
       ["rt-max-history", "rt-max-history-err", 1024],
       ["rt-max-l0", "rt-max-l0-err", 100],
@@ -206,6 +288,7 @@ export class SettingsView {
     ]) {
       const el = document.getElementById(id);
       if (!el) continue;
+      el.addEventListener("input", () => this._renderBudgetVisual());
       el.addEventListener("blur", () => {
         const parsed = parseStrictInt(el.value);
         setFieldError(
@@ -216,7 +299,7 @@ export class SettingsView {
       });
     }
 
-    // Sync compression preset defaults when preset selector changes
+    // Sync N1/N2 defaults when compression preset changes
     document.getElementById("adv-comp-preset").addEventListener("change", (e) => {
       const defaultsMap =
         this.configData &&
@@ -233,26 +316,12 @@ export class SettingsView {
     document.getElementById("probe-llm-btn").addEventListener("click", () => {
       this._handleProbe();
     });
-
-    // Save ai-memory.toml form submit + secondary button in advanced <details>
-    document.getElementById("llm-file-form").addEventListener("submit", (e) => {
-      e.preventDefault();
-      this._handleSaveFileConfig();
-    });
-    document.getElementById("save-advanced-btn").addEventListener("click", () => {
-      this._handleSaveFileConfig();
-    });
-
-    // Save kv_state runtime settings
-    document.getElementById("runtime-settings-form").addEventListener("submit", (e) => {
-      e.preventDefault();
-      this._handleSaveRuntime();
-    });
   }
 
   renderAll(configPayload) {
     this.renderFileConfig(configPayload);
     this.renderRuntimeConfig(configPayload.initialized, configPayload.runtime_settings);
+    this._clearDirty();
   }
 
   renderFileConfig(configPayload) {
@@ -283,38 +352,91 @@ export class SettingsView {
     pathsBox.append(sep);
     addPathChip("Конфиг:", shortPathTail(configPayload.config_path, 2), configPayload.config_path);
 
-    // Seed drafts for both solver & archivist
     const fc = configPayload.file_config;
     this.llmDrafts.solver = this._profileToDraft(fc.solver_llm);
     this.llmDrafts.archivist = this._profileToDraft(fc.archivist_llm);
     this._syncTargetTabs();
     this._renderLlmDraft();
-    this._renderAdvancedFields(fc);
+    this._renderBudgetFieldsFromConfig(fc, configPayload.runtime_settings);
+    this._renderRetrievalFields(fc);
+    this._renderSleepCompForgettingFields(fc, configPayload.runtime_settings);
 
-    this._syncSaveButtonEmphasis(Boolean(configPayload.initialized), Boolean(configPayload.config_writable));
+    this._syncSaveButtonState(
+      Boolean(configPayload.initialized),
+      Boolean(configPayload.config_writable)
+    );
   }
 
   renderRuntimeConfig(initialized, runtimeSettings) {
-    const emptyBox = document.getElementById("runtime-uninitialized");
-    const form = document.getElementById("runtime-settings-form");
+    const uninitNote = document.getElementById("settings-runtime-uninit-note");
+    const form = document.getElementById("settings-unified-form");
 
     if (this.configData) {
       this.configData.initialized = Boolean(initialized);
       this.configData.runtime_settings = runtimeSettings;
-      this._syncSaveButtonEmphasis(Boolean(initialized), Boolean(this.configData.config_writable));
+      this._syncSaveButtonState(Boolean(initialized), Boolean(this.configData.config_writable));
     }
 
-    if (!initialized || !runtimeSettings) {
-      emptyBox.hidden = false;
-      form.hidden = true;
-      return;
+    if (uninitNote) {
+      uninitNote.hidden = Boolean(initialized && runtimeSettings);
     }
 
-    emptyBox.hidden = true;
-    form.hidden = false;
+    const fc = this.configData ? this.configData.file_config : null;
+    if (fc) {
+      this._renderBudgetFieldsFromConfig(fc, runtimeSettings);
+      this._syncCompressionFields(fc, runtimeSettings);
+    }
 
-    const vals = runtimeSettings.values;
-    const overridden = new Set(runtimeSettings.overridden_keys || []);
+    const overridden = new Set(
+      runtimeSettings && Array.isArray(runtimeSettings.overridden_keys)
+        ? runtimeSettings.overridden_keys
+        : []
+    );
+    const rtVals = (runtimeSettings && runtimeSettings.values) || {};
+    const fileDefs = (runtimeSettings && runtimeSettings.defaults_from_file) || {};
+    if (form) {
+      for (const badge of form.querySelectorAll("[data-override-for]")) {
+        const key = badge.getAttribute("data-override-for");
+        const differsFromFile =
+          key in rtVals && key in fileDefs && rtVals[key] !== fileDefs[key];
+        badge.hidden = !(initialized && overridden.has(key) && differsFromFile);
+      }
+    }
+  }
+
+  _syncCompressionFields(fc, runtimeSettings) {
+    const rtPreset =
+      runtimeSettings && runtimeSettings.values && runtimeSettings.values.compression_profile
+        ? runtimeSettings.values.compression_profile
+        : null;
+    const effPreset = rtPreset || fc.compression.preset;
+    document.getElementById("adv-comp-preset").value = effPreset;
+
+    const defaultsMap =
+      this.configData &&
+      this.configData.allowed_options &&
+      this.configData.allowed_options.compression_preset_defaults;
+    if (rtPreset && rtPreset !== fc.compression.preset && defaultsMap && defaultsMap[rtPreset]) {
+      // Avoid creating a hybrid TOML when kv_state compression_profile differs from TOML preset
+      document.getElementById("adv-n1-tokens").value = String(defaultsMap[rtPreset].n1_max_tokens);
+      document.getElementById("adv-n2-tokens").value = String(defaultsMap[rtPreset].n2_max_tokens);
+    } else {
+      document.getElementById("adv-n1-tokens").value = String(fc.compression.n1_max_tokens);
+      document.getElementById("adv-n2-tokens").value = String(fc.compression.n2_max_tokens);
+    }
+  }
+
+  _renderBudgetFieldsFromConfig(fc, runtimeSettings) {
+    const vals =
+      runtimeSettings && runtimeSettings.values
+        ? runtimeSettings.values
+        : {
+            max_history_tokens: fc.projection.max_history_tokens,
+            max_l0_tokens: fc.projection.max_l0_tokens,
+            total_dynamic_token_budget: fc.projection.total_dynamic_token_budget,
+            max_pending_fallback_tokens: fc.projection.max_pending_fallback_tokens,
+            projection_mode: fc.projection.projection_mode,
+          };
 
     document.getElementById("rt-max-history").value = String(vals.max_history_tokens);
     document.getElementById("rt-max-l0").value = String(vals.max_l0_tokens);
@@ -324,29 +446,127 @@ export class SettingsView {
     document.getElementById("rt-pending-budget").value = String(
       vals.max_pending_fallback_tokens
     );
-    document.getElementById("rt-projection-mode").value = vals.projection_mode;
-    document.getElementById("rt-compression-profile").value = vals.compression_profile;
-
-    for (const badge of form.querySelectorAll("[data-override-for]")) {
-      const key = badge.getAttribute("data-override-for");
-      badge.hidden = !overridden.has(key);
-    }
+    document.getElementById("rt-projection-mode").value = vals.projection_mode || "gradient";
+    this._renderBudgetVisual();
   }
 
-  _syncSaveButtonEmphasis(initialized, writable) {
-    const saveFileBtn = document.getElementById("save-file-config-btn");
-    const saveAdvBtn = document.getElementById("save-advanced-btn");
-    saveFileBtn.disabled = !writable;
-    saveAdvBtn.disabled = !writable;
-    saveFileBtn.title = writable
-      ? ""
-      : "Запись из UI поддерживается только для файлов .toml";
+  _renderBudgetVisual() {
+    const host = document.getElementById("settings-budget-viz");
+    if (!host) return;
+    host.replaceChildren();
 
-    // Keep ONE dominant primary button per screen:
-    // - When uninitialized, the top init banner CTA is primary; save becomes tonal.
-    // - When initialized, saving ai-memory.toml is primary; runtime button stays tonal.
-    saveFileBtn.classList.toggle("btn-primary", initialized);
-    saveFileBtn.classList.toggle("btn-tonal", !initialized);
+    const l0 = Math.max(0, parseStrictInt(document.getElementById("rt-max-l0").value) ?? 0);
+    const hist = Math.max(
+      0,
+      parseStrictInt(document.getElementById("rt-max-history").value) ?? 0
+    );
+    const l1 = Math.max(
+      0,
+      parseStrictInt(document.getElementById("rt-dynamic-budget").value) ?? 0
+    );
+    const pend = Math.max(
+      0,
+      parseStrictInt(document.getElementById("rt-pending-budget").value) ?? 0
+    );
+    const total = l0 + hist + l1 + pend;
+
+    const head = document.createElement("div");
+    head.className = "settings-budget-head";
+    const lbl = document.createElement("span");
+    lbl.className = "settings-budget-title";
+    lbl.textContent = "Распределение окна запроса";
+    const tot = document.createElement("span");
+    tot.className = "settings-budget-total";
+    tot.textContent = `до ${formatInt(total)} ток.`;
+    head.append(lbl, tot);
+
+    const W = 400;
+    const H = 12;
+    const svg = svgEl("svg", {
+      viewBox: `0 0 ${W} ${H}`,
+      class: "settings-budget-svg",
+      role: "img",
+      "aria-label": `Бюджет контекста: L0 ${l0}, История ${hist}, L1 ${l1}, До сна ${pend} токенов`,
+    });
+
+    svg.append(
+      svgEl("rect", {
+        x: 0,
+        y: 1,
+        width: W,
+        height: 10,
+        rx: 5,
+        class: "gauge-track",
+      })
+    );
+
+    const rawSegs = [
+      { key: "l0", label: "L0", val: l0, cls: "is-accent" },
+      { key: "hist", label: "История", val: hist, cls: "is-muted" },
+      { key: "l1", label: "L1", val: l1, cls: "is-ok" },
+      { key: "pend", label: "До сна", val: pend, cls: "is-warn" },
+    ];
+    const activeSegs = rawSegs.filter((s) => s.val > 0);
+    if (activeSegs.length > 0 && total > 0) {
+      // Ensure small budgets (L0, L1, Pending) stay visually legible alongside large History
+      const minPx = 18;
+      const gapPx = 2;
+      const avail = Math.max(40, W - gapPx * (activeSegs.length - 1));
+      const baseWidths = activeSegs.map((s) => Math.max(minPx, (s.val / total) * avail));
+      const sumW = baseWidths.reduce((a, b) => a + b, 0);
+      const scale = sumW > avail ? avail / sumW : 1;
+
+      let x = 0;
+      activeSegs.forEach((s, idx) => {
+        const w = Math.max(4, baseWidths[idx] * scale);
+        svg.append(
+          svgEl("rect", {
+            x: x.toFixed(1),
+            y: 1,
+            width: w.toFixed(1),
+            height: 10,
+            rx: 3,
+            class: `settings-budget-seg ${s.cls}`,
+          })
+        );
+        x += w + gapPx;
+      });
+    }
+
+    const legend = document.createElement("div");
+    legend.className = "settings-budget-legend";
+    for (const s of rawSegs) {
+      const item = document.createElement("span");
+      item.className = "settings-budget-leg-item";
+      const dot = document.createElement("span");
+      dot.className = `settings-budget-dot ${s.cls}`;
+      dot.setAttribute("aria-hidden", "true");
+      const txt = document.createElement("span");
+      txt.textContent = `${s.label}: ${formatInt(s.val)}`;
+      item.append(dot, txt);
+      legend.append(item);
+    }
+
+    host.append(head, svg, legend);
+  }
+
+  _syncSaveButtonState(initialized, writable) {
+    const saveBtn = document.getElementById("save-all-settings-btn");
+    const scopeEl = document.getElementById("settings-save-scope");
+    if (saveBtn) {
+      saveBtn.disabled = !writable || this._saving;
+      saveBtn.title = writable
+        ? ""
+        : "Запись из UI поддерживается только для файлов .toml";
+      // Keep ONE dominant primary button per screen: when uninitialized, init banner CTA leads.
+      saveBtn.classList.toggle("btn-primary", initialized);
+      saveBtn.classList.toggle("btn-tonal", !initialized);
+    }
+    if (scopeEl) {
+      scopeEl.textContent = initialized
+        ? "Сохраняется в ai-memory.toml и синхронизируется с memory.db"
+        : "Сохраняется в ai-memory.toml (синхронизируется с БД после инициализации)";
+    }
   }
 
   _profileToDraft(profile) {
@@ -375,6 +595,13 @@ export class SettingsView {
       const isActive = btn.getAttribute("data-llm-target") === this.activeTarget;
       btn.classList.toggle("is-active", isActive);
       btn.setAttribute("aria-selected", String(isActive));
+    }
+    const helpBtn = document.getElementById("llm-target-help-btn");
+    if (helpBtn) {
+      helpBtn.setAttribute(
+        "data-help-topic",
+        this.activeTarget === "archivist" ? "llm_archivist" : "llm_solver"
+      );
     }
   }
 
@@ -449,21 +676,44 @@ export class SettingsView {
     warnEl.hidden = !isExternalHttpsUrl(rawUrl);
   }
 
-  _renderAdvancedFields(fc) {
-    document.getElementById("adv-batch-events").value = String(fc.sleep.batch_max_events);
-    document.getElementById("adv-batch-tokens").value = String(fc.sleep.batch_max_tokens);
-    document.getElementById("adv-max-batches").value = String(fc.sleep.max_batches_per_call);
-    document.getElementById("adv-phase-retries").value = String(fc.sleep.max_phase_retries);
+  _renderRetrievalFields(fc) {
+    const ret = fc.retrieval || {};
+    const proj = fc.projection || {};
+    document.getElementById("ret-tau-gate").value = String(ret.tau_gate ?? 0.45);
+    document.getElementById("ret-k-sat").value = String(ret.k_sat ?? 6.0);
+    document.getElementById("ret-tail-cutoff").value = String(proj.tail_cutoff_ratio ?? 0.6);
+    document.getElementById("ret-tau-pending").value = String(ret.tau_pending ?? 0.48);
+    document.getElementById("ret-max-seeds").value = String(ret.max_seeds ?? 5);
+    document.getElementById("ret-filler-zipf").value = String(
+      ret.fts_filler_zipf_threshold ?? 5.8
+    );
+    document.getElementById("ret-trigger-floor").value = String(ret.trigger_floor ?? 0.75);
+  }
+
+  _renderSleepCompForgettingFields(fc, runtimeSettings) {
+    const sl = fc.sleep || {};
+    document.getElementById("adv-batch-events").value = String(sl.batch_max_events ?? 40);
+    document.getElementById("adv-batch-tokens").value = String(sl.batch_max_tokens ?? 6000);
+    document.getElementById("adv-max-batches").value = String(sl.max_batches_per_call ?? 10);
+    document.getElementById("adv-phase-retries").value = String(sl.max_phase_retries ?? 3);
+    document.getElementById("adv-pre-ret-tokens").value = String(
+      sl.pre_retrieval_max_tokens ?? 3500
+    );
+    document.getElementById("adv-pre-ret-n1").value = String(sl.pre_retrieval_n1_limit ?? 8);
+    document.getElementById("adv-retry-ctx-tokens").value = String(
+      sl.max_retry_context_tokens ?? 18000
+    );
+    document.getElementById("adv-escalation-retries").value = String(
+      sl.escalation_retries ?? 2
+    );
     document.getElementById("adv-strict-atomicity").checked = Boolean(
-      fc.sleep.strict_batch_atomicity
+      sl.strict_batch_atomicity
     );
     document.getElementById("adv-drop-invalid").checked = Boolean(
-      fc.sleep.drop_invalid_ops_after_max_retries
+      sl.drop_invalid_ops_after_max_retries
     );
 
-    document.getElementById("adv-comp-preset").value = fc.compression.preset;
-    document.getElementById("adv-n1-tokens").value = String(fc.compression.n1_max_tokens);
-    document.getElementById("adv-n2-tokens").value = String(fc.compression.n2_max_tokens);
+    this._syncCompressionFields(fc, runtimeSettings);
     document.getElementById("adv-connect-timeout-solver").value = String(
       fc.solver_llm.connect_timeout_sec
     );
@@ -480,9 +730,10 @@ export class SettingsView {
   }
 
   _hideProbeResult() {
+    this._lastProbe = null;
     const box = document.getElementById("probe-result-box");
     box.hidden = true;
-    box.classList.remove("is-ok", "is-error");
+    box.classList.remove("is-ok", "is-warn", "is-error");
     const chipsEl = document.getElementById("probe-models-chips");
     if (chipsEl) {
       chipsEl.replaceChildren();
@@ -491,6 +742,77 @@ export class SettingsView {
     const datalist = document.getElementById("probe-models-datalist");
     if (datalist) {
       datalist.replaceChildren();
+    }
+  }
+
+  _renderProbeBox(probeState, currentModel) {
+    const box = document.getElementById("probe-result-box");
+    const textEl = document.getElementById("probe-result-text");
+    const chipsEl = document.getElementById("probe-models-chips");
+    if (!box || !textEl || !chipsEl) return;
+
+    box.hidden = false;
+    box.classList.remove("is-ok", "is-warn", "is-error");
+
+    if (!probeState.reachable) {
+      box.classList.add("is-error");
+      chipsEl.hidden = true;
+      chipsEl.replaceChildren();
+      textEl.textContent = `✕ Не удалось подключиться (${probeState.latency_ms} мс): ${probeState.error || "сервер недоступен"}`;
+      return;
+    }
+
+    const models = Array.isArray(probeState.models) ? probeState.models : [];
+    const count = models.length;
+    const modelFound = Boolean(currentModel && models.includes(currentModel));
+
+    if (modelFound) {
+      box.classList.add("is-ok");
+      textEl.textContent = `✓ Сервер доступен · ${probeState.latency_ms} мс · моделей: ${count} · модель найдена`;
+    } else {
+      box.classList.add("is-warn");
+      const namePart = currentModel ? ` «${currentModel}»` : "";
+      textEl.textContent =
+        count > 0
+          ? `⚠ Сервер доступен · ${probeState.latency_ms} мс · модель${namePart} не найдена в списке — выберите модель ниже`
+          : `⚠ Сервер доступен · ${probeState.latency_ms} мс · список моделей пуст (загрузите модель в LM Studio)`;
+    }
+
+    const datalist = document.getElementById("probe-models-datalist");
+    datalist.replaceChildren();
+    for (const modelId of models) {
+      const opt = document.createElement("option");
+      opt.value = modelId;
+      datalist.append(opt);
+    }
+
+    chipsEl.replaceChildren();
+    if (count > 0) {
+      chipsEl.hidden = false;
+      for (const modelId of models.slice(0, 8)) {
+        const chip = document.createElement("button");
+        chip.type = "button";
+        chip.className = modelId === currentModel ? "model-chip is-selected" : "model-chip";
+        chip.textContent = modelId;
+        chip.addEventListener("click", () => {
+          if (this.activeTarget !== probeState.target) return;
+          const curUrl = document.getElementById("llm-base-url").value.trim();
+          if (curUrl !== probeState.base_url) return;
+          const mInp = document.getElementById("llm-model");
+          const prevModel = mInp.value.trim();
+          mInp.value = modelId;
+          setFieldError(mInp, "llm-model-err", "");
+          this._captureCurrentLlmDraft();
+          if (prevModel !== modelId) {
+            this._markDirty();
+          }
+          // Immediately transition probe box to green .is-ok on selecting a listed model!
+          this._renderProbeBox(probeState, modelId);
+        });
+        chipsEl.append(chip);
+      }
+    } else {
+      chipsEl.hidden = true;
     }
   }
 
@@ -550,23 +872,92 @@ export class SettingsView {
     return { ok: !urlErr && !modelErr && !tempErr && !maxTokErr && !readErr, firstInvalid };
   }
 
+  _validateBudgetFields() {
+    let firstInvalid = null;
+    const parsed = {};
+    for (const [id, errId, key, minVal] of [
+      ["rt-max-history", "rt-max-history-err", "max_history_tokens", 1024],
+      ["rt-max-l0", "rt-max-l0-err", "max_l0_tokens", 100],
+      ["rt-dynamic-budget", "rt-dynamic-budget-err", "total_dynamic_token_budget", 0],
+      ["rt-pending-budget", "rt-pending-budget-err", "max_pending_fallback_tokens", 0],
+    ]) {
+      const el = document.getElementById(id);
+      const val = parseStrictInt(el.value);
+      const err = val === null || val < minVal ? `Целое >= ${minVal}` : "";
+      setFieldError(el, errId, err);
+      if (err && !firstInvalid) firstInvalid = el;
+      parsed[key] = val;
+    }
+    parsed.projection_mode = document.getElementById("rt-projection-mode").value;
+    return { ok: firstInvalid === null, firstInvalid, parsed };
+  }
+
+  _validateRetrievalFields() {
+    let firstInvalid = null;
+    const parsed = {};
+
+    const floatSpecs = [
+      ["ret-tau-gate", "ret-tau-gate-err", "tau_gate", 0, false, 1],
+      ["ret-k-sat", "ret-k-sat-err", "k_sat", 0, true, null],
+      ["ret-tail-cutoff", "ret-tail-cutoff-err", "tail_cutoff_ratio", 0, false, 0.99],
+      ["ret-tau-pending", "ret-tau-pending-err", "tau_pending", 0, false, 1],
+      ["ret-filler-zipf", "ret-filler-zipf-err", "fts_filler_zipf_threshold", 0, false, 10],
+      ["ret-trigger-floor", "ret-trigger-floor-err", "trigger_floor", 0, false, 1],
+    ];
+    for (const [id, errId, key, minVal, minExclusive, maxVal] of floatSpecs) {
+      const el = document.getElementById(id);
+      const val = parseStrictFloat(el.value);
+      let err = "";
+      if (val === null) {
+        err = "Укажите число";
+      } else if (minExclusive && val <= minVal) {
+        err = `Число > ${minVal}`;
+      } else if (!minExclusive && val < minVal) {
+        err = `Число >= ${minVal}`;
+      } else if (maxVal !== null && val > maxVal) {
+        err = `Число <= ${maxVal}`;
+      }
+      setFieldError(el, errId, err);
+      if (err && !firstInvalid) firstInvalid = el;
+      parsed[key] = val;
+    }
+
+    const seedsEl = document.getElementById("ret-max-seeds");
+    const seedsVal = parseStrictInt(seedsEl.value);
+    const seedsErr = seedsVal === null || seedsVal < 1 ? "Целое >= 1" : "";
+    setFieldError(seedsEl, "ret-max-seeds-err", seedsErr);
+    if (seedsErr && !firstInvalid) firstInvalid = seedsEl;
+    parsed.max_seeds = seedsVal;
+
+    return { ok: firstInvalid === null, firstInvalid, parsed };
+  }
+
   _validateAdvancedFields() {
     let firstInvalid = null;
     const parsed = {};
 
     const intSpecs = [
-      ["adv-batch-events", "adv-batch-events-err", "batch_max_events", 1],
-      ["adv-batch-tokens", "adv-batch-tokens-err", "batch_max_tokens", 128],
-      ["adv-max-batches", "adv-max-batches-err", "max_batches_per_call", 1],
-      ["adv-phase-retries", "adv-phase-retries-err", "max_phase_retries", 1],
-      ["adv-n1-tokens", "adv-n1-tokens-err", "n1_max_tokens", 32],
-      ["adv-n2-tokens", "adv-n2-tokens-err", "n2_max_tokens", 10],
-      ["adv-cluster-floor", "adv-cluster-floor-err", "cluster_retention_floor", 1],
+      ["adv-batch-events", "adv-batch-events-err", "batch_max_events", 1, null],
+      ["adv-batch-tokens", "adv-batch-tokens-err", "batch_max_tokens", 128, null],
+      ["adv-max-batches", "adv-max-batches-err", "max_batches_per_call", 1, null],
+      ["adv-phase-retries", "adv-phase-retries-err", "max_phase_retries", 1, null],
+      ["adv-pre-ret-tokens", "adv-pre-ret-tokens-err", "pre_retrieval_max_tokens", 256, null],
+      ["adv-pre-ret-n1", "adv-pre-ret-n1-err", "pre_retrieval_n1_limit", 0, null],
+      ["adv-retry-ctx-tokens", "adv-retry-ctx-tokens-err", "max_retry_context_tokens", 2048, null],
+      ["adv-escalation-retries", "adv-escalation-retries-err", "escalation_retries", 0, 4],
+      ["adv-n1-tokens", "adv-n1-tokens-err", "n1_max_tokens", 32, null],
+      ["adv-n2-tokens", "adv-n2-tokens-err", "n2_max_tokens", 10, null],
+      ["adv-cluster-floor", "adv-cluster-floor-err", "cluster_retention_floor", 1, null],
     ];
-    for (const [id, errId, key, minVal] of intSpecs) {
+    for (const [id, errId, key, minVal, maxVal] of intSpecs) {
       const el = document.getElementById(id);
       const val = parseStrictInt(el.value);
-      const err = val === null || val < minVal ? `Целое >= ${minVal}` : "";
+      let err = "";
+      if (val === null || val < minVal) {
+        err = `Целое >= ${minVal}`;
+      } else if (maxVal !== null && val > maxVal) {
+        err = `Целое от ${minVal} до ${maxVal}`;
+      }
       setFieldError(el, errId, err);
       if (err && !firstInvalid) firstInvalid = el;
       parsed[key] = val;
@@ -636,10 +1027,6 @@ export class SettingsView {
     this._probeAbort = controller;
 
     const btn = document.getElementById("probe-llm-btn");
-    const box = document.getElementById("probe-result-box");
-    const textEl = document.getElementById("probe-result-text");
-    const chipsEl = document.getElementById("probe-models-chips");
-
     btn.disabled = true;
     btn.textContent = "Проверка…";
     try {
@@ -652,65 +1039,45 @@ export class SettingsView {
         req.api_key = draft.api_key_input;
       }
       const res = await probeLlm(req, { signal: controller.signal });
-      if (seq !== this._probeSeq || this.activeTarget !== reqTarget) {
-        return;
-      }
-
-      box.hidden = false;
-      box.classList.toggle("is-ok", Boolean(res.reachable));
-      box.classList.toggle("is-error", !res.reachable);
-      chipsEl.replaceChildren();
-
-      if (res.reachable) {
-        const count = res.models.length;
-        const matchText = res.configured_model_present
-          ? "выбранная модель найдена"
-          : "выбранная модель не найдена в списке";
-        textEl.textContent = `Сервер доступен · ${res.latency_ms} мс · моделей: ${count} · ${matchText}`;
-
-        const datalist = document.getElementById("probe-models-datalist");
-        datalist.replaceChildren();
-        for (const modelId of res.models) {
-          const opt = document.createElement("option");
-          opt.value = modelId;
-          datalist.append(opt);
-        }
-
-        if (count > 0) {
-          chipsEl.hidden = false;
-          for (const modelId of res.models.slice(0, 8)) {
-            const chip = document.createElement("button");
-            chip.type = "button";
-            chip.className = "model-chip";
-            chip.textContent = modelId;
-            chip.addEventListener("click", () => {
-              if (this.activeTarget !== reqTarget) return;
-              document.getElementById("llm-model").value = modelId;
-              setFieldError(document.getElementById("llm-model"), "llm-model-err", "");
-              this._captureCurrentLlmDraft();
-            });
-            chipsEl.append(chip);
-          }
-        } else {
-          chipsEl.hidden = true;
-        }
-      } else {
-        chipsEl.hidden = true;
-        textEl.textContent = `Не удалось подключиться (${res.latency_ms} мс): ${res.error || "сервер недоступен"}`;
-      }
-    } catch (err) {
+      const liveUrl = document.getElementById("llm-base-url").value.trim();
       if (
         seq !== this._probeSeq ||
         this.activeTarget !== reqTarget ||
+        liveUrl !== draft.base_url
+      ) {
+        return;
+      }
+
+      const liveModel = document.getElementById("llm-model").value.trim();
+      this._lastProbe = {
+        target: reqTarget,
+        base_url: draft.base_url,
+        reachable: Boolean(res.reachable),
+        latency_ms: res.latency_ms,
+        models: Array.isArray(res.models) ? res.models : [],
+        error: res.error || "",
+      };
+      this._renderProbeBox(this._lastProbe, liveModel);
+    } catch (err) {
+      const liveUrl = document.getElementById("llm-base-url").value.trim();
+      if (
+        seq !== this._probeSeq ||
+        this.activeTarget !== reqTarget ||
+        liveUrl !== draft.base_url ||
         (err && err.name === "AbortError")
       ) {
         return;
       }
-      box.hidden = false;
-      box.classList.remove("is-ok");
-      box.classList.add("is-error");
-      chipsEl.hidden = true;
-      textEl.textContent = err.message;
+      const liveModel = document.getElementById("llm-model").value.trim();
+      this._lastProbe = {
+        target: reqTarget,
+        base_url: draft.base_url,
+        reachable: false,
+        latency_ms: 0,
+        models: [],
+        error: err.message,
+      };
+      this._renderProbeBox(this._lastProbe, liveModel);
     } finally {
       if (seq === this._probeSeq) {
         if (this._probeAbort === controller) {
@@ -722,7 +1089,13 @@ export class SettingsView {
     }
   }
 
-  async _handleSaveFileConfig() {
+  async _handleSaveAllSettings() {
+    if (this._saving) return;
+    if (!this.configData || !this.configData.config_writable) {
+      this.onToast("Запись из UI поддерживается только для файлов .toml", "warn");
+      return;
+    }
+
     this._captureCurrentLlmDraft();
     const curCheck = this._validateLlmDraft(this.llmDrafts[this.activeTarget], true);
     if (!curCheck.ok) {
@@ -732,6 +1105,8 @@ export class SettingsView {
     const otherTarget = this.activeTarget === "solver" ? "archivist" : "solver";
     const otherCheck = this._validateLlmDraft(this.llmDrafts[otherTarget], false);
     if (!otherCheck.ok) {
+      this._cancelPendingProbe();
+      this._hideProbeResult();
       this.activeTarget = otherTarget;
       this._syncTargetTabs();
       this._renderLlmDraft();
@@ -740,16 +1115,29 @@ export class SettingsView {
       return;
     }
 
+    const budgetCheck = this._validateBudgetFields();
+    if (!budgetCheck.ok) {
+      if (budgetCheck.firstInvalid) budgetCheck.firstInvalid.focus();
+      return;
+    }
+
+    const retCheck = this._validateRetrievalFields();
+    if (!retCheck.ok) {
+      const retDet = document.getElementById("settings-retrieval-details");
+      if (retDet) retDet.open = true;
+      if (retCheck.firstInvalid) retCheck.firstInvalid.focus();
+      return;
+    }
+
     const advCheck = this._validateAdvancedFields();
     if (!advCheck.ok) {
-      const details = document.getElementById("advanced-config-details");
-      details.open = true;
+      const advDet = document.getElementById("advanced-config-details");
+      if (advDet) advDet.open = true;
       if (advCheck.firstInvalid) advCheck.firstInvalid.focus();
       return;
     }
 
-    // Security check: if origin changed on a profile with a non-default key and key input is empty,
-    // require explicit confirmation to clear the old provider's key rather than leaking it.
+    // Security check: changing endpoint origin with non-default stored API key requires explicit reset/new key
     const clearFlags = { solver: false, archivist: false };
     for (const target of ["solver", "archivist"]) {
       const draft = this.llmDrafts[target];
@@ -770,9 +1158,13 @@ export class SettingsView {
           cancelLabel: "Ввести новый ключ",
         });
         if (!okClear) {
-          this.activeTarget = target;
-          this._syncTargetTabs();
-          this._renderLlmDraft();
+          if (this.activeTarget !== target) {
+            this._cancelPendingProbe();
+            this._hideProbeResult();
+            this.activeTarget = target;
+            this._syncTargetTabs();
+            this._renderLlmDraft();
+          }
           document.getElementById("llm-api-key").focus();
           return;
         }
@@ -795,8 +1187,12 @@ export class SettingsView {
       if (!ok) return;
     }
 
+    const b = budgetCheck.parsed;
+    const r = retCheck.parsed;
     const adv = advCheck.parsed;
+
     const payload = {
+      sync_runtime: true,
       solver_llm: this._draftToPayload(
         this.llmDrafts.solver,
         adv.connect_solver,
@@ -807,11 +1203,31 @@ export class SettingsView {
         adv.connect_archivist,
         clearFlags.archivist
       ),
+      projection: {
+        max_history_tokens: b.max_history_tokens,
+        max_l0_tokens: b.max_l0_tokens,
+        total_dynamic_token_budget: b.total_dynamic_token_budget,
+        max_pending_fallback_tokens: b.max_pending_fallback_tokens,
+        projection_mode: b.projection_mode,
+        tail_cutoff_ratio: r.tail_cutoff_ratio,
+      },
+      retrieval: {
+        tau_gate: r.tau_gate,
+        k_sat: r.k_sat,
+        tau_pending: r.tau_pending,
+        max_seeds: r.max_seeds,
+        fts_filler_zipf_threshold: r.fts_filler_zipf_threshold,
+        trigger_floor: r.trigger_floor,
+      },
       sleep: {
         batch_max_events: adv.batch_max_events,
         batch_max_tokens: adv.batch_max_tokens,
         max_batches_per_call: adv.max_batches_per_call,
         max_phase_retries: adv.max_phase_retries,
+        pre_retrieval_max_tokens: adv.pre_retrieval_max_tokens,
+        pre_retrieval_n1_limit: adv.pre_retrieval_n1_limit,
+        max_retry_context_tokens: adv.max_retry_context_tokens,
+        escalation_retries: adv.escalation_retries,
         strict_batch_atomicity: document.getElementById("adv-strict-atomicity").checked,
         drop_invalid_ops_after_max_retries:
           document.getElementById("adv-drop-invalid").checked,
@@ -829,65 +1245,32 @@ export class SettingsView {
       },
     };
 
-    const saveBtn = document.getElementById("save-file-config-btn");
-    const saveAdvBtn = document.getElementById("save-advanced-btn");
-    saveBtn.disabled = true;
-    saveAdvBtn.disabled = true;
+    this._saving = true;
+    this._syncSaveButtonState(
+      Boolean(this.configData && this.configData.initialized),
+      Boolean(this.configData && this.configData.config_writable)
+    );
     try {
       const res = await saveConfigFile(payload);
+      const synced = Boolean(res.runtime_settings);
       const bakNote = res.backup_path ? " (создана копия .bak)" : "";
-      this.onToast(`Конфигурация сохранена в ai-memory.toml${bakNote}`, "ok");
+      this.onToast(
+        synced
+          ? `Настройки сохранены в ai-memory.toml и применены в базе${bakNote}`
+          : `Настройки сохранены в ai-memory.toml${bakNote}`,
+        "ok"
+      );
+      this._clearDirty();
       await this.onReloadFileConfig();
-    } catch (err) {
-      this.onToast(err.message, "error");
-    } finally {
-      saveBtn.disabled = false;
-      saveAdvBtn.disabled = false;
-    }
-  }
-
-  async _handleSaveRuntime() {
-    const intSpecs = [
-      ["rt-max-history", "rt-max-history-err", "max_history_tokens", 1024],
-      ["rt-max-l0", "rt-max-l0-err", "max_l0_tokens", 100],
-      ["rt-dynamic-budget", "rt-dynamic-budget-err", "total_dynamic_token_budget", 0],
-      ["rt-pending-budget", "rt-pending-budget-err", "max_pending_fallback_tokens", 0],
-    ];
-
-    const updates = {};
-    let firstInvalid = null;
-    for (const [id, errId, key, minVal] of intSpecs) {
-      const el = document.getElementById(id);
-      const parsed = parseStrictInt(el.value);
-      if (parsed === null || parsed < minVal) {
-        setFieldError(el, errId, `Целое число >= ${minVal}`);
-        if (!firstInvalid) firstInvalid = el;
-      } else {
-        setFieldError(el, errId, "");
-        updates[key] = parsed;
-      }
-    }
-
-    if (firstInvalid) {
-      firstInvalid.focus();
-      return;
-    }
-
-    updates.projection_mode = document.getElementById("rt-projection-mode").value;
-    updates.compression_profile = document.getElementById("rt-compression-profile").value;
-
-    const btn = document.getElementById("save-runtime-btn");
-    btn.disabled = true;
-    try {
-      const res = await patchRuntimeSettings(updates);
-      this.renderRuntimeConfig(true, res.runtime_settings);
-      this.onToast("Живые лимиты памяти обновлены", "ok");
       this.onRuntimeSettingsChanged();
-      await this.onRefreshStatus();
     } catch (err) {
       this.onToast(err.message, "error");
     } finally {
-      btn.disabled = false;
+      this._saving = false;
+      this._syncSaveButtonState(
+        Boolean(this.configData && this.configData.initialized),
+        Boolean(this.configData && this.configData.config_writable)
+      );
     }
   }
 }
