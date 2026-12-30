@@ -480,6 +480,14 @@ export const HELP_TOPICS = {
     how: "Если выбрано «Серверный дефолт», параметр вообще не отправляется — действует настройка Reasoning Budget внутри LM Studio.",
     action: "Для LM Studio с локальным Reasoning Budget оставляйте «Серверный дефолт».",
   },
+  context_window_total: {
+    title: "Полный размер окна запроса (n_ctx)",
+    badge: "n_ctx",
+    what: "Реальный объём контекста в LM Studio, необходимый, чтобы при заполненной истории запрос не упирался в ошибку exceed_context_size_error.",
+    how: "Кроме 4 ваших лимитов (L0 + История + L1 + До сна) в каждый запрос входят: системный промпт и JSON-схема expand_node (~600 ток.), текущая реплика и возможные вызовы expand_node (~1 800 ток.), служебные теги ChatML и поправка BPE-токенизатора (~6%), а также место под генерацию ответа и <think> (из поля «Макс. токенов» Solver или ориентир ~4 000 ток.).",
+    action: "Выставляйте Context Length в LM Studio не ниже указанной цифры (либо уменьшите «Окно истории чата» под доступный VRAM).",
+    svgVisual: "context_budget",
+  },
   rt_max_history: {
     title: "Окно истории чата (max_history_tokens)",
     badge: "Токены",
@@ -682,10 +690,12 @@ function buildMiniVisual(kind) {
   if (kind === "context_budget") {
     const svg = svgEl("svg", { viewBox: "0 0 260 48", class: "hp-svg", "aria-hidden": "true" });
     const segs = [
-      { x: 4, w: 34, cls: "is-tn", lbl: "L0" },
-      { x: 41, w: 124, cls: "is-accent", lbl: "История чата" },
-      { x: 168, w: 54, cls: "is-ok", lbl: "L1" },
-      { x: 225, w: 31, cls: "is-warn", lbl: "До сна" },
+      { x: 4, w: 24, cls: "is-accent", lbl: "L0" },
+      { x: 30, w: 94, cls: "is-muted", lbl: "История" },
+      { x: 126, w: 28, cls: "is-ok", lbl: "L1" },
+      { x: 156, w: 26, cls: "is-warn", lbl: "Сон" },
+      { x: 184, w: 36, cls: "is-tn", lbl: "Запас" },
+      { x: 222, w: 34, cls: "is-reply", lbl: "Ответ" },
     ];
     for (const s of segs) {
       svg.append(svgEl("rect", { x: s.x, y: 6, width: s.w, height: 14, rx: 3, class: `hp-bar ${s.cls}` }));

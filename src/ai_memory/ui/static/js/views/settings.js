@@ -280,6 +280,15 @@ export class SettingsView {
     }
 
     // Live SVG context budget recalculation & blur validation
+    const maxTokEl = document.getElementById("llm-max-tokens");
+    if (maxTokEl) {
+      maxTokEl.addEventListener("input", () => {
+        if (this.activeTarget === "solver") {
+          this._renderBudgetVisual();
+        }
+      });
+    }
+
     for (const [id, errId, minVal] of [
       ["rt-max-history", "rt-max-history-err", 1024],
       ["rt-max-l0", "rt-max-l0-err", 100],
@@ -453,7 +462,6 @@ export class SettingsView {
   _renderBudgetVisual() {
     const host = document.getElementById("settings-budget-viz");
     if (!host) return;
-    host.replaceChildren();
 
     const l0 = Math.max(0, parseStrictInt(document.getElementById("rt-max-l0").value) ?? 0);
     const hist = Math.max(
@@ -468,25 +476,71 @@ export class SettingsView {
       0,
       parseStrictInt(document.getElementById("rt-pending-budget").value) ?? 0
     );
-    const total = l0 + hist + l1 + pend;
+    const dataBudget = l0 + hist + l1 + pend;
 
-    const head = document.createElement("div");
-    head.className = "settings-budget-head";
-    const lbl = document.createElement("span");
-    lbl.className = "settings-budget-title";
-    lbl.textContent = "Распределение окна запроса";
-    const tot = document.createElement("span");
-    tot.className = "settings-budget-total";
-    tot.textContent = `до ${formatInt(total)} ток.`;
-    head.append(lbl, tot);
+    // Real request components outside the 4 editable data limits (nothing is cut silently):
+    // - System prompt + expand_node tool schema (~600 tok)
+    // - Current user message + expand_node tool outputs during a turn (~1 800 tok)
+    // - ChatML role framing per history message + len/3 vs BPE tokenizer delta (~6% of data)
+    const sysAndTools = 600;
+    const turnAndExpand = 1800;
+    const chatmlAndBpe = Math.ceil((dataBudget * 0.06) / 100) * 100;
+    const serviceReserve = sysAndTools + turnAndExpand + chatmlAndBpe;
+
+    const rawSolverMax =
+      this.activeTarget === "solver"
+        ? document.getElementById("llm-max-tokens").value.trim()
+        : (this.llmDrafts.solver && this.llmDrafts.solver.max_tokens) || "";
+    const parsedSolverMax = parseStrictInt(rawSolverMax);
+    const hasExplicitReply = parsedSolverMax !== null && parsedSolverMax >= 1;
+    const replyReserve = hasExplicitReply ? parsedSolverMax : 4000;
+
+    const totalExact = dataBudget + serviceReserve + replyReserve;
+    const recommendedCtx = Math.ceil(totalExact / 100) * 100;
+
+    // Build header + `?` trigger once so an open/pinned help popover never detaches during live edits
+    let tot = host.querySelector(".settings-budget-total");
+    let body = host.querySelector(".settings-budget-body");
+    if (!tot || !body) {
+      host.replaceChildren();
+      const head = document.createElement("div");
+      head.className = "settings-budget-head";
+      const titleGroup = document.createElement("span");
+      titleGroup.className = "settings-budget-title-group";
+      const lbl = document.createElement("span");
+      lbl.className = "settings-budget-title";
+      lbl.textContent = "Окно запроса и запас n_ctx";
+      const helpBtn = document.createElement("button");
+      helpBtn.type = "button";
+      helpBtn.className = "help-trigger is-subtle";
+      helpBtn.setAttribute("data-help-topic", "context_window_total");
+      helpBtn.setAttribute("aria-expanded", "false");
+      helpBtn.setAttribute("aria-label", "Справка о расчёте окна n_ctx");
+      helpBtn.textContent = "?";
+      titleGroup.append(lbl, helpBtn);
+
+      tot = document.createElement("span");
+      tot.className = "settings-budget-total";
+      head.append(titleGroup, tot);
+
+      body = document.createElement("div");
+      body.className = "settings-budget-body";
+      host.append(head, body);
+    }
+
+    tot.textContent = `n_ctx в LM Studio: ≥ ~${formatInt(recommendedCtx)} ток.`;
 
     const W = 400;
     const H = 12;
+    const replyLabel = hasExplicitReply ? "Ответ (max_tokens)" : "Ответ (+think)";
     const svg = svgEl("svg", {
       viewBox: `0 0 ${W} ${H}`,
       class: "settings-budget-svg",
       role: "img",
-      "aria-label": `Бюджет контекста: L0 ${l0}, История ${hist}, L1 ${l1}, До сна ${pend} токенов`,
+      "aria-label":
+        `Распределение контекста: L0 ${l0}, История ${hist}, L1 ${l1}, До сна ${pend}, ` +
+        `Служебное и запас ~${serviceReserve}, ${replyLabel} ${hasExplicitReply ? "" : "~"}${replyReserve}; ` +
+        `рекомендуемый n_ctx не ниже ${recommendedCtx} токенов`,
     });
 
     svg.append(
@@ -501,18 +555,41 @@ export class SettingsView {
     );
 
     const rawSegs = [
-      { key: "l0", label: "L0", val: l0, cls: "is-accent" },
-      { key: "hist", label: "История", val: hist, cls: "is-muted" },
-      { key: "l1", label: "L1", val: l1, cls: "is-ok" },
-      { key: "pend", label: "До сна", val: pend, cls: "is-warn" },
+      { key: "l0", label: "L0", val: l0, approx: false, cls: "is-accent" },
+      { key: "hist", label: "История", val: hist, approx: false, cls: "is-muted" },
+      { key: "l1", label: "L1", val: l1, approx: false, cls: "is-ok" },
+      { key: "pend", label: "До сна", val: pend, approx: false, cls: "is-warn" },
+      {
+        key: "overhead",
+        label: "Служебное + запас",
+        val: serviceReserve,
+        approx: true,
+        cls: "is-overhead",
+        title:
+          `Системный промпт и схема expand_node (~${formatInt(sysAndTools)}), ` +
+          `реплика и вызовы expand_node (~${formatInt(turnAndExpand)}), ` +
+          `теги ChatML и поправка BPE (~${formatInt(chatmlAndBpe)})`,
+      },
+      {
+        key: "reply",
+        label: replyLabel,
+        val: replyReserve,
+        approx: !hasExplicitReply,
+        cls: "is-reply",
+        title: hasExplicitReply
+          ? "Взято из поля «Макс. токенов» профиля Solver"
+          : rawSolverMax === ""
+            ? "В профиле Solver «Макс. токенов» не задано — заложен ориентир ~4 000 ток. на ответ и <think>"
+            : "Значение «Макс. токенов» некорректно — показан ориентир ~4 000 ток. на ответ и <think>",
+      },
     ];
     const activeSegs = rawSegs.filter((s) => s.val > 0);
-    if (activeSegs.length > 0 && total > 0) {
-      // Ensure small budgets (L0, L1, Pending) stay visually legible alongside large History
-      const minPx = 18;
+    if (activeSegs.length > 0 && totalExact > 0) {
+      // Ensure smaller segments remain visually legible alongside large History
+      const minPx = 14;
       const gapPx = 2;
       const avail = Math.max(40, W - gapPx * (activeSegs.length - 1));
-      const baseWidths = activeSegs.map((s) => Math.max(minPx, (s.val / total) * avail));
+      const baseWidths = activeSegs.map((s) => Math.max(minPx, (s.val / totalExact) * avail));
       const sumW = baseWidths.reduce((a, b) => a + b, 0);
       const scale = sumW > avail ? avail / sumW : 1;
 
@@ -538,16 +615,25 @@ export class SettingsView {
     for (const s of rawSegs) {
       const item = document.createElement("span");
       item.className = "settings-budget-leg-item";
+      if (s.title) item.title = s.title;
       const dot = document.createElement("span");
       dot.className = `settings-budget-dot ${s.cls}`;
       dot.setAttribute("aria-hidden", "true");
       const txt = document.createElement("span");
-      txt.textContent = `${s.label}: ${formatInt(s.val)}`;
+      const prefix = s.approx ? "~" : "";
+      txt.textContent = `${s.label}: ${prefix}${formatInt(s.val)}`;
       item.append(dot, txt);
       legend.append(item);
     }
 
-    host.append(head, svg, legend);
+    const subnote = document.createElement("div");
+    subnote.className = "settings-budget-subnote";
+    subnote.textContent =
+      `Лимиты данных: ${formatInt(dataBudget)} ток. · ` +
+      `служебное + генерация: ~${formatInt(serviceReserve + replyReserve)} ток. ` +
+      "(система, ChatML, expand_node, поправка BPE, ответ)";
+
+    body.replaceChildren(svg, legend, subnote);
   }
 
   _syncSaveButtonState(initialized, writable) {
