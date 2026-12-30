@@ -8,7 +8,7 @@
 
 | Файл | Назначение |
 | :--- | :--- |
-| `pyproject.toml` | Метаданные пакета (`v0.1.0`), 3 runtime-зависимости (`pymorphy3`, `simplemma`, `httpx`), `package-data` (`nlp/data`, `ui/static`), entrypoint `ai-memory` |
+| `pyproject.toml` | Метаданные пакета (`v0.2.0`), 3 runtime-зависимости (`pymorphy3`, `simplemma`, `httpx`), `package-data` (`nlp/data`, `ui/static`), entrypoint `ai-memory` |
 | `README.md` | Обзор проекта, установка, 15 команд CLI, локальный Web UI, безопасность и ссылки на лицензии |
 | `LICENSE` | Лицензия MIT для исходного кода проекта |
 | `THIRD_PARTY_NOTICES.md` | Уведомление CC BY-SA 4.0 для встроенного частотного словаря `ru_en_zipf.zlib` (`HermitDave/FrequencyWords`) |
@@ -26,7 +26,7 @@
 ## 2. Исходный код (`src/ai_memory/`)
 
 ### 2.1 Конфигурация и ошибки
-- `src/ai_memory/__init__.py` — `__version__` (`0.1.0`) и публичные экспорты.
+- `src/ai_memory/__init__.py` — `__version__` (`0.2.0`) и публичные экспорты.
 - `src/ai_memory/config.py` — `MemoryConfig`, `LLMProfileConfig`, `RetrievalConfig`, `ProjectionConfig`, `ForgettingConfig`, `CompressionConfig`, `SleepConfig`, загрузчик `load_config()` (`tomllib`/`json`), сериализатор `dump_config_toml()`/`save_config_toml()`, allowlist URL/runtime-настроек.
 - `src/ai_memory/errors.py` — Иерархия исключений (`AIMemoryError`, `ValidationError`, `ConfigError`, `StorageError`, `LockAcquisitionError`, `LLMTransportError`, `LLMTimeoutError`, `ConflictStateError`, `SnapshotError`, `EntityNotFoundError`, `ImportFormatError`).
 
@@ -84,5 +84,4 @@
 ---
 
 ## 5. Текущие открытые TODO
-- **Релиз `v0.2.0` (отложен до решения пользователя):** после живой проверки обновлённого UI и инфографики `n_ctx` (`b6553ee`) при необходимости поднять версию `0.2.0`, выполнить `git merge --ff-only dev` в `main`, прогнать `pytest` и поставить тег `v0.2.0` (без `git push`).
 - **Отложенная тестовая выборка бенчмарка (holdout, 12 кейсов):** подготовлена локально в `%LOCALAPPDATA%\ai-memory\benchmarks\<holdout_suite>\` как спящий `dataset.staged.json` + `cuts/` (`6 recall`: `4 recall-long` + `2 recall-short`; `6 absent`: `2 hard_negative` + `4 small_talk`; полная хронология исходников без вырезания фрагментов; не подключена в активный список UI). Перед тюнингом Фаз 5–6 активировать переименованием в `dataset.json` и собрать чекпоинты **с нуля** на актуальном `sleep.py` (не смешивая старый и новый `archivist_fingerprint`).
