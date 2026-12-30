@@ -78,5 +78,11 @@
 
 ## 4. Локальные изолированные пути данных (вне репозитория)
 - **Рабочий профиль по умолчанию:** `%LOCALAPPDATA%\ai-memory\my_profile\` (`ai-memory.toml`, `memory.db`, `snapshots/`).
-- **Чистый профиль браузера лаунчера:** `%LOCALAPPDATA%\ai-memory\browser-profile\`.
+- **Чистый профиль браузера лаунчера:** `%LOCALAPPDATA%\ai-memory\browser-profile\` (`chrome/` или `edge/`).
 - **Локальные наборы бенчмарков (личные данные, вне Git):** `%LOCALAPPDATA%\ai-memory\benchmarks\<suite_id>\` (`sources/`, `dataset.json`, `cuts/`, `checkpoints/`, `runs/`, `sweeps/`).
+
+---
+
+## 5. Текущие открытые TODO
+- **Релиз `v0.2.0` (отложен до решения пользователя):** после живой проверки обновлённого UI и инфографики `n_ctx` (`b6553ee`) при необходимости поднять версию `0.2.0`, выполнить `git merge --ff-only dev` в `main`, прогнать `pytest` и поставить тег `v0.2.0` (без `git push`).
+- **Отложенная тестовая выборка бенчмарка (holdout):** подготовлена локально в `%LOCALAPPDATA%\ai-memory\benchmarks\<holdout_suite>\` как спящий `dataset.staged.json` + `cuts/` (не подключена в активный список UI); активировать переименованием в `dataset.json` перед тюнингом следующих фаз.
