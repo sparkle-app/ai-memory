@@ -20,17 +20,17 @@ import { SettingsView } from "./views/settings.js";
 
 const THEME_STORAGE_KEY = "ai-memory-color-scheme";
 const THEME_LABELS = {
-  system: "Системная",
-  light: "Светлая",
-  dark: "Тёмная",
+  system: "System",
+  light: "Light",
+  dark: "Dark",
 };
 
 const VIEW_TITLES = {
-  chat: "ai-memory — Чат",
-  review: "ai-memory — Ревизия памяти",
-  "backup-import": "ai-memory — Импорт и бэкапы",
-  eval: "ai-memory — Бенчмарк памяти",
-  settings: "ai-memory — Настройки",
+  chat: "ai-memory — Chat",
+  review: "ai-memory — Memory Review",
+  "backup-import": "ai-memory — Import & Backups",
+  eval: "ai-memory — Memory Benchmark",
+  settings: "ai-memory — Settings",
 };
 
 const POLL_INTERVAL_MS = 1000;
@@ -146,12 +146,12 @@ function bindToastControls() {
   if (copyBtn) {
     copyBtn.addEventListener("click", async () => {
       const ok = await copyTextToClipboard(toastCurrentMessage);
-      copyBtn.textContent = ok ? "Скопировано" : "Не удалось";
+      copyBtn.textContent = ok ? "Copied" : "Failed";
       if (toastCopyTimer !== null) {
         window.clearTimeout(toastCopyTimer);
       }
       toastCopyTimer = window.setTimeout(() => {
-        copyBtn.textContent = "Копировать";
+        copyBtn.textContent = "Copy";
         toastCopyTimer = null;
       }, 1500);
     });
@@ -199,7 +199,7 @@ function hideToast() {
     toastCopyTimer = null;
   }
   const copyBtn = document.getElementById("status-toast-copy");
-  if (copyBtn) copyBtn.textContent = "Копировать";
+  if (copyBtn) copyBtn.textContent = "Copy";
   toast.classList.remove("is-fallback-open");
   if (typeof toast.hidePopover === "function") {
     try {
@@ -236,7 +236,7 @@ function showToast(message, kind = "ok") {
   }
   if (copyBtn) {
     copyBtn.hidden = kind !== "error";
-    copyBtn.textContent = "Копировать";
+    copyBtn.textContent = "Copy";
   }
 
   syncToastHost({ reopenIfVisible: false });
@@ -365,10 +365,10 @@ function renderHeaderStatus(statusPayload, activeView = "chat") {
 
   if (!statusPayload.initialized) {
     pill.classList.add("is-warn");
-    textEl.textContent = "Не инициализирован";
+    textEl.textContent = "Not initialized";
     initBanner.hidden = false;
     const folder = pathBasename(statusPayload.data_dir);
-    initDesc.textContent = `В папке «${folder}» нет memory.db. Создайте базу и локальный Git-репозиторий снимков.`;
+    initDesc.textContent = `No memory.db found in "${folder}". Create the database and local Git snapshot repository.`;
     initDesc.title = statusPayload.data_dir;
     return;
   }
@@ -378,15 +378,15 @@ function renderHeaderStatus(statusPayload, activeView = "chat") {
   const openConfs = Number(c.open_conflicts ?? 0);
   if (openConfs > 0) {
     pill.classList.add("is-warn");
-    pill.title = `Открытых конфликтов: ${openConfs}`;
+    pill.title = `Open conflicts: ${openConfs}`;
   } else {
     pill.classList.add("is-ok");
     pill.title = "";
   }
-  const parts = [`Узлов: ${c.nodes_active ?? 0}`];
+  const parts = [`Nodes: ${c.nodes_active ?? 0}`];
   // Pending sleep queue is already shown on Chat, and Eval keeps header compact at 1280px.
   if (activeView !== "chat" && activeView !== "eval") {
-    parts.push(`Ожидают сна: ${c.pending_events ?? 0}`);
+    parts.push(`Pending Sleep: ${c.pending_events ?? 0}`);
   }
   textEl.textContent = parts.join(" · ");
 }
@@ -413,18 +413,18 @@ function renderHeaderJobBadge(job, activeView = "chat") {
   if (job.kind === "sleep") {
     const pct = typeof p.percent === "number" ? ` · ${Math.round(p.percent)}%` : "";
     const batch = p.batches_total > 0 ? ` ${p.batch_index || 1}/${p.batches_total}` : "";
-    textEl.textContent = `Сон${batch}${pct}`;
+    textEl.textContent = `Sleep${batch}${pct}`;
   } else if (job.kind === "chat_turn") {
-    const sec = typeof p.elapsed_sec === "number" ? ` · ${p.elapsed_sec.toFixed(0)} с` : "";
-    textEl.textContent = `Ответ модели${sec}`;
+    const sec = typeof p.elapsed_sec === "number" ? ` · ${p.elapsed_sec.toFixed(0)}s` : "";
+    textEl.textContent = `Model reply${sec}`;
   } else if (job.kind === "eval_run") {
     const pct = typeof p.percent === "number" ? ` · ${Math.round(p.percent)}%` : "";
-    textEl.textContent = `Бенчмарк${pct}`;
+    textEl.textContent = `Benchmark${pct}`;
   } else if (job.kind === "eval_build_checkpoints") {
     const pct = typeof p.percent === "number" ? ` · ${Math.round(p.percent)}%` : "";
-    textEl.textContent = `Чекпоинты${pct}`;
+    textEl.textContent = `Checkpoints${pct}`;
   } else {
-    textEl.textContent = `Выполняется: ${job.kind}`;
+    textEl.textContent = `Running: ${job.kind}`;
   }
 }
 
@@ -542,7 +542,7 @@ async function bootstrap() {
         if (err && err.status === 404) {
           stopPolling();
           showToast(
-            "Фоновая задача не найдена на сервере (возможно, сервер был перезапущен)",
+            "Background job not found on the server (the server may have restarted)",
             "warn"
           );
           try {
@@ -577,19 +577,19 @@ async function bootstrap() {
       try {
         await chatView.onJobFinished(curJob);
       } catch (finishErr) {
-        showToast(`Ошибка обновления чата: ${finishErr.message}`, "warn");
+        showToast(`Failed to refresh chat: ${finishErr.message}`, "warn");
       }
       try {
         await evalView.onJobFinished(curJob);
       } catch (evalErr) {
-        showToast(`Ошибка обновления бенчмарка: ${evalErr.message}`, "warn");
+        showToast(`Failed to refresh benchmark: ${evalErr.message}`, "warn");
       }
       if (!finishedEvalJob) {
         try {
           await refreshStatus();
         } catch (statusErr) {
           showToast(
-            `Задача завершена, но не удалось обновить статус: ${statusErr.message}`,
+            `Job finished, but status refresh failed: ${statusErr.message}`,
             "warn"
           );
         }
@@ -680,7 +680,7 @@ async function bootstrap() {
     btnTop.disabled = true;
     try {
       await initProfile();
-      showToast("Профиль инициализирован", "ok");
+      showToast("Profile initialized", "ok");
       backupImportView.invalidatePreview();
       await handleProfileReplaced();
       if (activeView === "backup-import" || backupImportView.verifyLoaded) {
@@ -712,7 +712,7 @@ async function bootstrap() {
   const openCheckpointNodeInspector = ({ suiteId, fingerprint, caseId, nodeId }) => {
     nodeDrawer.open(nodeId, {
       readOnly: true,
-      sourceLabel: `Чекпоинт ${String(fingerprint).slice(0, 8)} · ${caseId}`,
+      sourceLabel: `Checkpoint ${String(fingerprint).slice(0, 8)} · ${caseId}`,
       loader: (targetNodeId) =>
         getEvalCheckpointNodeDetail(suiteId, fingerprint, caseId, targetNodeId),
     });
@@ -790,7 +790,7 @@ async function bootstrap() {
   try {
     await refreshInitial();
   } catch (err) {
-    showToast(`Не удалось загрузить состояние: ${err.message}`, "error");
+    showToast(`Failed to load status: ${err.message}`, "error");
   }
 }
 

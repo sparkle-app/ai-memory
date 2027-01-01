@@ -31,67 +31,67 @@ function generateDraftSessionId() {
 function formatInt(val) {
   const num = Number(val);
   if (!Number.isFinite(num)) return "0";
-  return num.toLocaleString("ru-RU");
+  return num.toLocaleString("en-US");
 }
 
 function formatShortTime(isoStr) {
   if (!isoStr) return "";
   const dt = new Date(isoStr);
   if (Number.isNaN(dt.getTime())) return "";
-  return dt.toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" });
+  return dt.toLocaleTimeString("en-US", {
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+  });
 }
 
-function formatPlural(count, one, few, many) {
+function formatPlural(count, singular, plural) {
   const n = Math.abs(Number(count) || 0);
-  const mod10 = n % 10;
-  const mod100 = n % 100;
-  if (mod10 === 1 && mod100 !== 11) return `${n} ${one}`;
-  if (mod10 >= 2 && mod10 <= 4 && (mod100 < 12 || mod100 > 14)) return `${n} ${few}`;
-  return `${n} ${many}`;
+  return `${n} ${n === 1 ? singular : plural}`;
 }
 
 function formatTurnsLabel(count) {
-  return formatPlural(count, "ход", "хода", "ходов");
+  return formatPlural(count, "turn", "turns");
 }
 
 function formatPhaseLabel(phase) {
   const map = {
-    preflight: "Подготовка",
-    P0: "Активации",
-    P1: "Извлечение",
-    P2: "Дедупликация",
-    P3: "Сжатие",
-    P4: "Сохранение",
-    done: "Завершение",
+    preflight: "Preflight",
+    P0: "Activations",
+    P1: "Extraction",
+    P2: "Deduplication",
+    P3: "Compression",
+    P4: "Commit",
+    done: "Finishing",
   };
-  return map[phase] || phase || "Сон памяти";
+  return map[phase] || phase || "Sleep";
 }
 
 function formatTimingLabel(key) {
   const map = {
-    pre_flight_recovery: "Проверка версий L1",
-    l2_write_user: "Запись реплики",
-    retrieval_and_projection: "Поиск и сборка памяти",
-    retrieval_fts: "Поиск FTS",
-    wave_propagation: "Волна графа",
-    projection: "Сборка памяти",
-    pending_fallback: "Подхват до сна",
-    llm_and_tools: "Ответ модели",
-    llm_total: "Ответ модели",
-    expand_node: "Раскрытие узлов",
-    l2_write_assistant: "Запись ответа",
-    total: "Всего",
+    pre_flight_recovery: "L1 version check",
+    l2_write_user: "Write user message",
+    retrieval_and_projection: "Retrieval & projection",
+    retrieval_fts: "FTS search",
+    wave_propagation: "Graph wave",
+    projection: "Memory projection",
+    pending_fallback: "Pre-Sleep fallback",
+    llm_and_tools: "Model response",
+    llm_total: "Model response",
+    expand_node: "Node expansion",
+    l2_write_assistant: "Write assistant reply",
+    total: "Total",
   };
   return map[key] || key;
 }
 
 function formatGateReason(reason) {
   const map = {
-    no_candidates: "нет кандидатов в L1",
-    below_tau: "ниже порога релевантности",
-    no_memory_flag: "память отключена на ходе",
-    zero_budget: "нулевой бюджет L1",
-    empty_query: "пустой запрос",
+    no_candidates: "no candidates in L1",
+    below_tau: "below relevance threshold",
+    no_memory_flag: "memory disabled for turn",
+    zero_budget: "zero L1 budget",
+    empty_query: "empty query",
   };
   return map[reason] || reason;
 }
@@ -119,9 +119,9 @@ function formatCandidateMatches(triggers, terms) {
 
   const parts = [];
   if (cleanTriggers.length === 1) {
-    parts.push(`триггер: ${cleanTriggers[0]}`);
+    parts.push(`trigger: ${cleanTriggers[0]}`);
   } else if (cleanTriggers.length > 1) {
-    parts.push(`триггеры: ${cleanTriggers.join(" · ")}`);
+    parts.push(`triggers: ${cleanTriggers.join(" · ")}`);
   }
   for (const term of cleanTerms) {
     parts.push(term);
@@ -390,7 +390,7 @@ export class ChatView {
       }
     } catch (err) {
       if (seq !== this._sessionsSeq) return;
-      this.onToast(`Не удалось загрузить сессии: ${err.message}`, "error");
+      this.onToast(`Failed to load sessions: ${err.message}`, "error");
     }
   }
 
@@ -448,7 +448,7 @@ export class ChatView {
       this._scrollMessagesToBottom();
     } catch (err) {
       if (seq !== this._messagesSeq) return;
-      this.onToast(`Не удалось загрузить историю сессии: ${err.message}`, "error");
+      this.onToast(`Failed to load session history: ${err.message}`, "error");
     }
   }
 
@@ -459,7 +459,7 @@ export class ChatView {
     if (!this.profileInitialized) {
       const p = document.createElement("p");
       p.className = "sidebar-empty";
-      p.textContent = "Инициализируйте профиль, чтобы начать диалог.";
+      p.textContent = "Initialize your profile to start chatting.";
       list.append(p);
       return;
     }
@@ -471,7 +471,7 @@ export class ChatView {
     ) {
       items.push({
         session_id: this.draftSessionId,
-        title: "Новая сессия",
+        title: "New session",
         turn_count: 0,
         last_event_at: null,
         isDraft: true,
@@ -484,7 +484,7 @@ export class ChatView {
     if (items.length === 0) {
       const p = document.createElement("p");
       p.className = "sidebar-empty";
-      p.textContent = "Пока нет сохранённых сессий.";
+      p.textContent = "No saved sessions yet.";
       list.append(p);
       return;
     }
@@ -505,7 +505,7 @@ export class ChatView {
 
       const metaSpan = document.createElement("span");
       metaSpan.className = "session-meta";
-      const parts = [sess.isDraft ? "черновик" : formatTurnsLabel(sess.turn_count)];
+      const parts = [sess.isDraft ? "draft" : formatTurnsLabel(sess.turn_count)];
       const tm = formatShortTime(sess.last_event_at);
       if (tm) parts.push(tm);
       metaSpan.textContent = parts.join(" · ");
@@ -527,17 +527,17 @@ export class ChatView {
 
     if (!this.profileInitialized) {
       emptyEl.hidden = false;
-      emptyTitle.textContent = "Профиль ещё не инициализирован";
+      emptyTitle.textContent = "Profile is not initialized yet";
       emptyDesc.textContent =
-        "Создайте базу памяти кнопкой выше, затем отправляйте сообщения или запускайте сон.";
+        "Create the memory database using the button above, then send messages or run Sleep.";
       return;
     }
 
     if (this.messages.length === 0) {
       emptyEl.hidden = false;
-      emptyTitle.textContent = "Начните диалог с активной памятью";
+      emptyTitle.textContent = "Start a conversation with active memory";
       emptyDesc.textContent =
-        "Реплики сохраняются в L2, а факты и связи переносятся в граф L1 после запуска сна памяти.";
+        "Messages are saved to L2; facts and links are moved into the L1 graph after running Sleep.";
       return;
     }
 
@@ -565,12 +565,12 @@ export class ChatView {
         if (n12Count > 0 || bCount > 0) {
           const memParts = [];
           if (n12Count > 0) {
-            memParts.push(formatPlural(n12Count, "узел", "узла", "узлов"));
+            memParts.push(formatPlural(n12Count, "node", "nodes"));
           }
           if (bCount > 0) {
-            memParts.push(formatPlural(bCount, "маяк", "маяка", "маяков"));
+            memParts.push(formatPlural(bCount, "Beacon", "Beacons"));
           }
-          metaParts.push(`Память: ${memParts.join(", ")}`);
+          metaParts.push(`Memory: ${memParts.join(", ")}`);
         }
         metaLeft.textContent = metaParts.join(" · ");
 
@@ -580,7 +580,7 @@ export class ChatView {
         const isOpen = this.openTraceEventId === msg.event_id;
         traceBtn.setAttribute("aria-expanded", String(isOpen));
         traceBtn.classList.toggle("is-active", isOpen);
-        traceBtn.textContent = "Трасса ›";
+        traceBtn.textContent = "Trace ›";
         traceBtn.addEventListener("click", () => {
           if (this.openTraceEventId === msg.event_id) {
             this.closeTrace();
@@ -614,23 +614,28 @@ export class ChatView {
 
     const cs = this.contextStatus;
     if (cs) {
-      histEl.textContent = `${cs.fill_percent}% (${formatInt(cs.history_tokens_used)} / ${formatInt(cs.history_token_budget)} ток.)`;
-      histEl.title = `Использовано ${formatInt(cs.history_tokens_used)} из ${formatInt(cs.history_token_budget)} токенов окна истории`;
+      histEl.textContent = `${cs.fill_percent}% (${formatInt(cs.history_tokens_used)} / ${formatInt(cs.history_token_budget)} tok)`;
+      histEl.title = `Used ${formatInt(cs.history_tokens_used)} of ${formatInt(cs.history_token_budget)} history window tokens`;
       const l0Used = cs.l0_tokens_used ?? this.l0TokensUsed;
       const l0Max = cs.max_l0_tokens ?? this.maxL0Tokens;
-      l0El.textContent = `${formatInt(l0Used)} / ${formatInt(l0Max)} ток.`;
-      l0El.title = `Закреплённые факты L0 (мягкий порог ${formatInt(l0Max)} токенов)`;
+      l0El.textContent = `${formatInt(l0Used)} / ${formatInt(l0Max)} tok`;
+      l0El.title = `Pinned L0 facts (soft threshold ${formatInt(l0Max)} tokens)`;
       l0Wrap.classList.toggle("is-warn", Boolean(cs.l0_budget_exceeded));
 
       pendingEl.textContent = formatInt(this.pendingEventsCount);
       pendingEl.title =
         cs.estimated_sleep_minutes > 0
-          ? `Оценка длительности сна памяти: ~${cs.estimated_sleep_minutes} мин`
-          : "Очередь сообщений на сон памяти";
+          ? `Estimated Sleep duration: ~${cs.estimated_sleep_minutes} min`
+          : "Pending Sleep message queue";
 
-      if (cs.is_overflow && cs.overflow_warning) {
+      if (cs.is_overflow) {
         overflowBanner.hidden = false;
-        overflowText.textContent = cs.overflow_warning;
+        const sleepEst =
+          typeof cs.estimated_sleep_minutes === "number" && cs.estimated_sleep_minutes > 0
+            ? ` Sleep will take ~${cs.estimated_sleep_minutes.toFixed(1)} min.`
+            : "";
+        overflowText.textContent =
+          `Context window is full — older facts may fade before Sleep.${sleepEst}`;
       } else {
         overflowBanner.hidden = true;
         overflowText.textContent = "";
@@ -638,7 +643,7 @@ export class ChatView {
     } else {
       histEl.textContent = "0%";
       histEl.removeAttribute("title");
-      l0El.textContent = `${formatInt(this.l0TokensUsed)} / ${formatInt(this.maxL0Tokens)} ток.`;
+      l0El.textContent = `${formatInt(this.l0TokensUsed)} / ${formatInt(this.maxL0Tokens)} tok`;
       l0Wrap.classList.toggle("is-warn", this.l0BudgetExceeded);
       pendingEl.textContent = formatInt(this.pendingEventsCount);
       pendingEl.removeAttribute("title");
@@ -653,7 +658,7 @@ export class ChatView {
     const noMemChk = document.getElementById("chat-no-memory");
     if (!pill || !projSel || !noMemChk) return;
     if (noMemChk.checked) {
-      pill.textContent = "Без памяти";
+      pill.textContent = "No memory";
       pill.hidden = false;
     } else if (projSel.value) {
       pill.textContent = projSel.value;
@@ -705,8 +710,8 @@ export class ChatView {
       const elapsed = this.activeJob.progress && this.activeJob.progress.elapsed_sec;
       pendingText.textContent =
         typeof elapsed === "number"
-          ? `Модель формирует ответ… ${elapsed.toFixed(0)} с`
-          : "Модель формирует ответ…";
+          ? `Model is generating a response… ${elapsed.toFixed(0)}s`
+          : "Model is generating a response…";
     } else {
       pendingBubble.hidden = true;
     }
@@ -734,21 +739,21 @@ export class ChatView {
 
       const phaseLabel = formatPhaseLabel(p.phase);
       const batchStr =
-        p.batches_total > 0 ? `батч ${p.batch_index || 1}/${p.batches_total}` : "подготовка";
-      labelEl.textContent = `Сон памяти · ${batchStr} · ${phaseLabel}`;
+        p.batches_total > 0 ? `batch ${p.batch_index || 1}/${p.batches_total}` : "preflight";
+      labelEl.textContent = `Sleep · ${batchStr} · ${phaseLabel}`;
 
       const detailParts = [];
       if (typeof p.events_processed === "number" && p.batches_total > 0) {
-        detailParts.push(`обработано: ${formatInt(p.events_processed)}`);
+        detailParts.push(`processed: ${formatInt(p.events_processed)}`);
       }
       if (typeof p.elapsed_sec === "number") {
-        detailParts.push(`прошло: ${p.elapsed_sec.toFixed(0)} с`);
+        detailParts.push(`elapsed: ${p.elapsed_sec.toFixed(0)}s`);
       }
       if (typeof p.eta_sec === "number" && p.eta_sec > 0) {
-        detailParts.push(`осталось ~${Math.ceil(p.eta_sec)} с`);
+        detailParts.push(`ETA ~${Math.ceil(p.eta_sec)}s`);
       }
       if (this.activeJob.cancel_requested) {
-        detailParts.push("остановка после текущего батча");
+        detailParts.push("stopping after current batch");
       }
       detailEl.textContent = detailParts.join(" · ");
 
@@ -766,8 +771,8 @@ export class ChatView {
         Boolean(this.activeJob.cancel_requested) ||
         !this.activeJob.cancellable;
       cancelBtn.textContent = this.activeJob.cancel_requested
-        ? "Останавливаем…"
-        : "Остановить после батча";
+        ? "Stopping…"
+        : "Stop after batch";
     } else {
       sleepStrip.hidden = true;
     }
@@ -803,11 +808,11 @@ export class ChatView {
         } else {
           const match = this.sessions.find((s) => s.session_id === res.session_id);
           const label = (match && match.title) || res.session_id;
-          this.onToast(`Ответ модели готов в сессии «${label}»`, "ok");
+          this.onToast(`Model response ready in session "${label}"`, "ok");
         }
       } else if (job.status === "failed") {
         const errMsg =
-          (job.error && job.error.message) || "Не удалось получить ответ от модели";
+          (job.error && job.error.message) || "Failed to get a response from the model";
         this.onToast(errMsg, "error");
         const failedSid =
           (job.progress && job.progress.session_id) || this.activeSessionId;
@@ -843,13 +848,13 @@ export class ChatView {
         let msg;
         let toastKind = "ok";
         if (job.status === "cancelled") {
-          msg = `Сон остановлен после батча (${batches} батч., обработано ${evts}, осталось ${rem})`;
+          msg = `Sleep stopped after batch (${formatPlural(batches, "batch", "batches")}, ${evts} processed, ${rem} remaining)`;
           toastKind = "warn";
         } else if (batchFailed) {
-          msg = `Сон остановлен из-за ошибки батча (выполнено ${batches}, обработано ${evts}, осталось ${rem})`;
+          msg = `Sleep stopped due to batch error (${batches} done, ${evts} processed, ${rem} remaining)`;
           toastKind = "warn";
         } else {
-          msg = `Сон завершён: батчей ${batches}, обработано ${evts}, осталось ${rem}`;
+          msg = `Sleep complete: ${formatPlural(batches, "batch", "batches")}, ${evts} processed, ${rem} remaining`;
         }
         this.onToast(msg, toastKind);
         await this.refreshSessions({ selectFirstIfNone: false });
@@ -857,7 +862,7 @@ export class ChatView {
           await this.loadSessionMessages(this.activeSessionId);
         }
       } else if (job.status === "failed") {
-        const errMsg = (job.error && job.error.message) || "Сон завершился с ошибкой";
+        const errMsg = (job.error && job.error.message) || "Sleep failed with an error";
         this.onToast(errMsg, "error");
       }
     }
@@ -866,14 +871,14 @@ export class ChatView {
   async _handleSendMessage() {
     if (!this.profileInitialized || this.submittingTurn) return;
     if (this.activeJob && this.activeJob.status === "running") {
-      this.onToast("Дождитесь завершения текущей фоновой задачи", "warn");
+      this.onToast("Wait for the current background job to finish", "warn");
       return;
     }
 
     const input = document.getElementById("chat-input");
     const text = input.value.trim();
     if (!text) {
-      setFieldErr(input, "chat-input-err", "Введите текст сообщения");
+      setFieldErr(input, "chat-input-err", "Enter a message");
       input.focus();
       return;
     }
@@ -924,11 +929,11 @@ export class ChatView {
   async _refreshSleepPlan() {
     const summaryEl = document.getElementById("sleep-plan-summary");
     if (!this.profileInitialized) {
-      summaryEl.textContent = "Профиль ещё не инициализирован.";
+      summaryEl.textContent = "Profile is not initialized yet.";
       return;
     }
     const seq = ++this._planSeq;
-    summaryEl.textContent = "Оценка очереди…";
+    summaryEl.textContent = "Estimating queue…";
     try {
       const rawMb = document.getElementById("sleep-max-batches").value.trim();
       const parsedMb = STRICT_INT_RE.test(rawMb) ? Number(rawMb) : null;
@@ -938,15 +943,19 @@ export class ChatView {
       if (seq !== this._planSeq) return;
       if (plan.pending_events === 0) {
         summaryEl.textContent =
-          "Очередь пуста (0 событий). Можно выполнить maintenance или recompress.";
+          "Queue is empty (0 events). You can still run maintenance or recompress.";
       } else {
+        const pendingLabel =
+          Math.abs(Number(plan.pending_events) || 0) === 1
+            ? "pending event"
+            : "pending events";
         summaryEl.textContent =
-          `Ожидает ${formatInt(plan.pending_events)} событий (~${formatInt(plan.estimated_tokens)} ток.) · ` +
-          `батчей: ${plan.planned_batches}/${plan.total_batches} · ~${plan.estimated_sleep_minutes} мин`;
+          `${formatInt(plan.pending_events)} ${pendingLabel} (~${formatInt(plan.estimated_tokens)} tok) · ` +
+          `batches: ${plan.planned_batches}/${plan.total_batches} · ~${plan.estimated_sleep_minutes} min`;
       }
     } catch (err) {
       if (seq !== this._planSeq) return;
-      summaryEl.textContent = `Ошибка оценки: ${err.message}`;
+      summaryEl.textContent = `Estimation error: ${err.message}`;
     }
   }
 
@@ -957,7 +966,7 @@ export class ChatView {
     let maxBatches = null;
     if (rawMb !== "") {
       if (!STRICT_INT_RE.test(rawMb) || Number(rawMb) < 1 || Number(rawMb) > 500) {
-        setFieldErr(mbInput, "sleep-max-batches-err", "Целое от 1 до 500");
+        setFieldErr(mbInput, "sleep-max-batches-err", "Integer from 1 to 500");
         mbInput.focus();
         return;
       }
@@ -1014,7 +1023,7 @@ export class ChatView {
       ) {
         this.activeJob = res.job;
       }
-      this.onToast("Запрошена остановка сна после завершения текущего батча", "warn");
+      this.onToast("Sleep stop requested after current batch completes", "warn");
     } catch (err) {
       this.onToast(err.message, "error");
     } finally {
@@ -1038,7 +1047,7 @@ export class ChatView {
     const body = document.getElementById("trace-body");
 
     drawer.hidden = false;
-    badge.textContent = "загрузка…";
+    badge.textContent = "loading…";
     body.replaceChildren();
     this._renderMessages();
 
@@ -1048,7 +1057,7 @@ export class ChatView {
       this._renderTraceContent(payload);
     } catch (err) {
       if (seq !== this._traceSeq) return;
-      badge.textContent = "ошибка";
+      badge.textContent = "error";
       const p = document.createElement("p");
       p.className = "trace-empty";
       p.textContent = err.message;
@@ -1065,7 +1074,7 @@ export class ChatView {
     const tr = payload.trace || {};
     const summaries = tr.node_summaries || {};
 
-    badge.textContent = full ? "полная" : "из L2";
+    badge.textContent = full ? "full" : "from L2";
 
     const addSection = (title) => {
       const sec = document.createElement("section");
@@ -1085,7 +1094,7 @@ export class ChatView {
     };
 
     // 1. Gate & FTS Query
-    const secGate = addSection("Фильтр Zero-Inject Gate");
+    const secGate = addSection("Zero-Inject Gate");
     const kv = document.createElement("dl");
     kv.className = "trace-kv";
 
@@ -1103,13 +1112,13 @@ export class ChatView {
 
     if (full) {
       addKv(
-        "Статус",
+        "Status",
         tr.gate_passed
-          ? `Пройден (${Number(tr.gate_score || 0).toFixed(2)})`
-          : `Отклонён (${Number(tr.gate_score || 0).toFixed(2)})`
+          ? `Passed (${Number(tr.gate_score || 0).toFixed(2)})`
+          : `Rejected (${Number(tr.gate_score || 0).toFixed(2)})`
       );
       if (tr.gate_reason && !(tr.gate_passed && tr.gate_reason === "passed")) {
-        addKv("Причина", formatGateReason(tr.gate_reason));
+        addKv("Reason", formatGateReason(tr.gate_reason));
       }
       secGate.append(kv);
 
@@ -1118,7 +1127,7 @@ export class ChatView {
         ftsDetails.className = "trace-fts-details";
         const ftsSum = document.createElement("summary");
         ftsSum.className = "trace-fts-summary";
-        ftsSum.textContent = "Запрос FTS";
+        ftsSum.textContent = "FTS Query";
         const ftsCode = document.createElement("code");
         ftsCode.className = "trace-fts-code";
         ftsCode.textContent = tr.fts_query;
@@ -1126,8 +1135,8 @@ export class ChatView {
         secGate.append(ftsDetails);
       }
     } else {
-      addKv("Источник", "Метаданные L2 (после перезапуска)");
-      addKv("Счётчик хода", String(tr.event_seq ?? "—"), { isNum: true });
+      addKv("Source", "L2 metadata (after restart)");
+      addKv("Turn seq", String(tr.event_seq ?? "—"), { isNum: true });
       secGate.append(kv);
     }
 
@@ -1146,9 +1155,9 @@ export class ChatView {
     for (const h of hits.slice(0, 10)) {
       listedIds.add(h.node_id);
       const flags = [];
-      if (shownN12Set.has(h.node_id)) flags.push("передан (N1/N2)");
-      if (shownBeaconSet.has(h.node_id)) flags.push("маяк");
-      if (expandedSet.has(h.node_id)) flags.push("раскрыт");
+      if (shownN12Set.has(h.node_id)) flags.push("injected (N1/N2)");
+      if (shownBeaconSet.has(h.node_id)) flags.push("Beacon");
+      if (expandedSet.has(h.node_id)) flags.push("expanded");
       rowsToRender.push({
         node_id: h.node_id,
         score: Number(h.norm_score || 0).toFixed(2),
@@ -1161,9 +1170,9 @@ export class ChatView {
       if (listedIds.has(nid)) continue;
       listedIds.add(nid);
       const flags = [];
-      if (shownN12Set.has(nid)) flags.push("передан (N1/N2)");
-      if (shownBeaconSet.has(nid)) flags.push("маяк");
-      if (expandedSet.has(nid)) flags.push("раскрыт");
+      if (shownN12Set.has(nid)) flags.push("injected (N1/N2)");
+      if (shownBeaconSet.has(nid)) flags.push("Beacon");
+      if (expandedSet.has(nid)) flags.push("expanded");
       rowsToRender.push({
         node_id: nid,
         score: null,
@@ -1172,11 +1181,11 @@ export class ChatView {
       });
     }
 
-    const secNodes = addSection(`Узлы памяти · ${rowsToRender.length}`);
+    const secNodes = addSection(`Memory Nodes · ${rowsToRender.length}`);
     if (rowsToRender.length === 0) {
       const empty = document.createElement("p");
       empty.className = "trace-empty";
-      empty.textContent = "Узлы L1 на этом ходе не подключались.";
+      empty.textContent = "No L1 nodes were injected on this turn.";
       secNodes.append(empty);
     } else {
       const ul = document.createElement("ul");
@@ -1192,7 +1201,7 @@ export class ChatView {
           nameBtn.type = "button";
           nameBtn.className = "trace-node-name node-link-btn";
           nameBtn.textContent = nodeDisplayLabel(item.node_id);
-          nameBtn.title = `Открыть карточку узла (${item.node_id})`;
+          nameBtn.title = `Open node details (${item.node_id})`;
           nameBtn.addEventListener("click", () => {
             this.onOpenNode(item.node_id);
           });
@@ -1218,7 +1227,7 @@ export class ChatView {
           flagEl.className = "trace-hit-flags";
           flagEl.textContent = item.flags.join(" · ");
           if (expandedSet.has(item.node_id)) {
-            flagEl.title = "Узел раскрыт моделью через инструмент expand_node";
+            flagEl.title = "Node expanded by the model via expand_node";
           }
           li.append(flagEl);
         }
@@ -1237,15 +1246,15 @@ export class ChatView {
     const summaryLine = document.createElement("div");
     summaryLine.className = "trace-summary-line";
     const summaryParts = [
-      `Передано: ${shownN12.length}`,
-      `Маяков: ${shownBeacons.length}`,
-      `Раскрыто: ${expandedIds.length}`,
+      `Injected: ${shownN12.length}`,
+      `Beacons: ${shownBeacons.length}`,
+      `Expanded: ${expandedIds.length}`,
     ];
     if (full) {
       const pfCount = Array.isArray(tr.pending_fallback_event_ids)
         ? tr.pending_fallback_event_ids.length
         : 0;
-      summaryParts.push(`Подхват до сна: ${pfCount}`);
+      summaryParts.push(`Pre-Sleep: ${pfCount}`);
     }
     for (const part of summaryParts) {
       const span = document.createElement("span");
@@ -1259,7 +1268,7 @@ export class ChatView {
     const timings = tr.timings_ms || {};
     const timingEntries = Object.entries(timings);
     if (timingEntries.length > 0) {
-      const secTimings = addSection("Тайминги (мс)");
+      const secTimings = addSection("Timings (ms)");
       const dl = document.createElement("dl");
       dl.className = "trace-kv";
       for (const [k, v] of timingEntries) {
@@ -1278,7 +1287,7 @@ export class ChatView {
 
     const warnings = Array.isArray(tr.warnings) ? tr.warnings : [];
     if (warnings.length > 0) {
-      const secWarn = addSection("Предупреждения");
+      const secWarn = addSection("Warnings");
       for (const w of warnings) {
         const p = document.createElement("p");
         p.className = "verify-msg verify-msg-warn";

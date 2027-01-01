@@ -382,7 +382,7 @@ def test_u2_import_preview_readonly_and_idempotent_apply_v1_v2(tmp_path: Path) -
             assert p0["duplicate_count"] == 0
             assert p0["logical_turns_parsed"] == 2
             assert p0["roles_breakdown"] == {"user": 2, "assistant": 2}
-            assert any("не инициализирован" in w for w in p0["warnings"])
+            assert any("not initialized" in w for w in p0["warnings"])
             assert not (data_dir / "memory.db").exists()
 
             # Apply on uninitialized profile rejected with 400

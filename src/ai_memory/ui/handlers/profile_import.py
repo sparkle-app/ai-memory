@@ -553,7 +553,7 @@ def handle_import_preview(
     extra_warnings: list[str] = []
     if not initialized:
         extra_warnings.append(
-            "Профиль ещё не инициализирован: инициализируйте профиль перед сохранением в L2."
+            "Profile is not initialized yet: initialize the profile before saving to L2."
         )
     elif (
         seq_mode == "turns"
@@ -561,8 +561,8 @@ def handle_import_preview(
         and any(n.status == "active" for n in ro_storage.export_l1_snapshot().nodes)
     ):
         extra_warnings.append(
-            f"Импорт {report.logical_turns_parsed} ходов в непустой граф в режиме turns "
-            "сдвинет шкалу ACT-R; для архивных файлов рассмотрите режим session."
+            f"Importing {report.logical_turns_parsed} turns into a non-empty graph in turns mode "
+            "will advance the ACT-R timeline; consider session mode for archived files."
         )
     return _serialize_import_report(
         report, filename=safe_filename, extra_warnings=extra_warnings
@@ -615,7 +615,7 @@ def handle_import_apply(
             sleep_job = start_sleep_job(ctx)
         except ActiveJobConflictError:
             extra_warnings.append(
-                "Импорт в L2 выполнен, но фоновый сон не запущен: другая задача уже выполняется."
+                "Import to L2 succeeded, but background Sleep was not started: another job is already running."
             )
 
     payload = _serialize_import_report(

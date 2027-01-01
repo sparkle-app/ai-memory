@@ -28,7 +28,7 @@ function svgEl(tag, attrs = {}) {
 function formatInt(val) {
   const num = Number(val);
   if (!Number.isFinite(num)) return "0";
-  return Math.round(num).toLocaleString("ru-RU");
+  return Math.round(num).toLocaleString("en-US");
 }
 
 function shortPathTail(fullPath, segments = 2) {
@@ -65,26 +65,26 @@ function isExternalHttpsUrl(rawUrl) {
 function validateUrlField(rawUrl) {
   const val = rawUrl.trim();
   if (!val) {
-    return "Укажите адрес сервера, например http://127.0.0.1:1235/v1";
+    return "Enter a server URL, e.g. http://127.0.0.1:1235/v1";
   }
   let parsed;
   try {
     parsed = new URL(val);
   } catch (_) {
-    return "Некорректный URL (ожидается http:// или https://)";
+    return "Invalid URL (expected http:// or https://)";
   }
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-    return "Поддерживаются только схемы http:// и https://";
+    return "Only http:// and https:// schemes are supported";
   }
   if (parsed.username || parsed.password) {
-    return "Не указывайте логин и пароль внутри URL";
+    return "Do not include credentials inside the URL";
   }
   if (parsed.search || parsed.hash) {
-    return "Уберите query-параметры и #фрагмент из Base URL";
+    return "Remove query parameters and #fragment from Base URL";
   }
   const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
   if (parsed.protocol === "http:" && !LOOPBACK_HOSTS.has(host)) {
-    return "Обычный http:// разрешён только для localhost / 127.0.0.1; для внешних адресов используйте https://";
+    return "Plain http:// is only allowed for localhost / 127.0.0.1; use https:// for remote hosts";
   }
   return "";
 }
@@ -157,10 +157,10 @@ export class SettingsView {
     const el = document.getElementById("settings-dirty-indicator");
     if (!el) return;
     if (this._isDirty) {
-      el.textContent = "● Есть несохранённые изменения";
+      el.textContent = "● Unsaved changes";
       el.classList.add("is-dirty");
     } else {
-      el.textContent = "Все изменения сохранены";
+      el.textContent = "All changes saved";
       el.classList.remove("is-dirty");
     }
   }
@@ -199,7 +199,7 @@ export class SettingsView {
       toggleKeyBtn.setAttribute("aria-pressed", String(next));
       toggleKeyBtn.setAttribute(
         "aria-label",
-        next ? "Скрыть API-ключ" : "Показать API-ключ"
+        next ? "Hide API key" : "Show API key"
       );
       apiKeyInput.type = next ? "text" : "password";
     });
@@ -236,7 +236,7 @@ export class SettingsView {
       setFieldError(
         modelInput,
         "llm-model-err",
-        modelInput.value.trim() ? "" : "Укажите идентификатор модели"
+        modelInput.value.trim() ? "" : "Enter a model ID"
       );
     });
 
@@ -303,7 +303,7 @@ export class SettingsView {
         setFieldError(
           el,
           errId,
-          parsed === null || parsed < minVal ? `Целое число >= ${minVal}` : ""
+          parsed === null || parsed < minVal ? `Integer >= ${minVal}` : ""
         );
       });
     }
@@ -357,9 +357,9 @@ export class SettingsView {
     sep.textContent = "·";
     sep.setAttribute("aria-hidden", "true");
 
-    addPathChip("Профиль:", shortPathTail(configPayload.data_dir, 1), configPayload.data_dir);
+    addPathChip("Profile:", shortPathTail(configPayload.data_dir, 1), configPayload.data_dir);
     pathsBox.append(sep);
-    addPathChip("Конфиг:", shortPathTail(configPayload.config_path, 2), configPayload.config_path);
+    addPathChip("Config:", shortPathTail(configPayload.config_path, 2), configPayload.config_path);
 
     const fc = configPayload.file_config;
     this.llmDrafts.solver = this._profileToDraft(fc.solver_llm);
@@ -509,13 +509,13 @@ export class SettingsView {
       titleGroup.className = "settings-budget-title-group";
       const lbl = document.createElement("span");
       lbl.className = "settings-budget-title";
-      lbl.textContent = "Окно запроса и запас n_ctx";
+      lbl.textContent = "Request Window & n_ctx Reserve";
       const helpBtn = document.createElement("button");
       helpBtn.type = "button";
       helpBtn.className = "help-trigger is-subtle";
       helpBtn.setAttribute("data-help-topic", "context_window_total");
       helpBtn.setAttribute("aria-expanded", "false");
-      helpBtn.setAttribute("aria-label", "Справка о расчёте окна n_ctx");
+      helpBtn.setAttribute("aria-label", "Help: n_ctx window estimate");
       helpBtn.textContent = "?";
       titleGroup.append(lbl, helpBtn);
 
@@ -528,19 +528,19 @@ export class SettingsView {
       host.append(head, body);
     }
 
-    tot.textContent = `n_ctx в LM Studio: ≥ ~${formatInt(recommendedCtx)} ток.`;
+    tot.textContent = `LM Studio n_ctx: ≥ ~${formatInt(recommendedCtx)} tok`;
 
     const W = 400;
     const H = 12;
-    const replyLabel = hasExplicitReply ? "Ответ (max_tokens)" : "Ответ (+think)";
+    const replyLabel = hasExplicitReply ? "Reply (max_tokens)" : "Reply (+think)";
     const svg = svgEl("svg", {
       viewBox: `0 0 ${W} ${H}`,
       class: "settings-budget-svg",
       role: "img",
       "aria-label":
-        `Распределение контекста: L0 ${l0}, История ${hist}, L1 ${l1}, До сна ${pend}, ` +
-        `Служебное и запас ~${serviceReserve}, ${replyLabel} ${hasExplicitReply ? "" : "~"}${replyReserve}; ` +
-        `рекомендуемый n_ctx не ниже ${recommendedCtx} токенов`,
+        `Context breakdown: L0 ${l0}, History ${hist}, L1 ${l1}, Pre-Sleep ${pend}, ` +
+        `Overhead + reserve ~${serviceReserve}, ${replyLabel} ${hasExplicitReply ? "" : "~"}${replyReserve}; ` +
+        `recommended n_ctx at least ${recommendedCtx} tokens`,
     });
 
     svg.append(
@@ -556,19 +556,19 @@ export class SettingsView {
 
     const rawSegs = [
       { key: "l0", label: "L0", val: l0, approx: false, cls: "is-accent" },
-      { key: "hist", label: "История", val: hist, approx: false, cls: "is-muted" },
+      { key: "hist", label: "History", val: hist, approx: false, cls: "is-muted" },
       { key: "l1", label: "L1", val: l1, approx: false, cls: "is-ok" },
-      { key: "pend", label: "До сна", val: pend, approx: false, cls: "is-warn" },
+      { key: "pend", label: "Pre-Sleep", val: pend, approx: false, cls: "is-warn" },
       {
         key: "overhead",
-        label: "Служебное + запас",
+        label: "Overhead + reserve",
         val: serviceReserve,
         approx: true,
         cls: "is-overhead",
         title:
-          `Системный промпт и схема expand_node (~${formatInt(sysAndTools)}), ` +
-          `реплика и вызовы expand_node (~${formatInt(turnAndExpand)}), ` +
-          `теги ChatML и поправка BPE (~${formatInt(chatmlAndBpe)})`,
+          `System prompt & expand_node schema (~${formatInt(sysAndTools)}), ` +
+          `current turn & expand_node calls (~${formatInt(turnAndExpand)}), ` +
+          `ChatML framing & BPE variance (~${formatInt(chatmlAndBpe)})`,
       },
       {
         key: "reply",
@@ -577,10 +577,10 @@ export class SettingsView {
         approx: !hasExplicitReply,
         cls: "is-reply",
         title: hasExplicitReply
-          ? "Взято из поля «Макс. токенов» профиля Solver"
+          ? "Taken from Solver Max Tokens"
           : rawSolverMax === ""
-            ? "В профиле Solver «Макс. токенов» не задано — заложен ориентир ~4 000 ток. на ответ и <think>"
-            : "Значение «Макс. токенов» некорректно — показан ориентир ~4 000 ток. на ответ и <think>",
+            ? "Solver Max Tokens is unset — reserving ~4,000 tok estimate for reply and <think>"
+            : "Solver Max Tokens is invalid — showing ~4,000 tok estimate for reply and <think>",
       },
     ];
     const activeSegs = rawSegs.filter((s) => s.val > 0);
@@ -629,9 +629,9 @@ export class SettingsView {
     const subnote = document.createElement("div");
     subnote.className = "settings-budget-subnote";
     subnote.textContent =
-      `Лимиты данных: ${formatInt(dataBudget)} ток. · ` +
-      `служебное + генерация: ~${formatInt(serviceReserve + replyReserve)} ток. ` +
-      "(система, ChatML, expand_node, поправка BPE, ответ)";
+      `Data limits: ${formatInt(dataBudget)} tok · ` +
+      `overhead + generation: ~${formatInt(serviceReserve + replyReserve)} tok ` +
+      "(system, ChatML, expand_node, BPE variance, reply)";
 
     body.replaceChildren(svg, legend, subnote);
   }
@@ -643,15 +643,15 @@ export class SettingsView {
       saveBtn.disabled = !writable || this._saving;
       saveBtn.title = writable
         ? ""
-        : "Запись из UI поддерживается только для файлов .toml";
+        : "Saving from UI is only supported for .toml files";
       // Keep ONE dominant primary button per screen: when uninitialized, init banner CTA leads.
       saveBtn.classList.toggle("btn-primary", initialized);
       saveBtn.classList.toggle("btn-tonal", !initialized);
     }
     if (scopeEl) {
       scopeEl.textContent = initialized
-        ? "Сохраняется в ai-memory.toml и синхронизируется с memory.db"
-        : "Сохраняется в ai-memory.toml (синхронизируется с БД после инициализации)";
+        ? "Saved to ai-memory.toml and synced to memory.db"
+        : "Saved to ai-memory.toml (syncs to DB after initialization)";
     }
   }
 
@@ -726,7 +726,7 @@ export class SettingsView {
     const btn = document.getElementById("probe-llm-btn");
     if (btn) {
       btn.disabled = false;
-      btn.textContent = "Проверить подключение";
+      btn.textContent = "Test Connection";
     }
   }
 
@@ -747,11 +747,11 @@ export class SettingsView {
     const keyInput = document.getElementById("llm-api-key");
     keyInput.value = draft.api_key_input;
     if (draft.api_key_is_default) {
-      keyInput.placeholder = "Локальный ключ по умолчанию";
+      keyInput.placeholder = "Default local key";
     } else if (draft.api_key_set) {
-      keyInput.placeholder = `Сохранён (${draft.api_key_masked}) — оставьте пустым`;
+      keyInput.placeholder = `Saved (${draft.api_key_masked}) — leave blank to keep`;
     } else {
-      keyInput.placeholder = "Не задан";
+      keyInput.placeholder = "Not set";
     }
 
     this._updateExternalWarning(draft.base_url);
@@ -844,7 +844,7 @@ export class SettingsView {
       box.classList.add("is-error");
       chipsEl.hidden = true;
       chipsEl.replaceChildren();
-      textEl.textContent = `✕ Не удалось подключиться (${probeState.latency_ms} мс): ${probeState.error || "сервер недоступен"}`;
+      textEl.textContent = `✕ Connection failed (${probeState.latency_ms} ms): ${probeState.error || "server unreachable"}`;
       return;
     }
 
@@ -854,14 +854,14 @@ export class SettingsView {
 
     if (modelFound) {
       box.classList.add("is-ok");
-      textEl.textContent = `✓ Сервер доступен · ${probeState.latency_ms} мс · моделей: ${count} · модель найдена`;
+      textEl.textContent = `✓ Server reachable · ${probeState.latency_ms} ms · models: ${count} · model found`;
     } else {
       box.classList.add("is-warn");
-      const namePart = currentModel ? ` «${currentModel}»` : "";
+      const namePart = currentModel ? ` "${currentModel}"` : "";
       textEl.textContent =
         count > 0
-          ? `⚠ Сервер доступен · ${probeState.latency_ms} мс · модель${namePart} не найдена в списке — выберите модель ниже`
-          : `⚠ Сервер доступен · ${probeState.latency_ms} мс · список моделей пуст (загрузите модель в LM Studio)`;
+          ? `⚠ Server reachable · ${probeState.latency_ms} ms · model${namePart} not found — pick one below`
+          : `⚠ Server reachable · ${probeState.latency_ms} ms · no models loaded (load a model in LM Studio)`;
     }
 
     const datalist = document.getElementById("probe-models-datalist");
@@ -910,7 +910,7 @@ export class SettingsView {
     }
     if (urlErr && !firstInvalid) firstInvalid = document.getElementById("llm-base-url");
 
-    const modelErr = draft.model ? "" : "Укажите идентификатор модели";
+    const modelErr = draft.model ? "" : "Enter a model ID";
     if (isCurrentlyVisible) {
       setFieldError(document.getElementById("llm-model"), "llm-model-err", modelErr);
     }
@@ -918,7 +918,7 @@ export class SettingsView {
 
     const tempNum = parseStrictFloat(draft.temperature);
     const tempErr =
-      tempNum === null || tempNum < 0 || tempNum > 2 ? "Диапазон 0.0 – 2.0" : "";
+      tempNum === null || tempNum < 0 || tempNum > 2 ? "Range 0.0 – 2.0" : "";
     if (isCurrentlyVisible) {
       setFieldError(
         document.getElementById("llm-temperature"),
@@ -932,7 +932,7 @@ export class SettingsView {
     if (draft.max_tokens !== "") {
       const mt = parseStrictInt(draft.max_tokens);
       if (mt === null || mt < 1) {
-        maxTokErr = "Целое >= 1 или пусто";
+        maxTokErr = "Integer >= 1 or empty";
       }
     }
     if (isCurrentlyVisible) {
@@ -945,7 +945,7 @@ export class SettingsView {
     if (maxTokErr && !firstInvalid) firstInvalid = document.getElementById("llm-max-tokens");
 
     const readNum = parseStrictFloat(draft.read_timeout_sec);
-    const readErr = readNum === null || readNum <= 0 ? "Число > 0" : "";
+    const readErr = readNum === null || readNum <= 0 ? "Number > 0" : "";
     if (isCurrentlyVisible) {
       setFieldError(
         document.getElementById("llm-read-timeout"),
@@ -969,7 +969,7 @@ export class SettingsView {
     ]) {
       const el = document.getElementById(id);
       const val = parseStrictInt(el.value);
-      const err = val === null || val < minVal ? `Целое >= ${minVal}` : "";
+      const err = val === null || val < minVal ? `Integer >= ${minVal}` : "";
       setFieldError(el, errId, err);
       if (err && !firstInvalid) firstInvalid = el;
       parsed[key] = val;
@@ -995,13 +995,13 @@ export class SettingsView {
       const val = parseStrictFloat(el.value);
       let err = "";
       if (val === null) {
-        err = "Укажите число";
+        err = "Enter a number";
       } else if (minExclusive && val <= minVal) {
-        err = `Число > ${minVal}`;
+        err = `Number > ${minVal}`;
       } else if (!minExclusive && val < minVal) {
-        err = `Число >= ${minVal}`;
+        err = `Number >= ${minVal}`;
       } else if (maxVal !== null && val > maxVal) {
-        err = `Число <= ${maxVal}`;
+        err = `Number <= ${maxVal}`;
       }
       setFieldError(el, errId, err);
       if (err && !firstInvalid) firstInvalid = el;
@@ -1010,7 +1010,7 @@ export class SettingsView {
 
     const seedsEl = document.getElementById("ret-max-seeds");
     const seedsVal = parseStrictInt(seedsEl.value);
-    const seedsErr = seedsVal === null || seedsVal < 1 ? "Целое >= 1" : "";
+    const seedsErr = seedsVal === null || seedsVal < 1 ? "Integer >= 1" : "";
     setFieldError(seedsEl, "ret-max-seeds-err", seedsErr);
     if (seedsErr && !firstInvalid) firstInvalid = seedsEl;
     parsed.max_seeds = seedsVal;
@@ -1040,9 +1040,9 @@ export class SettingsView {
       const val = parseStrictInt(el.value);
       let err = "";
       if (val === null || val < minVal) {
-        err = `Целое >= ${minVal}`;
+        err = `Integer >= ${minVal}`;
       } else if (maxVal !== null && val > maxVal) {
-        err = `Целое от ${minVal} до ${maxVal}`;
+        err = `Integer from ${minVal} to ${maxVal}`;
       }
       setFieldError(el, errId, err);
       if (err && !firstInvalid) firstInvalid = el;
@@ -1061,13 +1061,13 @@ export class SettingsView {
       const val = parseStrictFloat(el.value);
       let err = "";
       if (val === null) {
-        err = "Укажите число";
+        err = "Enter a number";
       } else if (minVal !== null && minExclusive && val <= minVal) {
-        err = `Число > ${minVal}`;
+        err = `Number > ${minVal}`;
       } else if (minVal !== null && !minExclusive && val < minVal) {
-        err = `Число >= ${minVal}`;
+        err = `Number >= ${minVal}`;
       } else if (maxVal !== null && val > maxVal) {
-        err = `Число <= ${maxVal}`;
+        err = `Number <= ${maxVal}`;
       }
       setFieldError(el, errId, err);
       if (err && !firstInvalid) firstInvalid = el;
@@ -1114,7 +1114,7 @@ export class SettingsView {
 
     const btn = document.getElementById("probe-llm-btn");
     btn.disabled = true;
-    btn.textContent = "Проверка…";
+    btn.textContent = "Testing…";
     try {
       const req = {
         target: reqTarget,
@@ -1170,7 +1170,7 @@ export class SettingsView {
           this._probeAbort = null;
         }
         btn.disabled = false;
-        btn.textContent = "Проверить подключение";
+        btn.textContent = "Test Connection";
       }
     }
   }
@@ -1178,7 +1178,7 @@ export class SettingsView {
   async _handleSaveAllSettings() {
     if (this._saving) return;
     if (!this.configData || !this.configData.config_writable) {
-      this.onToast("Запись из UI поддерживается только для файлов .toml", "warn");
+      this.onToast("Saving from UI is only supported for .toml files", "warn");
       return;
     }
 
@@ -1237,11 +1237,11 @@ export class SettingsView {
       ) {
         const label = target === "solver" ? "Solver" : "Archivist";
         const okClear = await confirmAction({
-          title: `Сбросить старый API-ключ (${label})?`,
+          title: `Reset old API key (${label})?`,
           message:
-            `Вы изменили адрес сервера ${label}. Чтобы прежний API-ключ не отправился на новый хост, его нужно сбросить или ввести новый ключ.`,
-          confirmLabel: "Сбросить и сохранить",
-          cancelLabel: "Ввести новый ключ",
+            `You changed the ${label} server URL. To prevent sending the previous API key to a new host, reset it or enter a new key.`,
+          confirmLabel: "Reset & Save",
+          cancelLabel: "Enter New Key",
         });
         if (!okClear) {
           if (this.activeTarget !== target) {
@@ -1264,11 +1264,11 @@ export class SettingsView {
 
     if (usesExternal) {
       const ok = await confirmAction({
-        title: "Сохранить внешний HTTPS-сервер?",
+        title: "Save external HTTPS server?",
         message:
-          "Вы указали внешний HTTPS-адрес LLM. Тексты диалогов и фрагменты памяти будут отправляться за пределы этого устройства.",
-        confirmLabel: "Сохранить",
-        cancelLabel: "Отмена",
+          "You specified an external HTTPS LLM endpoint. Dialogue text and memory snippets will be sent outside this device.",
+        confirmLabel: "Save",
+        cancelLabel: "Cancel",
       });
       if (!ok) return;
     }
@@ -1339,11 +1339,11 @@ export class SettingsView {
     try {
       const res = await saveConfigFile(payload);
       const synced = Boolean(res.runtime_settings);
-      const bakNote = res.backup_path ? " (создана копия .bak)" : "";
+      const bakNote = res.backup_path ? " (.bak backup created)" : "";
       this.onToast(
         synced
-          ? `Настройки сохранены в ai-memory.toml и применены в базе${bakNote}`
-          : `Настройки сохранены в ai-memory.toml${bakNote}`,
+          ? `Settings saved to ai-memory.toml and applied to DB${bakNote}`
+          : `Settings saved to ai-memory.toml${bakNote}`,
         "ok"
       );
       this._clearDirty();

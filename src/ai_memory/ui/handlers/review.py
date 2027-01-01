@@ -303,8 +303,8 @@ def handle_l0_pin(ctx: UIContext, node_id: str, body: Mapping[str, Any]) -> dict
     warnings: list[str] = []
     if exceeded:
         warnings.append(
-            f"Мягкий порог L0 превышен ({l0_tokens} > {settings.max_l0_tokens} токенов): "
-            "все закреплённые узлы L0 продолжают передаваться полностью на уровне N1."
+            f"Soft L0 threshold exceeded ({l0_tokens} > {settings.max_l0_tokens} tokens): "
+            "all pinned L0 nodes continue to be passed in full at level N1."
         )
     return {
         "ok": True,

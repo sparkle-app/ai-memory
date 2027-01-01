@@ -22,57 +22,57 @@ import {
 import { confirmAction } from "../components/dialogs.js";
 
 const TIER_LABELS = {
-  U: "Пользователь",
-  T: "Инструмент",
-  A: "Гипотеза",
+  U: "User",
+  T: "Tool",
+  A: "Hypothesis",
 };
 
 const TIER_TITLES = {
-  U: "Ранг доверия U — подтверждено пользователем",
-  T: "Ранг доверия T — проверенный источник или инструмент",
-  A: "Ранг доверия A — вывод ассистента",
+  U: "Trust tier U — confirmed by user",
+  T: "Trust tier T — verified source or tool",
+  A: "Trust tier A — assistant inference",
 };
 
 const NODE_TYPE_LABELS = {
-  entity: "Сущность",
-  fact: "Факт",
-  decision: "Решение",
-  preference: "Предпочтение",
-  rejected_option: "Отклонённый вариант",
-  procedure: "Процедура",
+  entity: "Entity",
+  fact: "Fact",
+  decision: "Decision",
+  preference: "Preference",
+  rejected_option: "Rejected option",
+  procedure: "Procedure",
 };
 
 const L0_STATUS_LABELS = {
-  none: "обычный",
-  candidate: "кандидат L0",
-  pinned: "закреплён в L0",
-  dismissed: "L0 отклонён",
+  none: "regular",
+  candidate: "L0 candidate",
+  pinned: "pinned to L0",
+  dismissed: "L0 dismissed",
 };
 
 const DIFF_FIELD_LABELS = {
-  title: "Заголовок",
-  n1_full: "Полный текст (N1)",
-  n2_summary: "Сводка (N2)",
-  beacon: "Маяк",
-  rationale: "Обоснование",
-  trust_tier: "Ранг доверия",
-  epistemic_status: "Эпистемический статус",
-  status: "Статус узла",
-  l0_status: "Статус L0",
-  l0_candidate_reason: "Обоснование кандидата L0",
-  is_eviction_protected: "Защита от вытеснения",
-  cluster_id: "Кластер",
-  node_type: "Тип узла",
-  compression_profile: "Профиль сжатия",
-  activation_count: "Активаций",
-  last_activated_event_seq: "Последнее обращение",
-  sleep_cycles_survived: "Циклов сна",
-  merged_into_node_id: "Поглощён узлом",
+  title: "Title",
+  n1_full: "Full text (N1)",
+  n2_summary: "Summary (N2)",
+  beacon: "Beacon",
+  rationale: "Rationale",
+  trust_tier: "Trust tier",
+  epistemic_status: "Epistemic status",
+  status: "Node status",
+  l0_status: "L0 status",
+  l0_candidate_reason: "L0 candidate reason",
+  is_eviction_protected: "Eviction protection",
+  cluster_id: "Cluster",
+  node_type: "Node type",
+  compression_profile: "Compression profile",
+  activation_count: "Activations",
+  last_activated_event_seq: "Last activated",
+  sleep_cycles_survived: "Sleep cycles",
+  merged_into_node_id: "Merged into",
 };
 
 function formatDiffFieldValue(field, val) {
   if (val === null || val === undefined || val === "") return "—";
-  if (field === "is_eviction_protected") return val ? "включена" : "выключена";
+  if (field === "is_eviction_protected") return val ? "enabled" : "disabled";
   if (field === "trust_tier") return TIER_LABELS[val] || String(val);
   if (field === "l0_status") return L0_STATUS_LABELS[val] || String(val);
   if (field === "status") return NODE_STATUS_LABELS[val] || String(val);
@@ -82,63 +82,64 @@ function formatDiffFieldValue(field, val) {
 }
 
 const NODE_STATUS_LABELS = {
-  active: "активен",
-  archived: "в архиве",
-  merged: "слит",
-  reconsidered: "пересмотрен",
+  active: "active",
+  archived: "archived",
+  merged: "merged",
+  reconsidered: "reconsidered",
 };
 
 const CONFLICT_TYPE_LABELS = {
-  blocked_by_trust: "Блокировка доверия",
-  ambiguous_merge: "Спорное слияние",
-  contradiction: "Противоречие",
+  blocked_by_trust: "Trust Ring block",
+  ambiguous_merge: "Ambiguous merge",
+  contradiction: "Contradiction",
 };
 
 const CONFLICT_STATUS_LABELS = {
-  open: "открыт",
-  resolved: "одобрен",
-  dismissed: "отклонён",
+  open: "open",
+  resolved: "resolved",
+  dismissed: "dismissed",
 };
 
 const RUN_STATUS_LABELS = {
-  committed: "Зафиксирован",
-  no_op: "Без изменений",
-  rolled_back: "Откачен",
-  failed: "Ошибка",
-  running: "Выполняется",
+  committed: "Committed",
+  no_op: "No changes",
+  rolled_back: "Rolled back",
+  failed: "Failed",
+  running: "Running",
 };
 
 const ROLLBACK_RULE_LABELS = {
-  1: "Правило 1 · откат к версии графа L1 после сна",
-  2: "Правило 2 · откат к версии графа L1 до сна",
-  3: "Правило 3 · откат к базовой версии графа L1",
-  4: "Правило 4 · откат к выбранной версии графа L1",
+  1: "Rule 1 · roll back to post-Sleep L1 graph version",
+  2: "Rule 2 · roll back to pre-Sleep L1 graph version",
+  3: "Rule 3 · roll back to initial L1 graph version",
+  4: "Rule 4 · roll back to selected L1 graph version",
 };
 
 const OP_TYPE_LABELS = {
-  update_node: "Обновление узла",
-  merge_nodes: "Слияние узлов",
-  supersede_node: "Замещение узла",
-  reconsider_rejected: "Пересмотр отклонённого варианта",
-  archive_node: "Архивация узла",
-  add_edge: "Добавление связи",
-  deprecate_edge: "Удаление связи",
+  update_node: "Update node",
+  merge_nodes: "Merge nodes",
+  supersede_node: "Supersede node",
+  reconsider_rejected: "Reconsider rejected option",
+  archive_node: "Archive node",
+  add_edge: "Add edge",
+  deprecate_edge: "Remove edge",
 };
 
 function formatInt(val) {
   const n = Number(val);
-  return Number.isFinite(n) ? n.toLocaleString("ru-RU") : "0";
+  return Number.isFinite(n) ? n.toLocaleString("en-US") : "0";
 }
 
 function formatShortDate(isoStr) {
   if (!isoStr) return "—";
   const dt = new Date(isoStr);
   if (Number.isNaN(dt.getTime())) return String(isoStr);
-  return dt.toLocaleString("ru-RU", {
-    day: "2-digit",
-    month: "2-digit",
+  return dt.toLocaleString("en-US", {
+    month: "short",
+    day: "numeric",
     hour: "2-digit",
     minute: "2-digit",
+    hour12: false,
   });
 }
 
@@ -156,25 +157,25 @@ function summarizeProposedOp(payload, conflict = null) {
   const labelFor = (nid) => {
     if (!nid) return "?";
     if (conflict && conflict.node_a_id === nid && conflict.node_a && conflict.node_a.title) {
-      return `«${conflict.node_a.title}»`;
+      return `"${conflict.node_a.title}"`;
     }
     if (conflict && conflict.node_b_id === nid && conflict.node_b && conflict.node_b.title) {
-      return `«${conflict.node_b.title}»`;
+      return `"${conflict.node_b.title}"`;
     }
     return nid;
   };
   if (opType === "update_node") {
     const parts = [];
-    if (op.title) parts.push(`заголовок → «${op.title}»`);
-    if (op.n1_full) parts.push("обновление текста N1");
-    if (op.trust_tier) parts.push(`ранг → ${TIER_LABELS[op.trust_tier] || op.trust_tier}`);
+    if (op.title) parts.push(`title → "${op.title}"`);
+    if (op.n1_full) parts.push("update N1 text");
+    if (op.trust_tier) parts.push(`tier → ${TIER_LABELS[op.trust_tier] || op.trust_tier}`);
     return parts.length ? `${base}: ${parts.join(", ")}` : base;
   }
   if (opType === "merge_nodes") {
-    return `${base}: оставить ${labelFor(op.keep_id)}, поглотить ${labelFor(op.drop_id)}`;
+    return `${base}: keep ${labelFor(op.keep_id)}, absorb ${labelFor(op.drop_id)}`;
   }
   if (opType === "supersede_node") {
-    return `${base}: заменить ${labelFor(op.old_node_id)}`;
+    return `${base}: replace ${labelFor(op.old_node_id)}`;
   }
   if (opType === "add_edge" || opType === "deprecate_edge") {
     return `${base}: ${labelFor(op.src_id)} → ${labelFor(op.dst_id)} (${op.relation_type || "?"})`;
@@ -485,7 +486,7 @@ export class ReviewView {
       return true;
     } catch (err) {
       if (seq !== this._l0Seq) return true;
-      this.onToast(`Не удалось загрузить L0: ${err.message}`, "error");
+      this.onToast(`Failed to load L0: ${err.message}`, "error");
       return false;
     }
   }
@@ -502,14 +503,14 @@ export class ReviewView {
     const maxTok = Number(data.max_l0_tokens || 800);
     const exceeded = Boolean(data.l0_budget_exceeded);
 
-    budgetEl.textContent = `${formatInt(used)} / ${formatInt(maxTok)} ток.`;
+    budgetEl.textContent = `${formatInt(used)} / ${formatInt(maxTok)} tok`;
     budgetEl.classList.toggle("is-warn", exceeded);
 
     if (exceeded) {
       warnEl.hidden = false;
       warnText.textContent =
-        `Мягкий порог L0 превышен (${formatInt(used)} > ${formatInt(maxTok)} токенов). ` +
-        "Все закреплённые узлы по-прежнему подаются полностью на уровне N1 без автоматического сжатия.";
+        `Soft L0 threshold exceeded (${formatInt(used)} > ${formatInt(maxTok)} tokens). ` +
+        "All pinned nodes continue to be passed in full at level N1 without automatic compression.";
     } else {
       warnEl.hidden = true;
       warnText.textContent = "";
@@ -520,7 +521,7 @@ export class ReviewView {
     if (pinned.length === 0) {
       const p = document.createElement("p");
       p.className = "review-empty";
-      p.textContent = "Нет закреплённых узлов L0. Вы можете закрепить важный факт из реестра ниже.";
+      p.textContent = "No pinned L0 nodes yet. You can pin an important fact from the registry below.";
       pinnedList.append(p);
     } else {
       for (const n of pinned) {
@@ -540,19 +541,19 @@ export class ReviewView {
         const unpinBtn = document.createElement("button");
         unpinBtn.type = "button";
         unpinBtn.className = "btn btn-ghost btn-sm";
-        unpinBtn.textContent = "Снять";
+        unpinBtn.textContent = "Unpin";
         unpinBtn.addEventListener("click", async () => {
           const ok = await confirmAction({
-            title: "Снять узел с L0?",
-            message: `Узел «${n.title}» больше не будет постоянно подаваться в системный префикс, но останется активным в графе L1.`,
-            confirmLabel: "Снять с L0",
+            title: "Unpin node from L0?",
+            message: `Node "${n.title}" will no longer be injected into the system prefix on every turn, but will remain active in the L1 graph.`,
+            confirmLabel: "Unpin from L0",
             destructive: false,
           });
           if (!ok) return;
           unpinBtn.disabled = true;
           try {
             await unpinNodeL0(n.node_id, { dismiss: false });
-            this.onToast("Узел снят с L0", "ok");
+            this.onToast("Node unpinned from L0", "ok");
             await this.refreshActiveAfterMutation();
           } catch (err) {
             this.onToast(err.message, "error");
@@ -590,7 +591,7 @@ export class ReviewView {
         const pinBtn = document.createElement("button");
         pinBtn.type = "button";
         pinBtn.className = "btn btn-primary btn-sm";
-        pinBtn.textContent = "Закрепить";
+        pinBtn.textContent = "Pin";
         pinBtn.addEventListener("click", async () => {
           pinBtn.disabled = true;
           try {
@@ -598,7 +599,7 @@ export class ReviewView {
             if (res.warnings && res.warnings.length > 0) {
               this.onToast(res.warnings[0], "warn");
             } else {
-              this.onToast("Кандидат закреплён в L0", "ok");
+              this.onToast("Candidate pinned to L0", "ok");
             }
             await this.refreshActiveAfterMutation();
           } catch (err) {
@@ -611,19 +612,19 @@ export class ReviewView {
         const disBtn = document.createElement("button");
         disBtn.type = "button";
         disBtn.className = "btn btn-ghost btn-sm";
-        disBtn.textContent = "Отклонить";
+        disBtn.textContent = "Dismiss";
         disBtn.addEventListener("click", async () => {
           const ok = await confirmAction({
-            title: "Отклонить кандидата L0?",
-            message: `Узел «${c.title}» будет помечен как отклонённый для L0 и не будет предлагаться повторно во сне.`,
-            confirmLabel: "Отклонить",
+            title: "Dismiss L0 candidate?",
+            message: `Node "${c.title}" will be marked as dismissed for L0 and will not be suggested again during Sleep.`,
+            confirmLabel: "Dismiss",
             destructive: false,
           });
           if (!ok) return;
           disBtn.disabled = true;
           try {
             await dismissL0Candidate(c.node_id);
-            this.onToast("Кандидат L0 отклонён", "ok");
+            this.onToast("L0 candidate dismissed", "ok");
             await this.refreshActiveAfterMutation();
           } catch (err) {
             this.onToast(err.message, "error");
@@ -669,7 +670,7 @@ export class ReviewView {
       return true;
     } catch (err) {
       if (seq !== this._nodesSeq) return true;
-      this.onToast(`Не удалось загрузить узлы: ${err.message}`, "error");
+      this.onToast(`Failed to load nodes: ${err.message}`, "error");
       return false;
     }
   }
@@ -682,13 +683,13 @@ export class ReviewView {
     const nextBtn = document.getElementById("review-nodes-next");
     const pageInfo = document.getElementById("review-nodes-page-info");
 
-    countEl.textContent = `${formatInt(this.nodesTotal)} шт.`;
+    countEl.textContent = `${formatInt(this.nodesTotal)} ${this.nodesTotal === 1 ? "item" : "items"}`;
     listEl.replaceChildren();
 
     if (nodes.length === 0) {
       const p = document.createElement("p");
       p.className = "review-empty";
-      p.textContent = "Узлы по текущим фильтрам не найдены.";
+      p.textContent = "No nodes match the current filters.";
       listEl.append(p);
     } else {
       for (const n of nodes) {
@@ -706,15 +707,15 @@ export class ReviewView {
           parts.push(NODE_STATUS_LABELS[n.status] || n.status);
         }
         if (n.l0_status === "pinned") {
-          parts.push("Закреплён в L0");
+          parts.push("Pinned to L0");
         } else if (n.l0_status === "candidate") {
-          parts.push("Кандидат в L0");
+          parts.push("L0 candidate");
         }
         if (n.is_eviction_protected) {
-          parts.push("Защищён от забывания");
+          parts.push("Eviction-protected");
         }
         if (Number(n.activation_count || 0) > 0) {
-          parts.push(`Обращений: ${n.activation_count}`);
+          parts.push(`Activations: ${n.activation_count}`);
         }
         meta.textContent = parts.join(" · ");
 
@@ -732,8 +733,8 @@ export class ReviewView {
             const pinBtn = document.createElement("button");
             pinBtn.type = "button";
             pinBtn.className = "btn btn-secondary btn-sm";
-            pinBtn.textContent = "В L0";
-            pinBtn.title = "Закрепить узел в L0";
+            pinBtn.textContent = "Pin L0";
+            pinBtn.title = "Pin node to L0";
             pinBtn.addEventListener("click", async () => {
               pinBtn.disabled = true;
               try {
@@ -741,7 +742,7 @@ export class ReviewView {
                 if (res.warnings && res.warnings.length > 0) {
                   this.onToast(res.warnings[0], "warn");
                 } else {
-                  this.onToast("Узел закреплён в L0", "ok");
+                  this.onToast("Node pinned to L0", "ok");
                 }
                 await this.refreshActiveAfterMutation();
               } catch (err) {
@@ -758,14 +759,14 @@ export class ReviewView {
           protBtn.className = n.is_eviction_protected
             ? "btn btn-ghost btn-sm"
             : "btn btn-secondary btn-sm";
-          protBtn.textContent = n.is_eviction_protected ? "Снять защиту" : "Защитить";
+          protBtn.textContent = n.is_eviction_protected ? "Unprotect" : "Protect";
           protBtn.addEventListener("click", async () => {
             protBtn.disabled = true;
             const nextProt = !n.is_eviction_protected;
             try {
               await setNodeProtected(n.node_id, nextProt);
               this.onToast(
-                nextProt ? "Защита от вытеснения включена" : "Защита снята",
+                nextProt ? "Eviction protection enabled" : "Eviction protection removed",
                 "ok"
               );
               await this.refreshActiveAfterMutation();
@@ -780,12 +781,12 @@ export class ReviewView {
           const restBtn = document.createElement("button");
           restBtn.type = "button";
           restBtn.className = "btn btn-tonal btn-sm";
-          restBtn.textContent = "Восстановить";
+          restBtn.textContent = "Restore";
           restBtn.addEventListener("click", async () => {
             restBtn.disabled = true;
             try {
               await restoreNode(n.node_id);
-              this.onToast("Узел восстановлен в активный L1", "ok");
+              this.onToast("Node restored to active L1", "ok");
               await this.refreshActiveAfterMutation();
             } catch (err) {
               this.onToast(err.message, "error");
@@ -805,7 +806,7 @@ export class ReviewView {
       pagerEl.hidden = false;
       const from = this.nodesOffset + 1;
       const to = Math.min(this.nodesTotal, this.nodesOffset + nodes.length);
-      pageInfo.textContent = `${formatInt(from)}–${formatInt(to)} из ${formatInt(this.nodesTotal)}`;
+      pageInfo.textContent = `${formatInt(from)}–${formatInt(to)} of ${formatInt(this.nodesTotal)}`;
       prevBtn.disabled = this.nodesOffset <= 0;
       nextBtn.disabled = this.nodesOffset + this.nodesLimit >= this.nodesTotal;
     } else {
@@ -827,7 +828,7 @@ export class ReviewView {
       return true;
     } catch (err) {
       if (seq !== this._conflictsSeq) return true;
-      this.onToast(`Не удалось загрузить конфликты: ${err.message}`, "error");
+      this.onToast(`Failed to load conflicts: ${err.message}`, "error");
       return false;
     }
   }
@@ -841,8 +842,8 @@ export class ReviewView {
       p.className = "review-empty";
       p.textContent =
         this.conflictStatus === "open"
-          ? "Открытых конфликтов нет — все изменения Кольца доверия и слияний согласованы."
-          : "Конфликтов с выбранным статусом нет.";
+          ? "No open conflicts — all Trust Ring and merge changes are aligned."
+          : "No conflicts with the selected status.";
       listEl.append(p);
       return;
     }
@@ -868,7 +869,7 @@ export class ReviewView {
       nodesLine.className = "conflict-nodes-line";
       const aLbl = document.createElement("span");
       aLbl.className = "conflict-node-role";
-      aLbl.textContent = c.node_b_id ? "Узел A:" : "Узел:";
+      aLbl.textContent = c.node_b_id ? "Node A:" : "Node:";
       const aBtn = this._makeNodeLink(
         c.node_a_id,
         c.node_a ? c.node_a.title : c.node_a_id,
@@ -881,7 +882,7 @@ export class ReviewView {
         sep.textContent = "·";
         const bLbl = document.createElement("span");
         bLbl.className = "conflict-node-role";
-        bLbl.textContent = "Узел B:";
+        bLbl.textContent = "Node B:";
         const bBtn = this._makeNodeLink(
           c.node_b_id,
           c.node_b ? c.node_b.title : c.node_b_id,
@@ -911,7 +912,7 @@ export class ReviewView {
         sum.className = "inline-details-summary";
         const sumTitle = document.createElement("span");
         sumTitle.className = "inline-details-title";
-        sumTitle.textContent = "Подробности операции (JSON)";
+        sumTitle.textContent = "Operation details (JSON)";
         sum.append(sumTitle);
         const body = document.createElement("div");
         body.className = "inline-details-body";
@@ -928,7 +929,7 @@ export class ReviewView {
       if (c.resolution_note) {
         const noteP = document.createElement("p");
         noteP.className = "review-row-meta";
-        noteP.textContent = `Заметка: ${c.resolution_note}`;
+        noteP.textContent = `Note: ${c.resolution_note}`;
         item.append(noteP);
       }
 
@@ -939,8 +940,8 @@ export class ReviewView {
         const noteInput = document.createElement("input");
         noteInput.type = "text";
         noteInput.className = "conflict-note-input";
-        noteInput.placeholder = "Заметка к решению (необязательно)";
-        noteInput.setAttribute("aria-label", "Заметка к решению конфликта");
+        noteInput.placeholder = "Resolution note (optional)";
+        noteInput.setAttribute("aria-label", "Conflict resolution note");
 
         const btnGroup = document.createElement("div");
         btnGroup.className = "review-row-actions";
@@ -948,13 +949,13 @@ export class ReviewView {
         const resBtn = document.createElement("button");
         resBtn.type = "button";
         resBtn.className = "btn btn-primary btn-sm";
-        resBtn.textContent = "Одобрить";
+        resBtn.textContent = "Approve";
         resBtn.addEventListener("click", async () => {
           resBtn.disabled = true;
           disBtn.disabled = true;
           try {
             await resolveConflict(c.conflict_id, { note: noteInput.value.trim() || null });
-            this.onToast("Конфликт одобрен, изменение применено к L1", "ok");
+            this.onToast("Conflict approved, change applied to L1", "ok");
             await this.refreshActiveAfterMutation();
           } catch (err) {
             this.onToast(err.message, "error");
@@ -967,16 +968,16 @@ export class ReviewView {
         const disBtn = document.createElement("button");
         disBtn.type = "button";
         disBtn.className = "btn btn-ghost btn-sm";
-        disBtn.textContent = "Отклонить";
+        disBtn.textContent = "Dismiss";
         disBtn.addEventListener("click", async () => {
           const extra =
             c.conflict_type === "ambiguous_merge"
-              ? " Пара узлов будет записана в distinct_pairs, чтобы архивариус не предлагал их слияние повторно."
+              ? " This pair will be recorded in distinct_pairs so Archivist will not propose merging them again."
               : "";
           const ok = await confirmAction({
-            title: "Отклонить конфликт?",
-            message: `Предложенное изменение не будет применено.${extra}`,
-            confirmLabel: "Отклонить",
+            title: "Dismiss conflict?",
+            message: `The proposed change will not be applied.${extra}`,
+            confirmLabel: "Dismiss",
             destructive: false,
           });
           if (!ok) return;
@@ -984,7 +985,7 @@ export class ReviewView {
           disBtn.disabled = true;
           try {
             await dismissConflict(c.conflict_id, { note: noteInput.value.trim() || null });
-            this.onToast("Конфликт отклонён", "ok");
+            this.onToast("Conflict dismissed", "ok");
             await this.refreshActiveAfterMutation();
           } catch (err) {
             this.onToast(err.message, "error");
@@ -1017,7 +1018,7 @@ export class ReviewView {
       return true;
     } catch (err) {
       if (seq !== this._historySeq) return true;
-      this.onToast(`Не удалось загрузить историю: ${err.message}`, "error");
+      this.onToast(`Failed to load history: ${err.message}`, "error");
       return false;
     }
   }
@@ -1034,11 +1035,11 @@ export class ReviewView {
     const hasUncommitted = Boolean(data.has_uncommitted_diff);
     headMeta.classList.toggle("history-meta-warn", hasUncommitted);
     if (hasUncommitted) {
-      headMeta.textContent = "Есть несохранённые правки";
+      headMeta.textContent = "Unsaved edits";
     } else if (data.head_ref) {
-      headMeta.textContent = "Синхронизировано с версией графа L1";
+      headMeta.textContent = "Synced with L1 graph version";
     } else {
-      headMeta.textContent = "Версий L1 пока нет";
+      headMeta.textContent = "No L1 versions yet";
     }
     headMeta.title = data.head_ref ? `HEAD: ${data.head_ref}` : "";
 
@@ -1093,12 +1094,12 @@ export class ReviewView {
         if (r.is_pre_attach) {
           const note = document.createElement("span");
           note.className = "review-row-meta";
-          note.textContent = "до переноса";
+          note.textContent = "pre-restore";
           tdAct.append(note);
         } else if (!r.rollback_available) {
           const note = document.createElement("span");
           note.className = "review-row-meta";
-          note.textContent = "нет в Git";
+          note.textContent = "not in Git";
           tdAct.append(note);
         } else {
           const actWrap = document.createElement("div");
@@ -1132,8 +1133,8 @@ export class ReviewView {
             const rbBtn = document.createElement("button");
             rbBtn.type = "button";
             rbBtn.className = "table-link-btn table-link-danger";
-            rbBtn.textContent = isCurrentHead ? "Сбросить правки" : "Откатить";
-            rbBtn.title = `Откатить граф L1 к версии ${shortSha(targetRef)}`;
+            rbBtn.textContent = isCurrentHead ? "Reset edits" : "Rollback";
+            rbBtn.title = `Roll back L1 graph to version ${shortSha(targetRef)}`;
             rbBtn.addEventListener("click", () => {
               this._openRollbackPlanDialog(targetRef);
             });
@@ -1141,7 +1142,7 @@ export class ReviewView {
           } else if (!hasDiffBtn) {
             const curBadge = document.createElement("span");
             curBadge.className = "head-current-badge";
-            curBadge.textContent = "Текущая версия";
+            curBadge.textContent = "Current version";
             actWrap.append(curBadge);
           }
           tdAct.append(actWrap);
@@ -1195,13 +1196,13 @@ export class ReviewView {
         if (s.is_head && !hasUncommitted) {
           const curBadge = document.createElement("span");
           curBadge.className = "head-current-badge";
-          curBadge.textContent = "Текущая версия";
+          curBadge.textContent = "Current version";
           acts.append(curBadge);
         } else {
           const rbBtn = document.createElement("button");
           rbBtn.type = "button";
           rbBtn.className = "table-link-btn table-link-danger";
-          rbBtn.textContent = s.is_head ? "Сбросить правки" : "Откатить";
+          rbBtn.textContent = s.is_head ? "Reset edits" : "Rollback";
           rbBtn.addEventListener("click", () => {
             this._openRollbackPlanDialog(s.ref);
           });
@@ -1214,7 +1215,7 @@ export class ReviewView {
       if (snaps.length <= 1 && !hasUncommitted) {
         const noteLi = document.createElement("li");
         noteLi.className = "snapshot-empty-note";
-        noteLi.textContent = "Откатывать пока нечего — в истории только начальная версия графа L1.";
+        noteLi.textContent = "Nothing to roll back yet — only the initial L1 graph version exists.";
         snapsList.append(noteLi);
       }
     }
@@ -1264,7 +1265,7 @@ export class ReviewView {
       if (diffBtn) {
         diffBtn.classList.toggle("is-active", exactRunMatch);
         diffBtn.setAttribute("aria-pressed", String(exactRunMatch));
-        diffBtn.textContent = exactRunMatch ? "Открыт" : "Diff";
+        diffBtn.textContent = exactRunMatch ? "Viewing" : "Diff";
       }
     }
   }
@@ -1280,7 +1281,7 @@ export class ReviewView {
 
     if (data.to_ref === "WORKING") {
       rangeEl.classList.remove("mono-text");
-      rangeEl.textContent = "HEAD → текущие правки";
+      rangeEl.textContent = "HEAD → current edits";
       rangeEl.title = `${shortSha(data.from_ref)} → WORKING`;
     } else {
       rangeEl.classList.add("mono-text");
@@ -1293,7 +1294,7 @@ export class ReviewView {
     if (data.is_empty) {
       const p = document.createElement("p");
       p.className = "review-empty";
-      p.textContent = "Изменений L1 между выбранными снимками нет.";
+      p.textContent = "No L1 changes between the selected snapshots.";
       body.append(p);
       return;
     }
@@ -1331,8 +1332,8 @@ export class ReviewView {
       body.append(sec);
     };
 
-    addNodeGroup("Добавлены узлы", data.nodes_added);
-    addNodeGroup("Изменены узлы", data.nodes_updated, (u) => {
+    addNodeGroup("Nodes added", data.nodes_added);
+    addNodeGroup("Nodes updated", data.nodes_updated, (u) => {
       const changes = Array.isArray(u.changes) ? u.changes : [];
       if (changes.length > 0) {
         const list = document.createElement("ul");
@@ -1375,21 +1376,21 @@ export class ReviewView {
       }
       return null;
     });
-    addNodeGroup("Отправлены в архив", data.nodes_archived);
-    addNodeGroup("Поглощены слиянием", data.nodes_merged);
+    addNodeGroup("Archived", data.nodes_archived);
+    addNodeGroup("Merged", data.nodes_merged);
 
     const extraParts = [];
     if ((data.edges_changed || []).length > 0) {
-      extraParts.push(`Связей изменено: ${data.edges_changed.length}`);
+      extraParts.push(`Edges changed: ${data.edges_changed.length}`);
     }
     if ((data.triggers_added || []).length > 0) {
-      extraParts.push(`Триггеров добавлено: ${data.triggers_added.length}`);
+      extraParts.push(`Triggers added: ${data.triggers_added.length}`);
     }
     if ((data.conflicts_added || []).length > 0) {
-      extraParts.push(`Конфликтов добавлено: ${data.conflicts_added.length}`);
+      extraParts.push(`Conflicts added: ${data.conflicts_added.length}`);
     }
     if ((data.distinct_pairs_added || []).length > 0) {
-      extraParts.push(`Запретов слияния: ${data.distinct_pairs_added.length}`);
+      extraParts.push(`Distinct pairs: ${data.distinct_pairs_added.length}`);
     }
     if (extraParts.length > 0) {
       const p = document.createElement("p");
@@ -1410,20 +1411,20 @@ export class ReviewView {
     sum.className = "inline-details-summary";
     const sumTitle = document.createElement("span");
     sumTitle.className = "inline-details-title";
-    sumTitle.textContent = "Построчный diff (JSONL)";
+    sumTitle.textContent = "Line-by-line diff (JSONL)";
     sum.append(sumTitle);
 
     const detBody = document.createElement("div");
     detBody.className = "inline-details-body";
     const pre = document.createElement("pre");
     pre.className = "code-preview";
-    pre.textContent = data.raw_diff || "Раскройте для загрузки текстового diff…";
+    pre.textContent = data.raw_diff || "Expand to load text diff…";
     detBody.append(pre);
     det.append(sum, detBody);
 
     det.addEventListener("toggle", async () => {
       if (det.open && !localRawLoaded) {
-        pre.textContent = "Загрузка unified diff…";
+        pre.textContent = "Loading unified diff…";
         try {
           const fullDiff = await getDiff({
             fromRef: data.from_ref,
@@ -1433,10 +1434,10 @@ export class ReviewView {
           if (capturedDiffSeq !== this._diffSeq || !det.isConnected) return;
           localRawLoaded = true;
           this.diffRawLoaded = true;
-          pre.textContent = fullDiff.raw_diff || "(пусто)";
+          pre.textContent = fullDiff.raw_diff || "(empty)";
         } catch (err) {
           if (capturedDiffSeq !== this._diffSeq || !det.isConnected) return;
-          pre.textContent = `Ошибка загрузки: ${err.message}`;
+          pre.textContent = `Load error: ${err.message}`;
         }
       }
     });
@@ -1472,7 +1473,7 @@ export class ReviewView {
     const chk = document.getElementById("rollback-requeue-chk");
 
     this.pendingRollbackPlan = null;
-    summaryEl.textContent = "Расчёт плана отката…";
+    summaryEl.textContent = "Calculating rollback plan…";
     warnEl.hidden = true;
     warnEl.replaceChildren();
     execBtn.disabled = true;
@@ -1486,7 +1487,7 @@ export class ReviewView {
       const runsCount = (plan.sleep_run_ids_to_rollback || []).length;
       chk.disabled = runsCount === 0;
       chk.title =
-        runsCount === 0 ? "Нет откатываемых снов для возврата событий" : "";
+        runsCount === 0 ? "No rolled-back Sleep runs to requeue events from" : "";
 
       const dl = document.createElement("dl");
       dl.className = "verify-grid";
@@ -1500,25 +1501,25 @@ export class ReviewView {
         item.append(dt, dd);
         dl.append(item);
       };
-      addKv("Целевой снимок", shortSha(plan.target_sha));
-      addKv("Откатываемых снов", runsCount);
-      addKv("Событий → pending", plan.events_to_requeue_count);
+      addKv("Target snapshot", shortSha(plan.target_sha));
+      addKv("Sleep runs rolled back", runsCount);
+      addKv("Events → pending", plan.events_to_requeue_count);
       addKv(
-        "Ручные правки",
-        plan.has_manual_changes ? "будет чекпоинт" : "нет"
+        "Manual edits",
+        plan.has_manual_changes ? "checkpoint will be saved" : "none"
       );
 
       const ruleP = document.createElement("p");
       ruleP.className = "review-row-meta";
       ruleP.textContent =
-        ROLLBACK_RULE_LABELS[plan.matched_rule] || `Правило ${plan.matched_rule}`;
+        ROLLBACK_RULE_LABELS[plan.matched_rule] || `Rule ${plan.matched_rule}`;
 
       summaryEl.replaceChildren(ruleP, dl);
 
       const warnings = Array.isArray(plan.warnings) ? plan.warnings : [];
       if (plan.has_manual_changes) {
         warnings.unshift(
-          "Текущие несохранённые ручные правки L1 будут автоматически сохранены в\u00A0отдельный коммит manual-checkpoint-before-rollback."
+          "Current unsaved manual L1 edits will be saved automatically into a separate commit: manual-checkpoint-before-rollback."
         );
       }
       if (warnings.length > 0) {
@@ -1534,7 +1535,7 @@ export class ReviewView {
     } catch (err) {
       if (seq !== this._planSeq || !dialog.open || this._rollbackExecuting) return;
       this.pendingRollbackPlan = null;
-      summaryEl.textContent = `Не удалось построить план отката: ${err.message}`;
+      summaryEl.textContent = `Failed to build rollback plan: ${err.message}`;
       execBtn.disabled = true;
     }
   }
@@ -1565,7 +1566,7 @@ export class ReviewView {
       this.diffFrom = null;
       this.diffTo = null;
       this.onToast(
-        `Откат выполнен (${shortSha(res.rollback_commit_ref)}): возвращено событий ${res.requeued_events_count}`,
+        `Rollback complete (${shortSha(res.rollback_commit_ref)}): ${res.requeued_events_count} events requeued`,
         "ok"
       );
       await this.refreshActiveAfterMutation();

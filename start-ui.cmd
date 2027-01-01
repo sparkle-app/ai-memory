@@ -18,7 +18,7 @@ if not "%~1"=="" set "DATA_DIR=%~f1"
 
 cd /d "%REPO_DIR%"
 if errorlevel 1 (
-  echo [ai-memory] Не удалось перейти в каталог репозитория: "%REPO_DIR%"
+  echo [ai-memory] Failed to switch to repository directory: "%REPO_DIR%"
   pause
   exit /b 1
 )
@@ -34,8 +34,8 @@ if not errorlevel 1 goto :open_ui
 
 rem --- 2. Проверяем наличие виртуального окружения ---
 if not exist "%AI_MEM_EXE%" (
-  echo [ai-memory] Не найден исполняемый файл: "%AI_MEM_EXE%"
-  echo Создайте окружение .venv и установите пакет: pip install -e ".[dev]"
+  echo [ai-memory] Executable not found: "%AI_MEM_EXE%"
+  echo Create the .venv environment and install the package: pip install -e ".[dev]"
   pause
   exit /b 1
 )
@@ -43,12 +43,12 @@ if not exist "%AI_MEM_EXE%" (
 rem --- 3. Мягкий запуск локального сервера LM Studio (если lms есть в PATH) ---
 where lms >nul 2>nul
 if not errorlevel 1 (
-  echo [ai-memory] Проверка локального сервера LM Studio ^(lms^)...
+  echo [ai-memory] Checking local LM Studio server ^(lms^)...
   call lms server start >nul 2>nul
 )
 
 rem --- 4. Запускаем сервер в свёрнутом окне без автооткрытия второй вкладки ---
-echo [ai-memory] Запуск локального сервера UI ^(%UI_URL%^) для профиля "%DATA_DIR%"...
+echo [ai-memory] Starting local UI server ^(%UI_URL%^) for profile "%DATA_DIR%"...
 start "ai-memory UI" /min "%AI_MEM_EXE%" ui --data-dir "%DATA_DIR%" --host %UI_HOST% --port %UI_PORT% --no-browser
 
 rem --- 5. Ждём готовности /api/v1/status ---
@@ -59,8 +59,8 @@ if not errorlevel 1 goto :open_ui
 set /a "ELAPSED+=1"
 if %ELAPSED% GEQ %STARTUP_TIMEOUT_SEC% (
   echo.
-  echo [ai-memory] Ошибка: сервер не ответил по адресу %STATUS_URL% за %STARTUP_TIMEOUT_SEC% с.
-  echo Проверьте свёрнутое окно "ai-memory UI" на панели задач ^(возможно, порт %UI_PORT% занят^).
+  echo [ai-memory] Error: server did not respond at %STATUS_URL% within %STARTUP_TIMEOUT_SEC%s.
+  echo Check the minimized "ai-memory UI" window on the taskbar ^(port %UI_PORT% may be in use^).
   echo.
   pause
   exit /b 1

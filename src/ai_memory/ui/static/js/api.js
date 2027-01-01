@@ -52,7 +52,7 @@ export async function apiRequest(method, path, body = undefined, { signal } = {}
     const code = payload && payload.code ? payload.code : `http_${response.status}`;
     const msg =
       (payload && payload.message) ||
-      `Запрос завершился с ошибкой HTTP ${response.status}`;
+      `Request failed with HTTP ${response.status}`;
     const details = (payload && payload.details) || {};
     throw new ApiError(response.status, code, msg, details);
   }
@@ -145,7 +145,7 @@ export function apiUploadBinary(
         const code = (payload && payload.code) || `http_${xhr.status}`;
         const msg =
           (payload && payload.message) ||
-          `Запрос завершился с ошибкой HTTP ${xhr.status}`;
+          `Request failed with HTTP ${xhr.status}`;
         const details = (payload && payload.details) || {};
         reject(new ApiError(xhr.status, code, msg, details));
         return;
@@ -155,7 +155,7 @@ export function apiUploadBinary(
 
     xhr.addEventListener("error", () => {
       cleanup();
-      reject(new ApiError(0, "network_error", "Сетевая ошибка при передаче файла"));
+      reject(new ApiError(0, "network_error", "Network error while uploading file"));
     });
 
     xhr.addEventListener("abort", () => {
@@ -187,7 +187,7 @@ export async function downloadProfileExport({ bundle = false } = {}) {
     const code = (payload && payload.code) || `http_${response.status}`;
     const msg =
       (payload && payload.message) ||
-      `Не удалось скачать бэкап (HTTP ${response.status})`;
+      `Failed to download backup (HTTP ${response.status})`;
     const details = (payload && payload.details) || {};
     throw new ApiError(response.status, code, msg, details);
   }

@@ -1,27 +1,27 @@
 # ai-memory
 
-Локальная активная графовая память (`L0` / `L1` / `L2`) для локальных ИИ-агентов поверх Python `3.12+`, встроенного SQLite (`WAL`, `FTS5`, `JSON1`), локального `git` и OpenAI-совместимого API (LM Studio).
+Local active graph memory (`L0` / `L1` / `L2`) for local AI agents built on Python `3.12+`, embedded SQLite (`WAL`, `FTS5`, `JSON1`), local `git`, and an OpenAI-compatible API (LM Studio).
 
-Подробная спецификация архитектуры: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md). План реализации MVP: [`docs/ROADMAP_MVP.md`](docs/ROADMAP_MVP.md).
-
----
-
-## Ключевые свойства MVP
-
-- **Три слоя памяти:**
-  - `L2` — неизменяемый append-only журнал событий (`events` + лемматизированный `events_fts` с триггерами запрета `DELETE`/`UPDATE` полезной нагрузки).
-  - `L1` — активный граф знаний (`nodes`, `node_sources`, `triggers`, `edges`, `distinct_pairs`, `node_activations`, `conflicts`) с версионированием в локальном Git (`snapshots/*.jsonl`) и неразрушающим откатом `rollback`.
-  - `L0` — управляемые пользователем закреплённые правила/факты (`l0_status = 'pinned'`), всегда подаваемые целиком на уровне `N1` без автоматического сжатия и без права перезаписи во сне.
-- **Кольцо доверия (`U > T > A`) и детерминированный `Tier2Validator`:** модель не может тихо переписать пользовательский факт (`U`) или отклонённый вариант (`rejected_option`) выводом ассистента (`A`) — такие попытки маршрутизируются в `conflicts` с карантином черновиков.
-- **Онлайн-контур с сохранением Prefix/KV-cache:** статический префикс `[System + L0]` → чистая растущая история (`max_history_tokens = 64000`) → динамический хвост (`<recalled_memory>` + read-only `<recent_unconsolidated_events>` + `<user_message>`), `Zero-Inject Gate`, волны активации и единственный инструмент `expand_node(node_id)`.
-- **Офлайн-консолидация (`SleepPipeline`, Phase 0–4):** изолированные фазы со строгими плоскими JSON Schema (без `oneOf` и без `tools`), двухканальная дедупликация, звездообразное сжатие `N1 → {N2, beacon}`, событийное забывание Модели 3 (ACT-R с `cluster_retention_floor = 15`) и 2-фазный crash-safe коммит в SQLite + Git.
-- **Минимальные зависимости:** только pure Python (`pymorphy3`, `simplemma`, `httpx`; dev: `pytest`), без векторных БД и `/v1/embeddings`.
+Detailed architecture specification: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) *(in Russian)*. MVP implementation plan: [`docs/ROADMAP_MVP.md`](docs/ROADMAP_MVP.md) *(in Russian)*.
 
 ---
 
-## Установка
+## Core MVP Capabilities
 
-Требования: **Python `>= 3.12`**, установленный локальный **`git`**.
+- **Three memory layers:**
+  - `L2` — immutable append-only event log (`events` + lemmatized `events_fts` with triggers blocking payload `DELETE`/`UPDATE`).
+  - `L1` — active knowledge graph (`nodes`, `node_sources`, `triggers`, `edges`, `distinct_pairs`, `node_activations`, `conflicts`) versioned in local Git (`snapshots/*.jsonl`) with non-destructive `rollback`.
+  - `L0` — user-managed pinned rules/facts (`l0_status = 'pinned'`), always injected verbatim at level `N1` without auto-compression or overwrite during Sleep.
+- **Trust Ring (`U > T > A`) & deterministic `Tier2Validator`:** the model cannot silently overwrite a user fact (`U`) or a `rejected_option` with assistant output (`A`) — such attempts are routed to `conflicts` with draft quarantine.
+- **Prefix/KV-cache-friendly online turn:** static prefix `[System + L0]` → growing clean history (`max_history_tokens = 64000`) → dynamic tail (`<recalled_memory>` + read-only `<recent_unconsolidated_events>` + `<user_message>`), `Zero-Inject Gate`, activation waves, and a single `expand_node(node_id)` tool.
+- **Offline Sleep (`SleepPipeline`, Phase 0–4):** isolated phases using strict flat JSON Schemas (no `oneOf`, no `tools`), two-channel deduplication, star-shaped compression `N1 → {N2, Beacon}`, Model 3 event-based forgetting (`ACT-R` with `cluster_retention_floor = 15`), and a two-phase crash-safe SQLite + Git commit.
+- **Minimal dependencies:** pure Python only (`pymorphy3`, `simplemma`, `httpx`; dev: `pytest`) — no vector databases or `/v1/embeddings`.
+
+---
+
+## Installation
+
+Requirements: **Python `>= 3.12`**, local **`git`** installed.
 
 ```bash
 python -m venv .venv
@@ -33,7 +33,7 @@ python -m venv .venv
 pip install -e ".[dev]"
 ```
 
-Проверка установки:
+Verify installation:
 
 ```bash
 ai-memory --help
@@ -43,9 +43,9 @@ ai-memory bench --mode deterministic
 
 ---
 
-## Подключение локального LM Studio
+## Connecting Local LM Studio
 
-Создайте локальный конфиг, например `ai-memory.toml` (храните его вне Git, если используете собственный токен):
+Create a local config file, e.g., `ai-memory.toml` (keep it out of Git if using a custom token):
 
 ```toml
 data_dir = "./my_profile"
@@ -69,103 +69,103 @@ read_timeout_sec = 360.0
 structured_mode = "json_schema"
 ```
 
-Рекомендации по настройке LM Studio для thinking-моделей (`Qwen4-35B-A3B` и аналоги):
-- **Base URL:** используйте `http://127.0.0.1:<port>/v1` (избегает задержек резолва IPv6 `localhost` на Windows).
-- **Context Length (`n_ctx`):** от `16384` и выше (`24586+` комфортно для длинных диалогов и батчей сна).
-- **Thinking / Reasoning Budget:** оставьте `reasoning_effort` не заданным в конфиге, если бюджет рассуждений задан на сервере LM Studio; поле `max_tokens` по умолчанию не ограничивается (`None`), чтобы не обрезать JSON после `<think>` (при отключённом *Limit Response Length* в LM Studio можно задать защитный предел вроде `max_tokens = 6144` в `ai-memory.toml`, чтобы редкий цикл повторов при `temperature = 0.0` не висел до таймаута).
-- **Таймаут (`read_timeout_sec`):** при частичном GPU-оффлоаде и включённом thinking ставьте `180–360` сек.
-- **Серверы без `json_schema` `strict: true`:** переключите `structured_mode = "json_object_fallback"` (адаптер автоматически вшивает схему в system-промпт и деградирует с `json_object` на `text` при HTTP 400 от LM Studio).
+LM Studio recommendations for thinking models (`Qwen4-35B-A3B` and similar):
+- **Base URL:** use `http://127.0.0.1:<port>/v1` (avoids Windows IPv6 `localhost` resolution delays).
+- **Context Length (`n_ctx`):** `16384` or higher (`24576+` is comfortable for long dialogues and Sleep batches).
+- **Thinking / Reasoning Budget:** leave `reasoning_effort` unset in the config when reasoning budget is managed on the LM Studio server; `max_tokens` is uncapped (`None`) by default so JSON after `<think>` is not truncated (if *Limit Response Length* is disabled in LM Studio, you may set a safety cap such as `max_tokens = 6144` in `ai-memory.toml` to prevent rare `temperature = 0.0` repetition loops from hanging until timeout).
+- **Timeout (`read_timeout_sec`):** use `180–360` sec with partial GPU offload and thinking enabled.
+- **Servers without `json_schema` `strict: true`:** switch to `structured_mode = "json_object_fallback"` (the adapter injects the schema into the system prompt and falls back from `json_object` to `text` on HTTP 400 from LM Studio).
 
 ---
 
-## Справочник 15 команд CLI (`ai-memory`)
+## CLI Reference — 15 Commands (`ai-memory`)
 
-Общие флаги для всех команд (можно указывать до или после подкоманды):
-`--data-dir <dir>` (или переменная окружения `AI_MEMORY_DATA_DIR`), `--config <path.toml|json>`, `--json`.
+Global flags for all commands (may be placed before or after the subcommand):
+`--data-dir <dir>` (or environment variable `AI_MEMORY_DATA_DIR`), `--config <path.toml|json>`, `--json`.
 
-| Команда | Назначение и основные флаги |
+| Command | Purpose & Key Flags |
 | --- | --- |
-| `ui` | Локальный Web UI поверх стандартной библиотеки Python (`--host 127.0.0.1`, `--port 8765`, `--no-browser`, `--config`, `--data-dir`, `--benchmarks-dir`). |
-| `init` | Идемпотентная инициализация профиля (`memory.db`, `profile.json`, `snapshots/`). |
-| `chat` | Интерактивный REPL (`/sleep`, `/trace`, `/status`, `/exit`) или одиночный ход (`--message`, `--session`, `--trace`, `--no-memory`, `--projection`). |
-| `sleep` | Офлайн-консолидация (`--max-batches N`, `--force-forgetting` / `--maintenance`, `--recompress compact_k3\|default_k3\|detailed_k3`, `--dry-run`). |
-| `diff` | Структурированный diff L1 (`[from_ref] [to_ref\|WORKING] [--raw]`). |
-| `history` | История `sleep_runs` с проверкой доступности коммитов в локальном Git (`--limit N`). |
-| `rollback` | Неразрушающий откат L1 с ленивым `manual-checkpoint-before-rollback` (`<ref> [--no-requeue] [--yes]`). |
-| `import` | Идемпотентный импорт `.md` / Google Docs / `simple_json` / `chatgpt_json` (`<file> [--format auto\|md\|simple_json\|chatgpt_json] [--dry-run] [--no-sleep] [--seq-mode turns\|session] [--speaker-map NAME=ROLE]`). |
-| `l0` | Управление закреплённым `L0`: `list`, `candidates`, `pin <id> [--reason]`, `unpin <id> [--dismiss]`, `dismiss <id>`. |
-| `conflicts` | Разбор конфликтов Кольца доверия и слияний: `list [--status open\|resolved\|dismissed\|all]`, `show <id>`, `resolve <id> [--note]`, `dismiss <id> [--note]`. |
-| `node` | Инспекция и управление узлом: `show <id>`, `restore <id>`, `protect <id> --on\|--off`. |
-| `config` | Динамические рантайм-настройки в `kv_state`: `show`, `set <key> <value>` (`max_history_tokens`, `max_l0_tokens`, `total_dynamic_token_budget`, `max_pending_fallback_tokens`, `projection_mode`, `compression_profile`). |
-| `profile` | Портативность профилей: `export <dest> [--overwrite] [--bundle]`, `attach <src> --data-dir <dir> [--force]`, `verify`. |
-| `bench` | Прогон 15 приёмочных сценариев `S01–S15`: `--mode deterministic\|live`, `--scenario S01,S15`, `--report <file.json>`, плюс переопределения `--base-url`, `--model`, `--read-timeout`, `--structured-mode`. |
-| `eval` | Изолированный личный replay-бенчмарк качества памяти (`list`, `cut`, `build-checkpoints`, `run`, `compare`; `--benchmarks-dir`, `--profile realistic_post_sleep\|memory_only\|blind_spot_pending\|all`, `--mode retrieval_only\|retrieval_and_solver`, `--checkpoint-fp`). |
+| `ui` | Local Web UI powered by Python stdlib (`--host 127.0.0.1`, `--port 8765`, `--no-browser`, `--config`, `--data-dir`, `--benchmarks-dir`). |
+| `init` | Idempotent profile initialization (`memory.db`, `profile.json`, `snapshots/`). |
+| `chat` | Interactive REPL (`/sleep`, `/trace`, `/status`, `/exit`) or single turn (`--message`, `--session`, `--trace`, `--no-memory`, `--projection`). |
+| `sleep` | Offline Sleep (`--max-batches N`, `--force-forgetting` / `--maintenance`, `--recompress compact_k3\|default_k3\|detailed_k3`, `--dry-run`). |
+| `diff` | Structured `L1` diff (`[from_ref] [to_ref\|WORKING] [--raw]`). |
+| `history` | `sleep_runs` history with local Git commit availability checks (`--limit N`). |
+| `rollback` | Non-destructive `L1` rollback with lazy `manual-checkpoint-before-rollback` (`<ref> [--no-requeue] [--yes]`). |
+| `import` | Idempotent import of `.md` / Google Docs / `simple_json` / `chatgpt_json` (`<file> [--format auto\|md\|simple_json\|chatgpt_json] [--dry-run] [--no-sleep] [--seq-mode turns\|session] [--speaker-map NAME=ROLE]`). |
+| `l0` | Manage pinned `L0` facts: `list`, `candidates`, `pin <id> [--reason]`, `unpin <id> [--dismiss]`, `dismiss <id>`. |
+| `conflicts` | Review Trust Ring and merge conflicts: `list [--status open\|resolved\|dismissed\|all]`, `show <id>`, `resolve <id> [--note]`, `dismiss <id> [--note]`. |
+| `node` | Inspect and manage a node: `show <id>`, `restore <id>`, `protect <id> --on\|--off`. |
+| `config` | Live runtime settings in `kv_state`: `show`, `set <key> <value>` (`max_history_tokens`, `max_l0_tokens`, `total_dynamic_token_budget`, `max_pending_fallback_tokens`, `projection_mode`, `compression_profile`). |
+| `profile` | Profile portability: `export <dest> [--overwrite] [--bundle]`, `attach <src> --data-dir <dir> [--force]`, `verify`. |
+| `bench` | Run 15 acceptance scenarios `S01–S15`: `--mode deterministic\|live`, `--scenario S01,S15`, `--report <file.json>`, plus overrides `--base-url`, `--model`, `--read-timeout`, `--structured-mode`. |
+| `eval` | Isolated local replay benchmark for memory quality (`list`, `cut`, `build-checkpoints`, `run`, `compare`; `--benchmarks-dir`, `--profile realistic_post_sleep\|memory_only\|blind_spot_pending\|all`, `--mode retrieval_only\|retrieval_and_solver`, `--checkpoint-fp`). |
 
 ---
 
-## Локальный Web UI (`ai-memory ui`) и безопасность
+## Local Web UI (`ai-memory ui`) & Security
 
-Локальный веб-интерфейс работает поверх встроенного Python `ThreadingHTTPServer` без `node_modules`, сборщиков и новых runtime-зависимостей (подробнее: [`docs/ui-roadmap.md`](docs/ui-roadmap.md)).
+The local web interface runs on Python's built-in `ThreadingHTTPServer` with zero `node_modules`, bundlers, or extra runtime dependencies (details: [`docs/ui-roadmap.md`](docs/ui-roadmap.md) *(in Russian)*).
 
-### Запуск
+### Launch
 
 ```bash
-# С профилем и конфигом <data_dir>/ai-memory.toml по умолчанию:
+# Default profile and config at <data_dir>/ai-memory.toml:
 ai-memory ui --data-dir ./my_profile
 
-# Или с явным конфигом и без автооткрытия браузера:
+# Or with an explicit config file and without auto-opening a browser:
 ai-memory ui --config ./ai-memory.toml --port 8765 --no-browser
 ```
 
-**Запуск в один клик на Windows:**
-- Запустите [`start-ui.cmd`](start-ui.cmd) (профиль по умолчанию `%LOCALAPPDATA%\ai-memory\my_profile` — вне репозитория и облачных папок синхронизации, порт `8765`; можно передать путь к другой папке профиля первым аргументом). Скрипт проверяет `HEAD /api/v1/status`, при необходимости мягко запускает `lms server start` (если `lms` в `PATH`), поднимает `ai-memory ui` в свёрнутом окне на панели задач, определяет дефолтный браузер Windows по `UserChoice` (Chrome → Edge → системный URL) и открывает интерфейс в отдельном изолированном окне (`--user-data-dir=%LOCALAPPDATA%\ai-memory\browser-profile\<chrome|edge> --no-first-run --no-default-browser-check --disable-extensions --app=...`), отрезая сторонние расширения браузера от DOM памяти.
-- Для создания ярлыка `ai-memory.lnk` на Рабочем столе (и опционально в меню «Пуск» с флагом `-StartMenu`) выполните [`scripts/create-shortcut.ps1`](scripts/create-shortcut.ps1).
+**One-click Windows launch:**
+- Run [`start-ui.cmd`](start-ui.cmd) (default profile `%LOCALAPPDATA%\ai-memory\my_profile` — outside the repository and cloud sync folders, port `8765`; pass another profile directory as the first argument to override). The script checks `HEAD /api/v1/status`, gently starts `lms server start` if `lms` is in `PATH`, launches `ai-memory ui` minimized on the taskbar, detects the default Windows browser via `UserChoice` (Chrome → Edge → system URL fallback), and opens the UI in a dedicated isolated window (`--user-data-dir=%LOCALAPPDATA%\ai-memory\browser-profile\<chrome|edge> --no-first-run --no-default-browser-check --disable-extensions --app=...`), keeping third-party browser extensions isolated from the memory DOM.
+- To create a desktop shortcut `ai-memory.lnk` (and optionally a Start Menu entry via `-StartMenu`), run [`scripts/create-shortcut.ps1`](scripts/create-shortcut.ps1).
 
-В интерфейсе доступны 5 разделов с единой системой структурированных `?`-поповеров (*Что это · Как работает · На что влияет*) и мини-визуализациями:
-1. **Чат** — сайдбар сессий, лента диалога, верхняя полоса контекста (`Окно чата % (X / Y ток.)`, мягкий порог `L0`, `Ждут сна`), меню «Дополнительно» для режимов проекции (`gradient`, `n1_only`, `n2_only`, `beacons_only`) и флага «Без памяти», фоновый «Сон памяти» с `<progress>` и кооперативной остановкой между батчами, раскрываемый инспектор `TurnTrace`.
-2. **Ревизия** — управление закреплёнными фактами `L0` и кандидатами (с мягким порогом без автосжатия), поиск и фильтрация узлов `L1` (включая архив), универсальная карточка узла (`node_drawer` с байесовской силой связей, мостиками и шкалой `ACT-R`), разбор конфликтов Кольца доверия и слияний (`resolve` / `dismiss`), «История снов памяти», структурированный/сырой `diff` и двухшаговый неразрушающий `rollback` версий графа `L1` (`plan` → `execute` с автоматическим `manual-checkpoint-before-rollback`).
-3. **Импорт и бэкапы** — потоковый импорт `.md` / Google Docs / `.json` с обязательным read-only предпросмотром (`dry-run`), проверкой целостности (`verify`), скачиванием `.db` / `.zip` и восстановлением (`attach --force`).
-4. **Бенчмарк** — изолированный личный replay-бенчмарк поверх `%LOCALAPPDATA%\ai-memory\benchmarks` (или `--benchmarks-dir`), строго отделённый от рабочего профиля `my_profile` и Git-репозитория: A/B сравнение версий `База → Текущий`, единая полоса KPI (`Composite`, `Pass@Prompt`, `Покрытие фактов`, `Signal / Noise`, `Без ложных вбросов`) с надстрочными дельтами модулей (`¹ +expand_node`, `² Ответ Solver`), 4 фиксированные базовые + опциональная Solver серии на графиках «Тренд версий» и «1D-кривая» (`runs/` и `sweeps/`), фоновый запуск `0 LLM` / `+Solver` / сборки чекпоинтов с кооперативной отменой, инспектор кейса с визуальной шкалой `Zero-Inject Gate` и read-only просмотром узлов напрямую из SQLite-чекпоинта.
-5. **Настройки** — 4 логические секции без дублей (подключение `Solver`/`Archivist` с проверкой `GET /v1/models`, окно чата и бюджеты памяти с живой SVG-полосой, параметры ретривера и `Zero-Inject Gate`, параметры сна памяти, сжатия и забывания `ACT-R`) и единая кнопка «Сохранить настройки», атомарно обновляющая `ai-memory.toml` и живые лимиты в `memory.db` (`kv_state`).
+The interface provides 5 tabs with structured `?` help popovers (*What it is · How it works · Impact*) and inline mini-visualizations:
+1. **Chat** — session sidebar, message feed, top context bar (`Chat window % (X / Y tok)`, soft `L0` budget, `Pending Sleep`), an "Options" menu for projection modes (`gradient`, `n1_only`, `n2_only`, `beacons_only`) and "No memory", background Sleep with `<progress>` and cooperative stop between batches, and an expandable `TurnTrace` inspector.
+2. **Review** — manage pinned `L0` facts and candidates (soft threshold without auto-compression), search and filter `L1` nodes (including archive), unified node inspector (`node_drawer` with Bayesian edge weights, bridges, and `ACT-R` strength bar), Trust Ring and merge conflict resolution (`resolve` / `dismiss`), Sleep history, structured/raw `diff`, and two-step non-destructive `L1` `rollback` (`plan` → `execute` with automatic `manual-checkpoint-before-rollback`).
+3. **Import & Backups** — streaming `.md` / Google Docs / `.json` import with mandatory read-only preview (`dry-run`), integrity check (`verify`), `.db` / `.zip` export, and restore (`attach --force`).
+4. **Benchmark** — isolated personal replay benchmark over `%LOCALAPPDATA%\ai-memory\benchmarks` (or `--benchmarks-dir`), strictly separated from `my_profile` and Git: A/B version comparison (`Baseline → Current`), unified KPI strip (`Composite`, `Pass@Prompt`, `Fact Coverage`, `Signal / Noise`, `Clean TN`) with superscript module deltas (`¹ +expand_node`, `² Solver Answer`), 4 fixed base series + optional Solver series across Version Trend and 1D Sweep charts (`runs/` and `sweeps/`), background `0 LLM` / `+Solver` / checkpoint builds with cooperative cancel, and a case inspector with a visual `Zero-Inject Gate` bar and read-only node drawer directly over SQLite checkpoints.
+5. **Settings** — 4 non-overlapping sections (`Solver`/`Archivist` connection with `GET /v1/models` probe, chat window and memory budgets with live `n_ctx` breakdown bar, retrieval & `Zero-Inject Gate` controls, and Sleep / compression / `ACT-R` forgetting controls) with a single Save action that atomically updates `ai-memory.toml` and live `memory.db` (`kv_state`) limits.
 
-### Модель безопасности локального сервера
+### Local Server Security Model
 
-- **Только loopback:** сервер принимает только `127.0.0.1`, `localhost` или `::1` — попытка привязки к внешнему интерфейсу (`0.0.0.0`) отклоняется на старте.
-- **Защита от DNS rebinding и CSRF:** строгий allowlist заголовка `Host`, отсутствие CORS, случайный 256-бит токен процесса `X-AI-Memory-Token` и проверка `Origin` / `Sec-Fetch-Site` на всех мутирующих запросах (`POST`/`PUT`/`PATCH`/`DELETE`), строгий `Content-Security-Policy` без inline-скриптов/стилей.
-- **Гигиена секретов и приватности:** `api_key` никогда не отдаётся в `GET /api/v1/config` в открытом виде, не отправляется на изменённый `base_url` при проверке подключения и редактируется в текстах ошибок фоновых задач. По умолчанию используется локальный LM Studio; при указании внешнего `https://` интерфейс явно предупреждает о передаче данных диалогов за пределы устройства.
-- **Изоляция хранения и браузера:** рабочий профиль рекомендуется хранить вне репозитория и папок облачной синхронизации (например, в `%LOCALAPPDATA%\ai-memory\my_profile`, как делает `start-ui.cmd` по умолчанию); `ai-memory.toml` и `ai-memory.toml.bak` никогда не включаются в `.zip`-бэкап (`profile export --bundle`) и не затираются при восстановлении (`profile attach --force`). Смена `data_dir` через Web API заблокирована (только через `--data-dir` / `--config` при запуске). Для защиты от сторонних расширений браузера `start-ui.cmd` запускает Edge/Chrome в выделенном профиле с `--disable-extensions`.
+- **Loopback only:** the server binds strictly to `127.0.0.1`, `localhost`, or `::1` — attempting to bind to an external interface (`0.0.0.0`) fails on startup.
+- **DNS rebinding & CSRF protection:** strict `Host` allowlist, no CORS, random 256-bit per-process `X-AI-Memory-Token`, `Origin` / `Sec-Fetch-Site` validation on all mutating requests (`POST`/`PUT`/`PATCH`/`DELETE`), and strict `Content-Security-Policy` with no inline scripts or styles.
+- **Secret & privacy hygiene:** `api_key` is never returned in plaintext by `GET /api/v1/config`, is not forwarded to a modified `base_url` during probe checks, and is redacted from background job error messages. Local LM Studio is the default; entering an external `https://` endpoint displays an explicit warning that dialogue data will leave the device.
+- **Storage & browser isolation:** keep your working profile outside Git repositories and cloud-synced directories (e.g., `%LOCALAPPDATA%\ai-memory\my_profile`, used by `start-ui.cmd` by default); `ai-memory.toml` and `ai-memory.toml.bak` are never included in `.zip` backups (`profile export --bundle`) and are never overwritten by restore (`profile attach --force`). Changing `data_dir` via the Web API is blocked (only via `--data-dir` / `--config` at startup). To isolate from browser extensions, `start-ui.cmd` launches Chrome/Edge with a dedicated profile and `--disable-extensions`.
 
 ---
 
-## Быстрый старт и бенчмарк
+## Quick Start & Benchmark
 
 ```bash
-# 1. Инициализация нового профиля
+# 1. Initialize a new profile
 ai-memory init --data-dir ./demo_profile
 
-# 2. Одиночный ход диалога и офлайн-сон
-ai-memory chat --config ai-memory.toml --message "Зафиксируй: проект использует SQLite WAL." --trace
+# 2. Run a single chat turn and offline Sleep
+ai-memory chat --config ai-memory.toml --message "Remember: this project uses SQLite WAL." --trace
 ai-memory sleep --config ai-memory.toml
 
-# 3. Просмотр изменений и истории
+# 3. Inspect graph changes and Sleep history
 ai-memory diff --data-dir ./demo_profile
 ai-memory history --data-dir ./demo_profile
 
-# 4. Запуск приёмочного стенда (S01–S15)
+# 4. Run acceptance suite (S01–S15)
 ai-memory bench --mode deterministic
 ai-memory bench --mode live --base-url http://127.0.0.1:1235/v1 --model qwen/qwen4-35b-a3b --read-timeout 360 --report bench_live.json
 ```
 
-### Тестирование
+### Testing
 
 ```bash
-# Полный набор юнит-, интеграционных и приёмочных тестов (deterministic)
+# Full unit, integration, and acceptance suite (deterministic)
 pytest -v
 ```
 
 ---
 
-## Лицензия и сторонние данные
+## License & Third-Party Data
 
-- Исходный код `ai-memory` распространяется под лицензией **MIT** ([`LICENSE`](LICENSE)).
-- Встроенный компактный частотный словарь лемм `src/ai_memory/nlp/data/ru_en_zipf.zlib` (~108 КБ, используется для непрерывной оценки информативности токенов без дополнительных runtime-зависимостей) является производным набором данных от `HermitDave/FrequencyWords` (`ru_50k` / `en_50k`, OpenSubtitles 2018) и распространяется отдельно под лицензией **CC BY-SA 4.0** — подробности и воспроизводимый генератор (`scripts/build_ru_en_zipf.py`) указаны в [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
+- `ai-memory` source code is licensed under the **MIT License** ([`LICENSE`](LICENSE)).
+- The embedded compact lemma frequency table `src/ai_memory/nlp/data/ru_en_zipf.zlib` (~108 KB, used for continuous token Information Content scoring with zero extra runtime dependencies) is derived from `HermitDave/FrequencyWords` (`ru_50k` / `en_50k`, OpenSubtitles 2018) and distributed separately under **CC BY-SA 4.0** — details and the reproducible generator (`scripts/build_ru_en_zipf.py`) are documented in [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).

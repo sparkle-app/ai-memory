@@ -16,75 +16,76 @@ import { createHelpBtn, createHelpTerm } from "./help_popover.js";
 const SVG_NS = "http://www.w3.org/2000/svg";
 
 const TIER_LABELS = {
-  U: "Пользователь",
-  T: "Инструмент",
-  A: "Гипотеза",
+  U: "User",
+  T: "Tool",
+  A: "Hypothesis",
 };
 
 const TIER_TITLES = {
-  U: "Ранг доверия U — подтверждено пользователем",
-  T: "Ранг доверия T — проверенный источник или инструмент",
-  A: "Ранг доверия A — вывод ассистента",
+  U: "Trust tier U — confirmed by user",
+  T: "Trust tier T — verified source or tool",
+  A: "Trust tier A — assistant inference",
 };
 
 const REL_TYPE_LABELS = {
-  depends_on: "зависит от",
-  part_of: "часть",
-  caused_by: "причина",
-  supersedes: "замещает",
-  contradicts: "противоречит",
-  rejected_alternative: "альтернатива",
-  relates_to: "связан с",
+  depends_on: "depends on",
+  part_of: "part of",
+  caused_by: "caused by",
+  supersedes: "supersedes",
+  contradicts: "contradicts",
+  rejected_alternative: "alternative",
+  relates_to: "relates to",
 };
 
 const NODE_TYPE_LABELS = {
-  entity: "Сущность",
-  fact: "Факт",
-  decision: "Решение",
-  preference: "Предпочтение",
-  rejected_option: "Отклонённый вариант",
-  procedure: "Процедура",
+  entity: "Entity",
+  fact: "Fact",
+  decision: "Decision",
+  preference: "Preference",
+  rejected_option: "Rejected option",
+  procedure: "Procedure",
 };
 
 const STATUS_LABELS = {
-  active: "активен",
-  archived: "в архиве",
-  merged: "слит",
-  reconsidered: "пересмотрен",
+  active: "active",
+  archived: "archived",
+  merged: "merged",
+  reconsidered: "reconsidered",
 };
 
 const L0_LABELS = {
-  none: "обычный",
-  candidate: "кандидат L0",
-  pinned: "закреплён в L0",
-  dismissed: "L0 отклонён",
+  none: "regular",
+  candidate: "L0 candidate",
+  pinned: "pinned to L0",
+  dismissed: "L0 dismissed",
 };
 
 const ACT_KIND_LABELS = {
-  expand_node: "Раскрыт моделью (expand_node)",
-  used_in_answer: "Использован в ответе",
-  sleep_created: "Создан во сне памяти",
-  user_pinned: "Закреплён пользователем",
-  manual_restore: "Восстановлен вручную",
+  expand_node: "Expanded by model (expand_node)",
+  used_in_answer: "Used in answer",
+  sleep_created: "Created during Sleep",
+  user_pinned: "Pinned by user",
+  manual_restore: "Restored manually",
 };
 
 const EVENT_ROLE_LABELS = {
-  user: "пользователь",
-  assistant: "ассистент",
-  tool: "инструмент",
-  system: "система",
+  user: "user",
+  assistant: "assistant",
+  tool: "tool",
+  system: "system",
 };
 
 function formatDateTime(isoStr) {
   if (!isoStr) return "—";
   const dt = new Date(isoStr);
   if (Number.isNaN(dt.getTime())) return String(isoStr);
-  return dt.toLocaleString("ru-RU", {
-    day: "2-digit",
-    month: "2-digit",
+  return dt.toLocaleString("en-US", {
+    month: "short",
+    day: "numeric",
     year: "numeric",
     hour: "2-digit",
     minute: "2-digit",
+    hour12: false,
   });
 }
 
@@ -176,7 +177,7 @@ export class NodeDrawer {
     const seq = ++this._loadSeq;
     this.currentNodeId = nodeId;
 
-    this.titleEl.textContent = "Загрузка узла…";
+    this.titleEl.textContent = "Loading node…";
     this.metaEl.textContent = sessionOpts && sessionOpts.sourceLabel
       ? `${nodeId} · ${sessionOpts.sourceLabel}`
       : nodeId;
@@ -185,8 +186,8 @@ export class NodeDrawer {
     const loading = document.createElement("p");
     loading.className = "drawer-empty";
     loading.textContent = isReadOnly
-      ? "Чтение карточки узла из чекпоинта (только чтение)…"
-      : "Чтение карточки узла из memory.db…";
+      ? "Reading node details from checkpoint (read-only)…"
+      : "Reading node details from memory.db…";
     this.bodyEl.replaceChildren(loading);
 
     if (!this.dialog.open) {
@@ -200,7 +201,7 @@ export class NodeDrawer {
       this._renderDetail(data, isReadOnly);
     } catch (err) {
       if (seq !== this._loadSeq || !this.dialog.open) return;
-      this.titleEl.textContent = "Узел недоступен";
+      this.titleEl.textContent = "Node unavailable";
       this.metaEl.textContent = nodeId;
       const errEl = document.createElement("p");
       errEl.className = "verify-msg verify-msg-error";
@@ -255,10 +256,10 @@ export class NodeDrawer {
       metaParts.push(L0_LABELS[n.l0_status] || n.l0_status);
     }
     if (n.is_eviction_protected) {
-      metaParts.push("защищён от вытеснения");
+      metaParts.push("eviction-protected");
     }
     if (isReadOnly) {
-      metaParts.push("только для чтения");
+      metaParts.push("read-only");
     }
     this.metaEl.textContent = metaParts.join(" · ");
     const sourceInfo =
@@ -275,18 +276,18 @@ export class NodeDrawer {
         const unpinBtn = document.createElement("button");
         unpinBtn.type = "button";
         unpinBtn.className = "btn btn-ghost btn-sm";
-        unpinBtn.textContent = "Снять с L0";
+        unpinBtn.textContent = "Unpin from L0";
         unpinBtn.addEventListener("click", async () => {
           const ok = await confirmAction({
-            title: "Снять узел с L0?",
-            message: `Узел «${n.title}» перестанет подаваться в системный префикс на каждом ходе, но останется активным в графе L1.`,
-            confirmLabel: "Снять с L0",
+            title: "Unpin node from L0?",
+            message: `Node "${n.title}" will no longer be injected into the system prefix on every turn, but will remain active in the L1 graph.`,
+            confirmLabel: "Unpin from L0",
             destructive: false,
           });
           if (!ok) return;
           await this._runMutation(
             (id) => unpinNodeL0(id, { dismiss: false }),
-            "Узел снят с L0"
+            "Node unpinned from L0"
           );
         });
         this.actionsEl.append(unpinBtn);
@@ -294,11 +295,11 @@ export class NodeDrawer {
         const pinBtn = document.createElement("button");
         pinBtn.type = "button";
         pinBtn.className = "btn btn-primary btn-sm";
-        pinBtn.textContent = "Закрепить в L0";
+        pinBtn.textContent = "Pin to L0";
         pinBtn.addEventListener("click", () => {
           this._runMutation(
             (id) => pinNodeL0(id),
-            "Узел закреплён в L0"
+            "Node pinned to L0"
           );
         });
         this.actionsEl.append(pinBtn);
@@ -310,13 +311,13 @@ export class NodeDrawer {
         ? "btn btn-ghost btn-sm"
         : "btn btn-secondary btn-sm";
       protBtn.textContent = n.is_eviction_protected
-        ? "Снять защиту"
-        : "Защитить от забывания";
+        ? "Remove protection"
+        : "Protect from forgetting";
       protBtn.addEventListener("click", () => {
         const nextProtected = !n.is_eviction_protected;
         this._runMutation(
           (id) => setNodeProtected(id, nextProtected),
-          nextProtected ? "Защита от вытеснения включена" : "Защита от вытеснения снята"
+          nextProtected ? "Eviction protection enabled" : "Eviction protection removed"
         );
       });
       this.actionsEl.append(protBtn);
@@ -324,11 +325,11 @@ export class NodeDrawer {
       const restoreBtn = document.createElement("button");
       restoreBtn.type = "button";
       restoreBtn.className = "btn btn-primary btn-sm";
-      restoreBtn.textContent = "Восстановить из архива";
+      restoreBtn.textContent = "Restore from archive";
       restoreBtn.addEventListener("click", () => {
         this._runMutation(
           (id) => restoreNode(id),
-          "Узел восстановлен в активный L1"
+          "Node restored to active L1"
         );
       });
       this.actionsEl.append(restoreBtn);
@@ -359,8 +360,8 @@ export class NodeDrawer {
       const bTxt = document.createElement("span");
       bTxt.textContent =
         n.trust_tier === "A"
-          ? "Межкластерный мостик: замедленный распад ACT-R при забывании"
-          : "Межкластерный мостик: защищён от вытеснения при забывании ACT-R";
+          ? "Cross-cluster bridge: slower ACT-R decay during forgetting"
+          : "Cross-cluster bridge: protected from eviction during ACT-R forgetting";
       bridgeNote.append(bTxt, createHelpBtn("bridge_node", { subtle: true }));
       this.bodyEl.append(bridgeNote);
     }
@@ -370,7 +371,7 @@ export class NodeDrawer {
       const notice = document.createElement("div");
       notice.className = "inline-notice notice-warn";
       const txt = document.createElement("span");
-      txt.textContent = "Узел поглощён при слиянии: ";
+      txt.textContent = "Node merged into: ";
       const targetBtn = this._makeNodeLink(
         n.merged_into_node_id,
         neighbors[n.merged_into_node_id]
@@ -380,7 +381,7 @@ export class NodeDrawer {
     }
 
     // 1. Core text layers (N1 primary, compressed N2/Beacon tucked cleanly into disclosure)
-    const secText = addSection("Содержание");
+    const secText = addSection("Content");
     const addTextBlock = (container, label, value, primary = false) => {
       if (!value) return;
       const wrap = document.createElement("div");
@@ -397,12 +398,12 @@ export class NodeDrawer {
       wrap.append(p);
       container.append(wrap);
     };
-    addTextBlock(secText, "Полный текст (N1)", n.n1_full, true);
+    addTextBlock(secText, "Full text (N1)", n.n1_full, true);
     if (n.rationale) {
-      addTextBlock(secText, "Причина отказа", n.rationale);
+      addTextBlock(secText, "Rejection rationale", n.rationale);
     }
     if (n.l0_candidate_reason) {
-      addTextBlock(secText, "Обоснование кандидата L0", n.l0_candidate_reason);
+      addTextBlock(secText, "L0 candidate reason", n.l0_candidate_reason);
     }
 
     if (n.n2_summary || n.beacon) {
@@ -412,23 +413,23 @@ export class NodeDrawer {
       compSum.className = "inline-details-summary";
       const compTitle = document.createElement("span");
       compTitle.className = "inline-details-title";
-      compTitle.textContent = "Сжатые представления (N2 и маяк)";
+      compTitle.textContent = "Compressed views (N2 & Beacon)";
       compSum.append(compTitle);
       const compBody = document.createElement("div");
       compBody.className = "inline-details-body drawer-compressed-stack";
-      addTextBlock(compBody, "Сводка (N2)", n.n2_summary);
-      addTextBlock(compBody, "Маяк (Beacon)", n.beacon);
+      addTextBlock(compBody, "Summary (N2)", n.n2_summary);
+      addTextBlock(compBody, "Beacon", n.beacon);
       compDet.append(compSum, compBody);
       secText.append(compDet);
     }
 
     // 2. Triggers
     const triggers = Array.isArray(data.triggers) ? data.triggers : [];
-    const secTrig = addSection(`Триггеры · ${triggers.length}`);
+    const secTrig = addSection(`Triggers · ${triggers.length}`);
     if (triggers.length === 0) {
       const p = document.createElement("p");
       p.className = "drawer-empty";
-      p.textContent = "Триггеров нет.";
+      p.textContent = "No triggers.";
       secTrig.append(p);
     } else {
       const list = document.createElement("div");
@@ -437,7 +438,7 @@ export class NodeDrawer {
         const span = document.createElement("span");
         span.className = "drawer-tag";
         span.textContent = t.raw_phrase;
-        span.title = `Лемма: ${t.lemmatized_phrase} · вес ${t.weight}`;
+        span.title = `Lemma: ${t.lemmatized_phrase} · weight ${t.weight}`;
         list.append(span);
       }
       secTrig.append(list);
@@ -445,11 +446,11 @@ export class NodeDrawer {
 
     // 3. Sources (L2 evidence quotes)
     const sources = Array.isArray(data.sources) ? data.sources : [];
-    const secSrc = addSection(`Источники L2 · ${sources.length}`, "l2");
+    const secSrc = addSection(`L2 Sources · ${sources.length}`, "l2");
     if (sources.length === 0) {
       const p = document.createElement("p");
       p.className = "drawer-empty";
-      p.textContent = "Связанных записей L2 нет.";
+      p.textContent = "No linked L2 records.";
       secSrc.append(p);
     } else {
       const ul = document.createElement("ul");
@@ -459,7 +460,7 @@ export class NodeDrawer {
         li.className = "drawer-list-item";
         const meta = document.createElement("div");
         meta.className = "drawer-item-meta";
-        const parts = [`Событие #${s.event_id}`];
+        const parts = [`Event #${s.event_id}`];
         if (s.event_role) {
           parts.push(EVENT_ROLE_LABELS[s.event_role] || s.event_role);
         }
@@ -469,7 +470,7 @@ export class NodeDrawer {
         if (s.evidence_quote) {
           const q = document.createElement("blockquote");
           q.className = "drawer-quote";
-          q.textContent = `«${s.evidence_quote}»`;
+          q.textContent = `"${s.evidence_quote}"`;
           li.append(q);
         } else if (s.event_content_preview) {
           const prev = document.createElement("p");
@@ -486,13 +487,13 @@ export class NodeDrawer {
     const outEdges = Array.isArray(data.outgoing_edges) ? data.outgoing_edges : [];
     const inEdges = Array.isArray(data.incoming_edges) ? data.incoming_edges : [];
     const secEdges = addSection(
-      `Связи графа L1 · ${outEdges.length + inEdges.length}`,
+      `L1 Graph Edges · ${outEdges.length + inEdges.length}`,
       "edge_weights"
     );
     if (outEdges.length === 0 && inEdges.length === 0) {
       const p = document.createElement("p");
       p.className = "drawer-empty";
-      p.textContent = "Связей с другими узлами нет.";
+      p.textContent = "No links to other nodes.";
       secEdges.append(p);
     } else {
       const ul = document.createElement("ul");
@@ -518,8 +519,8 @@ export class NodeDrawer {
     techTitle.className = "inline-details-title";
     techTitle.textContent =
       acts.length > 0
-        ? `Технические сведения и активации (${acts.length})`
-        : "Технические сведения";
+        ? `Technical metadata & activations (${acts.length})`
+        : "Technical metadata";
     techSum.append(techTitle);
 
     const techBody = document.createElement("div");
@@ -555,24 +556,24 @@ export class NodeDrawer {
     const bEvict = typeof graphMeta.b_evict === "number" ? graphMeta.b_evict : -2.2;
     const actrScale = this._makeActrGauge(decayVal, bEvict);
 
-    addMetric("Идентификатор", n.node_id, { mono: true });
+    addMetric("Node ID", n.node_id, { mono: true });
     if (isReadOnly && this._sessionOpts && this._sessionOpts.sourceLabel) {
-      addMetric("Источник версии L1", this._sessionOpts.sourceLabel, { mono: true });
+      addMetric("L1 version source", this._sessionOpts.sourceLabel, { mono: true });
     }
-    addMetric("Активаций", n.activation_count, { helpTopic: "node_activations" });
+    addMetric("Activations", n.activation_count, { helpTopic: "node_activations" });
     addMetric(
-      "Свежесть (ACT-R)",
-      `${decayVal.toFixed(2)} (порог ${bEvict.toFixed(1)})`,
+      "Strength (ACT-R)",
+      `${decayVal.toFixed(2)} (threshold ${bEvict.toFixed(1)})`,
       { helpTopic: "node_actr_freshness", extraEl: actrScale }
     );
-    addMetric("Циклов сна", n.sleep_cycles_survived, { helpTopic: "node_sleep_cycles" });
-    addMetric("Кластер", n.cluster_id || "—", { helpTopic: "node_cluster" });
-    addMetric("Профиль сжатия", n.compression_profile || "—", {
+    addMetric("Sleep cycles", n.sleep_cycles_survived, { helpTopic: "node_sleep_cycles" });
+    addMetric("Cluster", n.cluster_id || "—", { helpTopic: "node_cluster" });
+    addMetric("Compression profile", n.compression_profile || "—", {
       mono: Boolean(n.compression_profile),
       helpTopic: "node_compression_profile",
     });
-    addMetric("Создан (ход)", n.created_event_seq, { helpTopic: "node_created_seq" });
-    addMetric("Последнее обращение", n.last_activated_event_seq, { helpTopic: "node_last_seq" });
+    addMetric("Created (turn)", n.created_event_seq, { helpTopic: "node_created_seq" });
+    addMetric("Last activated", n.last_activated_event_seq, { helpTopic: "node_last_seq" });
     techBody.append(dl);
 
     if (acts.length > 0) {
@@ -698,7 +699,7 @@ export class NodeDrawer {
     if (effW !== null) {
       const strength = document.createElement("span");
       strength.className = "drawer-edge-strength";
-      strength.title = `Байесовский вес: ${effW.toFixed(2)} (базовый prior: ${Number(edge.prior_weight || 0).toFixed(2)})`;
+      strength.title = `Bayesian weight: ${effW.toFixed(2)} (base prior: ${Number(edge.prior_weight || 0).toFixed(2)})`;
       strength.append(this._makeWeightBar(effW));
       const wTxt = document.createElement("span");
       wTxt.textContent = effW.toFixed(2);
@@ -709,8 +710,8 @@ export class NodeDrawer {
     if (edge.is_cross_cluster) {
       const brBadge = document.createElement("span");
       brBadge.className = "drawer-edge-bridge";
-      brBadge.textContent = "мостик";
-      brBadge.title = "Связь между разными кластерами (защита при забывании)";
+      brBadge.textContent = "bridge";
+      brBadge.title = "Cross-cluster link (protected during forgetting)";
       topLine.append(brBadge);
     }
 
@@ -721,13 +722,13 @@ export class NodeDrawer {
     const metaParts = [TIER_LABELS[edge.trust_tier] || edge.trust_tier];
     if (edge.status !== "active") metaParts.push(edge.status);
     if (edge.co_activation_count > 0) {
-      metaParts.push(`совм. активаций: ${edge.co_activation_count}`);
+      metaParts.push(`co-activations: ${edge.co_activation_count}`);
     }
     if (edge.transition_count > 0) {
-      metaParts.push(`раскрытий: ${edge.transition_count}`);
+      metaParts.push(`expansions: ${edge.transition_count}`);
     }
     if (targetSummary && targetSummary.cluster_id) {
-      metaParts.push(`кластер: ${targetSummary.cluster_id}`);
+      metaParts.push(`cluster: ${targetSummary.cluster_id}`);
     }
     meta.textContent = metaParts.join(" · ");
     meta.title = TIER_TITLES[edge.trust_tier] || edge.trust_tier;
@@ -737,7 +738,7 @@ export class NodeDrawer {
     if (edge.evidence_quote && String(edge.evidence_quote).trim()) {
       const q = document.createElement("blockquote");
       q.className = "drawer-quote drawer-edge-quote";
-      q.textContent = `«${String(edge.evidence_quote).trim()}»`;
+      q.textContent = `"${String(edge.evidence_quote).trim()}"`;
       li.append(q);
     }
 

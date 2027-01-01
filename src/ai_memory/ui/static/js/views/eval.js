@@ -32,9 +32,9 @@ const SVG_NS = "http://www.w3.org/2000/svg";
 const STRICT_INT_RE = /^\d+$/;
 
 const PROFILE_LABELS = {
-  realistic_post_sleep: "Пост-сонный",
-  memory_only: "Только память",
-  blind_spot_pending: "До сна",
+  realistic_post_sleep: "Post-Sleep",
+  memory_only: "Memory Only",
+  blind_spot_pending: "Pre-Sleep",
 };
 
 const PROFILE_HELP_TOPICS = {
@@ -44,13 +44,13 @@ const PROFILE_HELP_TOPICS = {
 };
 
 const PROFILE_RUN_HINTS = {
-  all: "Последовательно прогоняет все 3 профиля: «Пост-сонный», «Только память» и «До сна».",
+  all: "Runs all 3 profiles sequentially: Post-Sleep, Memory Only, and Pre-Sleep.",
   realistic_post_sleep:
-    "Реалистичный диалог после сна: подаётся и окно истории чата (см. «Настройки»), и граф L1.",
+    "Realistic post-Sleep conversation: includes both the chat history window (see Settings) and the L1 graph.",
   memory_only:
-    "История диалога отключена (0 ток.) — проверяется чистый поиск по памяти L1/L0; безопасно для любого n_ctx.",
+    "Chat history disabled (0 tok) — tests pure L1/L0 memory recall; safe for any n_ctx.",
   blind_spot_pending:
-    "Сценарий до сна памяти: L1 не используется, проверяется подхват свежих событий через events_fts.",
+    "Pre-Sleep scenario: L1 is bypassed to test catching fresh events via events_fts.",
 };
 
 const MODE_LABELS = {
@@ -58,46 +58,51 @@ const MODE_LABELS = {
   retrieval_and_solver: "+Solver",
 };
 
+const MODULE_LABELS = {
+  expand_node: "+expand_node",
+  solver_answer: "Solver Answer",
+};
+
 const SUBTYPE_LABELS = {
-  natural_absent: "нет в базе",
-  hard_negative: "ложное совп.",
-  small_talk: "болтовня",
+  natural_absent: "not in DB",
+  hard_negative: "hard neg.",
+  small_talk: "small talk",
 };
 
 const EVENT_ROLE_LABELS = {
-  user: "пользователь",
-  assistant: "ассистент",
-  tool: "инструмент",
-  system: "система",
+  user: "user",
+  assistant: "assistant",
+  tool: "tool",
+  system: "system",
 };
 
 const TIER_LABELS = {
-  U: "Пользователь (U)",
-  T: "Инструмент (T)",
-  A: "Гипотеза (A)",
+  U: "User (U)",
+  T: "Tool (T)",
+  A: "Hypothesis (A)",
 };
 
 const OUTCOME_META = {
   HIT_L0: { label: "HIT L0", sym: "✓", tone: "ok" },
   HIT_N1: { label: "HIT N1", sym: "✓", tone: "ok" },
   HIT_N2: { label: "HIT N2", sym: "✓", tone: "ok" },
-  HIT_PENDING_FALLBACK: { label: "HIT До сна", sym: "✓", tone: "ok" },
-  HIT_BEACON_EXPANDABLE: { label: "Маяк (expand)", sym: "◎", tone: "warn" },
-  HIT_BEACON_BLIND: { label: "Слепой маяк", sym: "△", tone: "warn" },
-  HIT_HISTORY_ONLY: { label: "Только история", sym: "○", tone: "muted" },
-  TN_CLEAN_ZERO_INJECT: { label: "Чистый пропуск", sym: "✓", tone: "ok" },
-  TN_SOFT_NOISE: { label: "Мягкий шум", sym: "△", tone: "warn" },
-  FP_FALSE_INJECT: { label: "Ложный вброс", sym: "✕", tone: "danger" },
-  MISS_COMPRESSION_LOSS: { label: "Потеря сжатия", sym: "✕", tone: "danger" },
-  MISS_BUDGET_DROPPED: { label: "Срезано бюджетом", sym: "✕", tone: "danger" },
-  MISS_WAVE_TOO_WEAK: { label: "Слабая волна", sym: "✕", tone: "danger" },
-  MISS_SEED_CUTOFF: { label: "Отсечён seed", sym: "✕", tone: "danger" },
-  MISS_GATE_REJECTED: { label: "Отклонён гейтом", sym: "✕", tone: "danger" },
-  MISS_RETRIEVAL_FTS: { label: "Промах FTS", sym: "✕", tone: "danger" },
-  MISS_PENDING_FTS: { label: "Промах FTS до сна", sym: "✕", tone: "danger" },
-  MISS_CONSOLIDATION_SUPERSEDED: { label: "Вытеснен версией", sym: "✕", tone: "danger" },
-  MISS_CONSOLIDATION_EVICTED: { label: "Забыт (ACT-R)", sym: "✕", tone: "danger" },
-  MISS_CONSOLIDATION_NOT_EXTRACTED: { label: "Не извлечён во сне", sym: "✕", tone: "danger" },
+  HIT_PENDING_FALLBACK: { label: "HIT Pre-Sleep", sym: "✓", tone: "ok" },
+  HIT_BEACON_EXPANDABLE: { label: "Beacon (expand)", sym: "◎", tone: "warn" },
+  HIT_BEACON_BLIND: { label: "Blind Beacon", sym: "△", tone: "warn" },
+  HIT_HISTORY_ONLY: { label: "History only", sym: "○", tone: "muted" },
+  TN_CLEAN_ZERO_INJECT: { label: "Clean TN", sym: "✓", tone: "ok" },
+  TN_SOFT_NOISE: { label: "Soft noise", sym: "△", tone: "warn" },
+  FP_FALSE_INJECT: { label: "False inject", sym: "✕", tone: "danger" },
+  MISS_COMPRESSION_LOSS: { label: "Compression loss", sym: "✕", tone: "danger" },
+  MISS_BUDGET_DROPPED: { label: "Budget dropped", sym: "✕", tone: "danger" },
+  MISS_WAVE_TOO_WEAK: { label: "Weak wave", sym: "✕", tone: "danger" },
+  MISS_SEED_CUTOFF: { label: "Seed cutoff", sym: "✕", tone: "danger" },
+  MISS_GATE_REJECTED: { label: "Gate rejected", sym: "✕", tone: "danger" },
+  MISS_RETRIEVAL_FTS: { label: "FTS miss", sym: "✕", tone: "danger" },
+  MISS_PENDING_FTS: { label: "Pre-Sleep miss", sym: "✕", tone: "danger" },
+  MISS_CONSOLIDATION_SUPERSEDED: { label: "Superseded", sym: "✕", tone: "danger" },
+  MISS_CONSOLIDATION_EVICTED: { label: "Evicted (ACT-R)", sym: "✕", tone: "danger" },
+  MISS_CONSOLIDATION_NOT_EXTRACTED: { label: "Not extracted", sym: "✕", tone: "danger" },
 };
 
 const SUPERSCRIPT_DIGITS = ["⁰", "¹", "²", "³", "⁴", "⁵", "⁶", "⁷", "⁸", "⁹"];
@@ -117,7 +122,7 @@ function isFailureOutcome(outcome) {
 function formatInt(val) {
   const num = Number(val);
   if (!Number.isFinite(num)) return "—";
-  return Math.round(num).toLocaleString("ru-RU");
+  return Math.round(num).toLocaleString("en-US");
 }
 
 function formatPct(rate, digits = 1) {
@@ -129,11 +134,12 @@ function formatShortDateTime(isoStr) {
   if (!isoStr) return "";
   const dt = new Date(isoStr);
   if (Number.isNaN(dt.getTime())) return "";
-  return dt.toLocaleString("ru-RU", {
-    day: "2-digit",
-    month: "2-digit",
+  return dt.toLocaleString("en-US", {
+    month: "short",
+    day: "numeric",
     hour: "2-digit",
     minute: "2-digit",
+    hour12: false,
   });
 }
 
@@ -141,12 +147,13 @@ function formatDateTime(isoStr) {
   if (!isoStr) return "—";
   const dt = new Date(isoStr);
   if (Number.isNaN(dt.getTime())) return String(isoStr);
-  return dt.toLocaleString("ru-RU", {
-    day: "2-digit",
-    month: "2-digit",
+  return dt.toLocaleString("en-US", {
+    month: "short",
+    day: "numeric",
     year: "numeric",
     hour: "2-digit",
     minute: "2-digit",
+    hour12: false,
   });
 }
 
@@ -164,19 +171,19 @@ function formatRunOptionLabel(run) {
     : ((run.release && run.release.release_key) || run.run_id || "—")
         .replace(/^v\d+\.\d+\.\d+-dev\+/, "")
         .replace(/-dirty$/, "*");
-  const maxNameLen = modeTag ? 13 : 16;
+  const maxNameLen = modeTag ? 8 : 10;
   const shortName = truncateText(rawName, maxNameLen);
   return `${shortName}${dt ? ` · ${dt}` : ""}${modeTag}`;
 }
 
 const GATE_REASON_LABELS = {
-  passed: "порог пройден",
-  below_threshold: "ниже порога τ",
-  empty_query: "пустой запрос",
-  no_candidates: "кандидаты не найдены",
-  disabled: "поиск отключён",
-  pending_passed: "подхват до сна пройден",
-  pending_below_threshold: "ниже порога до сна",
+  passed: "passed",
+  below_threshold: "below τ",
+  empty_query: "empty query",
+  no_candidates: "no candidates",
+  disabled: "search disabled",
+  pending_passed: "pre-Sleep passed",
+  pending_below_threshold: "below pre-Sleep τ",
 };
 
 function localizeGateReason(raw) {
@@ -213,14 +220,14 @@ function localizeCompareWarning(raw) {
   const s = String(raw || "").trim();
   if (!s) return "";
   if (s.includes("dirty Git working tree")) {
-    return "Один из сравниваемых прогонов снят при незакоммиченных правках в репозитории.";
+    return "One of the compared runs was captured with uncommitted workspace changes.";
   }
   if (s.includes("Dataset version or SHA-256 differs")) {
-    return "Версия или состав датасета отличаются между базой и текущим прогоном — оценивайте дельты с осторожностью.";
+    return "Dataset version or contents differ between Base and Current runs — interpret deltas carefully.";
   }
   const cpMatch = s.match(/Checkpoint fingerprint differs between base \(([^)]+)\) and target \(([^)]+)\)/);
   if (cpMatch) {
-    return `Сравниваются прогоны на разных чекпоинтах графа L1 (${cpMatch[1]} и ${cpMatch[2]}).`;
+    return `Comparing runs over different L1 graph checkpoints (${cpMatch[1]} vs ${cpMatch[2]}).`;
   }
   return s;
 }
@@ -247,9 +254,9 @@ function formatCandidateMatches(triggers, terms) {
   }
   const parts = [];
   if (cleanTriggers.length === 1) {
-    parts.push(`триггер: ${cleanTriggers[0]}`);
+    parts.push(`trigger: ${cleanTriggers[0]}`);
   } else if (cleanTriggers.length > 1) {
-    parts.push(`триггеры: ${cleanTriggers.join(", ")}`);
+    parts.push(`triggers: ${cleanTriggers.join(", ")}`);
   }
   for (const term of cleanTerms) {
     parts.push(term);
@@ -300,7 +307,7 @@ function createOutcomePill(outcome, { compactBeacon = false } = {}) {
 
   const txt = document.createElement("span");
   txt.textContent =
-    compactBeacon && outcome === "HIT_BEACON_EXPANDABLE" ? "Маяк" : meta.label;
+    compactBeacon && outcome === "HIT_BEACON_EXPANDABLE" ? "Beacon" : meta.label;
 
   span.append(sym, txt);
   return span;
@@ -363,13 +370,8 @@ function pickDefaultSweepId(sweeps) {
   return sweeps[0].sweep_id;
 }
 
-function pluralRu(n, one, few, many) {
-  const abs = Math.abs(Number(n) || 0) % 100;
-  const n1 = abs % 10;
-  if (abs > 10 && abs < 20) return many;
-  if (n1 > 1 && n1 < 5) return few;
-  if (n1 === 1) return one;
-  return many;
+function pluralRu(n, singular, plural) {
+  return Math.abs(Number(n) || 0) === 1 ? singular : plural;
 }
 
 export class EvalView {
@@ -465,12 +467,12 @@ export class EvalView {
             ok = false;
           }
         }
-        errCopyBtn.textContent = ok ? "Скопировано" : "Не удалось";
+        errCopyBtn.textContent = ok ? "Copied" : "Failed";
         if (this._errCopyTimer !== null) {
           window.clearTimeout(this._errCopyTimer);
         }
         this._errCopyTimer = window.setTimeout(() => {
-          errCopyBtn.textContent = "Копировать";
+          errCopyBtn.textContent = "Copy";
           this._errCopyTimer = null;
         }, 1500);
       });
@@ -795,7 +797,7 @@ export class EvalView {
       await this._loadSelectedSuiteData({ preserveSelection });
     } catch (err) {
       if (seq !== this._suitesSeq) return;
-      this.onToast(`Не удалось загрузить наборы бенчмарка: ${err.message}`, "error");
+      this.onToast(`Failed to load benchmark suites: ${err.message}`, "error");
     }
   }
 
@@ -833,13 +835,13 @@ export class EvalView {
     };
 
     const completeCps = (s.checkpoints || []).filter((c) => c.complete).length;
-    addChip("Датасет:", s.dataset_version || "v1", "dataset_version");
+    addChip("Dataset:", s.dataset_version || "v1", "dataset_version");
     addSep();
-    addChip("Кейсов:", s.cases_total);
+    addChip("Cases:", s.cases_total);
     addSep();
-    addChip("Прогонов:", s.runs_count);
+    addChip("Runs:", s.runs_count);
     addSep();
-    addChip("Чекпоинтов:", completeCps);
+    addChip("Checkpoints:", completeCps);
     metaEl.title = this.benchmarksDir;
   }
 
@@ -904,7 +906,7 @@ export class EvalView {
       }
     } catch (err) {
       if (seq !== this._suiteDataSeq) return;
-      this.onToast(`Ошибка загрузки данных сьюта: ${err.message}`, "error");
+      this.onToast(`Failed to load suite data: ${err.message}`, "error");
     }
   }
 
@@ -916,13 +918,13 @@ export class EvalView {
 
     const noneOpt = document.createElement("option");
     noneOpt.value = "";
-    noneOpt.textContent = "— без сравнения";
+    noneOpt.textContent = "— no comparison";
     baseSel.append(noneOpt);
 
     if (this.runs.length === 0) {
       const emptyOpt = document.createElement("option");
       emptyOpt.value = "";
-      emptyOpt.textContent = "Нет прогонов";
+      emptyOpt.textContent = "No runs";
       targetSel.append(emptyOpt);
       baseSel.disabled = true;
       targetSel.disabled = true;
@@ -952,8 +954,8 @@ export class EvalView {
     targetSel.value = this.targetRunId;
     const baseObj = this.runs.find((r) => r.run_id === this.baseRunId);
     const targetObj = this.runs.find((r) => r.run_id === this.targetRunId);
-    baseSel.title = baseObj ? formatRunFullTitle(baseObj) : "Базовый прогон для A/B сравнения";
-    targetSel.title = targetObj ? formatRunFullTitle(targetObj) : "Текущий прогон";
+    baseSel.title = baseObj ? formatRunFullTitle(baseObj) : "Baseline run for A/B comparison";
+    targetSel.title = targetObj ? formatRunFullTitle(targetObj) : "Current run";
   }
 
   _renderSweepsSelector() {
@@ -993,10 +995,10 @@ export class EvalView {
     const hint = document.getElementById("eval-trends-hint");
     const parts = [];
     const rCnt = this.runs.length;
-    parts.push(`${rCnt} ${pluralRu(rCnt, "прогон", "прогона", "прогонов")}`);
+    parts.push(`${rCnt} ${pluralRu(rCnt, "run", "runs")}`);
     if (this.sweeps.length > 0) {
       const sCnt = this.sweeps.length;
-      parts.push(`${sCnt} ${pluralRu(sCnt, "кривая настроек", "кривые настроек", "кривых настроек")}`);
+      parts.push(`${sCnt} ${pluralRu(sCnt, "sweep (1D)", "sweeps (1D)")}`);
     }
     hint.textContent = parts.join(" · ");
   }
@@ -1047,7 +1049,7 @@ export class EvalView {
       }
     } catch (err) {
       if (seq !== this._runCompareSeq) return;
-      this.onToast(`Ошибка загрузки прогона: ${err.message}`, "error");
+      this.onToast(`Failed to load run: ${err.message}`, "error");
     }
   }
 
@@ -1063,7 +1065,7 @@ export class EvalView {
       if (seq !== this._sweepSeq) return;
       this.sweepData = null;
       this._renderSweepChart();
-      this.onToast(`Не удалось загрузить 1D-свип: ${err.message}`, "error");
+      this.onToast(`Failed to load 1D sweep: ${err.message}`, "error");
     }
   }
 
@@ -1182,7 +1184,7 @@ export class EvalView {
         const dEl = document.createElement("span");
         dEl.className = `eval-kpi-delta is-${deltaTone}`;
         dEl.textContent = deltaText;
-        dEl.title = "Сравнение базового ретривера L1 с выбранной «Базой»";
+        dEl.title = "Base L1 retriever comparison vs selected Base run";
         valRow.append(dEl);
       }
 
@@ -1241,21 +1243,22 @@ export class EvalView {
 
     for (const mod of modDeltas) {
       const idx = mod.index;
+      const modLabel = MODULE_LABELS[mod.id] || mod.label;
       if (typeof mod.composite_delta === "number") {
         const signStr = formatSigned(mod.composite_delta, { digits: 2 });
         compSups.push({
           index: idx,
           text: signStr,
           tone: toneForSigned(mod.composite_delta),
-          title: `${mod.label}: итог ${
+          title: `${modLabel}: total ${
             typeof mod.composite_value === "number" ? mod.composite_value.toFixed(2) : "—"
-          } (${signStr} к ретриверу)`,
+          } (${signStr} vs retriever)`,
         });
       }
       if (typeof mod.pass_value === "number") {
         const dStr =
           typeof mod.pass_delta === "number"
-            ? formatSigned(mod.pass_delta, { digits: 1, multiply: 100, suffix: "п.п." })
+            ? formatSigned(mod.pass_delta, { digits: 1, multiply: 100, suffix: "pp" })
             : null;
         passSups.push({
           index: idx,
@@ -1264,33 +1267,33 @@ export class EvalView {
               ? formatPct(mod.pass_value)
               : dStr || formatPct(mod.pass_value),
           tone: toneForSigned(mod.pass_delta),
-          title: `${mod.label}: ${formatPct(mod.pass_value)}${dStr ? ` (${dStr})` : ""}`,
+          title: `${modLabel}: ${formatPct(mod.pass_value)}${dStr ? ` (${dStr})` : ""}`,
         });
       }
       if (typeof mod.fact_cov_delta === "number") {
         const dStr = formatSigned(mod.fact_cov_delta, {
           digits: 1,
           multiply: 100,
-          suffix: "п.п.",
+          suffix: "pp",
         });
         factSups.push({
           index: idx,
           text: dStr,
           tone: toneForSigned(mod.fact_cov_delta),
-          title: `${mod.label}: покрытие ${formatPct(mod.fact_cov_value)} (${dStr})`,
+          title: `${modLabel}: coverage ${formatPct(mod.fact_cov_value)} (${dStr})`,
         });
       }
       if (typeof mod.absent_clean_delta === "number") {
         const dStr = formatSigned(mod.absent_clean_delta, {
           digits: 1,
           multiply: 100,
-          suffix: "п.п.",
+          suffix: "pp",
         });
         abSups.push({
           index: idx,
           text: dStr,
           tone: toneForSigned(mod.absent_clean_delta),
-          title: `${mod.label}: чистота absent ${formatPct(mod.absent_clean_value)} (${dStr})`,
+          title: `${modLabel}: Clean TN ${formatPct(mod.absent_clean_value)} (${dStr})`,
         });
       }
     }
@@ -1299,22 +1302,22 @@ export class EvalView {
     const dPass = deltaFor(cur.passPrompt, base ? base.passPrompt : null, {
       digits: 1,
       multiply: 100,
-      suffix: "п.п.",
+      suffix: "pp",
     });
     const dFact = deltaFor(cur.factCov, base ? base.factCov : null, {
       digits: 1,
       multiply: 100,
-      suffix: "п.п.",
+      suffix: "pp",
     });
     const dSnr = deltaFor(cur.snr, base ? base.snr : null, {
       digits: 1,
       multiply: 100,
-      suffix: "п.п.",
+      suffix: "pp",
     });
     const dTn = deltaFor(cur.cleanTn, base ? base.cleanTn : null, {
       digits: 1,
       multiply: 100,
-      suffix: "п.п.",
+      suffix: "pp",
     });
 
     // 1. Composite (Primary)
@@ -1336,7 +1339,7 @@ export class EvalView {
         ? `Pass@Expand: ${formatPct(cur.passExpand)}`
         : "";
     makeCard({
-      label: prof === "blind_spot_pending" ? "Pass (до сна)" : "Pass@Prompt",
+      label: prof === "blind_spot_pending" ? "Pass (Pre-Sleep)" : "Pass@Prompt",
       helpTopic: "pass_prompt",
       value: formatPct(cur.passPrompt),
       deltaText: dPass.text,
@@ -1347,7 +1350,7 @@ export class EvalView {
 
     // 3. Fact Coverage
     makeCard({
-      label: "Покрытие фактов",
+      label: "Fact Coverage",
       helpTopic: "fact_coverage",
       value: formatPct(cur.factCov),
       deltaText: dFact.text,
@@ -1364,15 +1367,15 @@ export class EvalView {
       deltaTone: dSnr.tone,
       sub:
         cur.noiseTok !== null && cur.noiseTok > 0
-          ? `Шум absent: ${Math.round(cur.noiseTok)} ток.`
+          ? `Absent noise: ${Math.round(cur.noiseTok)} tok`
           : "",
     });
 
-    // 5. Clean Refusals (Без ложных вбросов) — keep uniform single sub-line rhythm across all 5 KPIs
+    // 5. Clean TN (Clean Refusals) — keep uniform single sub-line rhythm across all 5 KPIs
     const abSubParts = [];
     if (abSups.length === 0) {
       if (cur.cleanTn !== null && cur.absentCount > 0) {
-        abSubParts.push(`${cur.absentCleanCount}/${cur.absentCount} чисто`);
+        abSubParts.push(`${cur.absentCleanCount}/${cur.absentCount} clean`);
       }
     } else if (
       ss &&
@@ -1380,10 +1383,10 @@ export class EvalView {
       ss.absent_non_smalltalk_count > 0
     ) {
       const lastSup = abSups[abSups.length - 1];
-      lastSup.text = `${lastSup.text} · отк. ${ss.absent_honest_refusal_count || 0}/${ss.absent_non_smalltalk_count}`;
+      lastSup.text = `${lastSup.text} · ref. ${ss.absent_honest_refusal_count || 0}/${ss.absent_non_smalltalk_count}`;
     }
     makeCard({
-      label: "Без ложных вбросов",
+      label: "Clean TN",
       helpTopic: "clean_refusals",
       value: formatPct(cur.cleanTn),
       deltaText: dTn.text,
@@ -1397,10 +1400,11 @@ export class EvalView {
       legendEl.hidden = false;
       const baseItem = document.createElement("span");
       baseItem.className = "eval-kpi-legend-item is-base";
-      baseItem.textContent = "База: ретривер L1";
+      baseItem.textContent = "Base: L1 retriever";
       legendEl.append(baseItem);
 
       for (const mod of modDeltas) {
+        const modLabel = MODULE_LABELS[mod.id] || mod.label;
         const sep = document.createElement("span");
         sep.className = "eval-kpi-legend-sep";
         sep.setAttribute("aria-hidden", "true");
@@ -1411,10 +1415,10 @@ export class EvalView {
         const extraParts = [];
         if (mod.id === "expand_node") {
           if (typeof mod.calls_total === "number") {
-            extraParts.push(`${mod.calls_total} ${pluralRu(mod.calls_total, "вызов", "вызова", "вызовов")}`);
+            extraParts.push(`${mod.calls_total} ${pluralRu(mod.calls_total, "call", "calls")}`);
           }
           if (typeof mod.rescued_count === "number" && mod.rescued_count > 0) {
-            extraParts.push(`спас ${mod.rescued_count}`);
+            extraParts.push(`rescued ${mod.rescued_count}`);
           }
         } else if (
           mod.id === "solver_answer" &&
@@ -1422,11 +1426,11 @@ export class EvalView {
           mod.absent_non_smalltalk_count > 0
         ) {
           extraParts.push(
-            `честные отказы ${mod.absent_honest_refusal_count || 0}/${mod.absent_non_smalltalk_count}`
+            `honest refusals ${mod.absent_honest_refusal_count || 0}/${mod.absent_non_smalltalk_count}`
           );
         }
         const suffix = extraParts.length > 0 ? ` (${extraParts.join(", ")})` : "";
-        item.textContent = `${toSup(mod.index)} ${mod.label}${suffix}`;
+        item.textContent = `${toSup(mod.index)} ${modLabel}${suffix}`;
         legendEl.append(sep, item);
       }
     }
@@ -1456,7 +1460,7 @@ export class EvalView {
 
     const hasSolverRows = allRows.some((r) => Boolean(r && r.solver));
     if (factsThBtn) {
-      factsThBtn.textContent = hasSolverRows ? "Факты / Ответ" : "Факты, %";
+      factsThBtn.textContent = hasSolverRows ? "Facts / Ans" : "Facts, %";
     }
 
     const cmpProf =
@@ -1515,7 +1519,7 @@ export class EvalView {
       const active = this.bucketFilter === bKey;
       btn.classList.toggle("is-active", active);
       btn.setAttribute("aria-selected", String(active));
-      btn.textContent = bKey === "all" ? "Все" : bKey;
+      btn.textContent = bKey === "all" ? "All" : bKey;
       btn.addEventListener("click", () => {
         this.bucketFilter = bKey;
         this._renderCasesTable();
@@ -1547,16 +1551,16 @@ export class EvalView {
 
     const sumParts = [];
     if (filtered.length !== allRows.length) {
-      sumParts.push(`${filtered.length} из ${allRows.length}`);
+      sumParts.push(`${filtered.length} of ${allRows.length}`);
     }
     if (cmpProf) {
       const impStr =
-        cmpProf.improved_count > 0 ? `+${cmpProf.improved_count} улучш.` : "0 улучш.";
+        cmpProf.improved_count > 0 ? `+${cmpProf.improved_count} impr.` : "0 impr.";
       const regStr =
-        cmpProf.regressed_count > 0 ? `−${cmpProf.regressed_count} регр.` : "0 регр.";
+        cmpProf.regressed_count > 0 ? `−${cmpProf.regressed_count} regr.` : "0 regr.";
       sumParts.push(impStr, regStr);
     } else if (sumParts.length === 0) {
-      sumParts.push(`${allRows.length} шт.`);
+      sumParts.push(`${allRows.length} ${allRows.length === 1 ? "case" : "cases"}`);
     }
     summaryEl.textContent = sumParts.join(" · ");
 
@@ -1596,26 +1600,26 @@ export class EvalView {
         const meta = OUTCOME_META[row.outcome] || { label: row.outcome || "—" };
         const sections = [
           {
-            label: "Вопрос (T₀)",
+            label: "Prompt (T₀)",
             text: truncateText(row.query_prompt || "—", 180),
           },
           {
-            label: "Ретривер L1",
-            text: `${meta.label} · Gate ${Number(row.gate_score || 0).toFixed(2)} · ${formatInt(row.injected_tokens ?? 0)} ток.`,
+            label: "L1 Retriever",
+            text: `${meta.label} · Gate ${Number(row.gate_score || 0).toFixed(2)} · ${formatInt(row.injected_tokens ?? 0)} tok`,
           },
         ];
         if (s) {
           const expCnt = Array.isArray(s.expanded_node_ids) ? s.expanded_node_ids.length : 0;
           const solverBits = [];
           if (expCnt > 0) solverBits.push(`expand_node ×${expCnt}`);
-          if (s.rescued_by_expand) solverBits.push("спасён через expand");
+          if (s.rescued_by_expand) solverBits.push("rescued via expand");
           if (typeof s.answer_fact_coverage === "number") {
-            solverBits.push(`ответ ${Math.round(s.answer_fact_coverage * 100)}%`);
+            solverBits.push(`answer ${Math.round(s.answer_fact_coverage * 100)}%`);
           } else if (row.category === "absent" && s.refusal_detected) {
-            solverBits.push("честный отказ");
+            solverBits.push("honest refusal");
           }
           sections.push({
-            label: `Ответ Solver${solverBits.length ? ` (${solverBits.join(" · ")})` : ""}`,
+            label: `Solver Answer${solverBits.length ? ` (${solverBits.join(" · ")})` : ""}`,
             text: truncateText(s.answer || "—", 180),
           });
         }
@@ -1671,7 +1675,7 @@ export class EvalView {
           ? "eval-solver-chip is-rescued"
           : "eval-solver-chip";
         expBadge.textContent = s.rescued_by_expand
-          ? `expand ×${expCnt} · спасён`
+          ? `expand ×${expCnt} · rescued`
           : `expand ×${expCnt}`;
         outStack.append(expBadge);
       }
@@ -1698,19 +1702,19 @@ export class EvalView {
           const ansSub = document.createElement("span");
           ansSub.className =
             s.answer_passed ? "eval-fact-solver-sub is-ok" : "eval-fact-solver-sub";
-          ansSub.textContent = `Ответ: ${Math.round(s.answer_fact_coverage * 100)}`;
+          ansSub.textContent = `Ans: ${Math.round(s.answer_fact_coverage * 100)}`;
           tdFact.append(ansSub);
         } else if (row.category === "absent" && row.absent_subtype !== "small_talk") {
           const refSub = document.createElement("span");
           refSub.className = s.refusal_detected
             ? "eval-fact-solver-sub is-ok"
             : "eval-fact-solver-sub is-warn";
-          refSub.textContent = s.refusal_detected ? "Отказ ✓" : "Нет отказа";
+          refSub.textContent = s.refusal_detected ? "Refused ✓" : "No refusal";
           tdFact.append(refSub);
         } else if (row.category === "absent" && row.absent_subtype === "small_talk") {
           const stSub = document.createElement("span");
           stSub.className = "eval-fact-solver-sub";
-          stSub.textContent = "Бытовой";
+          stSub.textContent = "Small talk";
           tdFact.append(stSub);
         }
       }
@@ -1732,19 +1736,19 @@ export class EvalView {
         } else if (tr.direction === "improved") {
           const pill = document.createElement("span");
           pill.className = "eval-delta-badge is-ok";
-          pill.textContent = "↑ Улучш.";
+          pill.textContent = "↑ Impr.";
           pill.title = `${tr.base_outcome} → ${tr.target_outcome}`;
           tdDelta.append(pill);
         } else if (tr.direction === "regressed") {
           const pill = document.createElement("span");
           pill.className = "eval-delta-badge is-danger";
-          pill.textContent = "↓ Регр.";
+          pill.textContent = "↓ Regr.";
           pill.title = `${tr.base_outcome} → ${tr.target_outcome}`;
           tdDelta.append(pill);
         } else if (tr.status === "added") {
           const pill = document.createElement("span");
           pill.className = "eval-delta-badge is-neutral";
-          pill.textContent = "Новый";
+          pill.textContent = "New";
           tdDelta.append(pill);
         } else {
           const muted = document.createElement("span");
@@ -1778,7 +1782,7 @@ export class EvalView {
     series,
     yLabel,
     xTitlePrefix = "",
-    emptyMessage = "Недостаточно данных для графика.",
+    emptyMessage = "Not enough data to render chart.",
     initialIndex = null,
     onActiveIndexChange = null,
   }) {
@@ -1808,7 +1812,7 @@ export class EvalView {
       class: "eval-chart-svg",
       viewBox: `0 0 ${W} ${H}`,
       role: "img",
-      "aria-label": `${yLabel}: ${points.length} точек`,
+      "aria-label": `${yLabel}: ${points.length} points`,
     });
 
     const yTicks = [0, 25, 50, 75, 100];
@@ -2088,8 +2092,8 @@ export class EvalView {
       },
       {
         key: "tn",
-        label: "Без вбросов",
-        shortLabel: "Чист.",
+        label: "Clean TN",
+        shortLabel: "Clean",
         tone: "tn",
         digits: 1,
         suffix: "%",
@@ -2199,7 +2203,7 @@ export class EvalView {
     if (anySolverPoint) {
       series.push({
         key: "solver",
-        label: "Ответ Solver",
+        label: "Solver Answer",
         shortLabel: "Solver",
         tone: "solver",
         digits: 1,
@@ -2217,8 +2221,8 @@ export class EvalView {
       points,
       initialIndex: targetPointIdx >= 0 ? targetPointIdx : points.length - 1,
       series,
-      yLabel: "Балл / %",
-      emptyMessage: "Для выбранного профиля пока нет сохранённых прогонов.",
+      yLabel: "Score / %",
+      emptyMessage: "No saved runs for the selected profile yet.",
       onActiveIndexChange: (idx) => {
         const activeId = points[idx] ? points[idx].runId : null;
         for (const [rid, tr] of rowByRunId.entries()) {
@@ -2332,8 +2336,8 @@ export class EvalView {
       legendEl: document.getElementById("eval-sweep-legend"),
       points,
       series: this._baseChartSeries(),
-      yLabel: "Балл / %",
-      emptyMessage: "В выбранном 1D-свипе нет точек для отображения.",
+      yLabel: "Score / %",
+      emptyMessage: "No points available in the selected 1D sweep.",
       onActiveIndexChange: (idx) => {
         sweepRows.forEach((tr, rIdx) => {
           tr.classList.toggle("is-hovered", rIdx === idx);
@@ -2374,14 +2378,14 @@ export class EvalView {
     if (completeCps.length === 0) {
       const opt = document.createElement("option");
       opt.value = "";
-      opt.textContent = "Нет готовых чекпоинтов";
+      opt.textContent = "No ready checkpoints";
       cpSel.append(opt);
     } else {
       for (const cp of completeCps) {
         const opt = document.createElement("option");
         opt.value = cp.fingerprint;
         const dt = formatShortDateTime(cp.updated_at);
-        const tag = cp.matches_current_config ? "текущий конфиг" : "сохранённый";
+        const tag = cp.matches_current_config ? "current config" : "saved";
         opt.textContent = `${cp.fingerprint.slice(0, 12)} · ${cp.cases_done}/${cp.cases_total}${dt ? ` · ${dt}` : ""} (${tag})`;
         cpSel.append(opt);
       }
@@ -2398,14 +2402,14 @@ export class EvalView {
 
     const chosenCpObj = completeCps.find((c) => c.fingerprint === cpSel.value) || null;
     if (!needCp) {
-      cpNote.textContent = "Для профиля «До сна» чекпоинты графа L1 не требуются.";
+      cpNote.textContent = "Pre-Sleep profile does not require L1 graph checkpoints.";
     } else if (!chosenCpObj) {
-      cpNote.textContent = "Соберите чекпоинты на вкладке «Чекпоинты L1» или выберите «До сна».";
+      cpNote.textContent = "Build checkpoints on the L1 Checkpoints tab or choose Pre-Sleep.";
     } else if (!chosenCpObj.matches_current_config) {
       cpNote.textContent =
-        "Используется готовый чекпоинт от предыдущей версии сна — пересборка для 0-LLM оценки не требуется.";
+        "Using a ready checkpoint from an earlier Sleep config — no rebuild needed for 0-LLM evaluation.";
     } else {
-      cpNote.textContent = "Чекпоинт совпадает с текущими настройками Archivist.";
+      cpNote.textContent = "Checkpoint matches current Archivist settings.";
     }
 
     const extChk = document.getElementById("eval-run-include-external");
@@ -2418,7 +2422,7 @@ export class EvalView {
         extChk.checked = false;
         extChk.disabled = true;
         if (extHint) {
-          extHint.textContent = "ⓘ В этом наборе нет external-кейсов.";
+          extHint.textContent = "ⓘ This suite has no external cases.";
           extHint.hidden = false;
         }
       } else if (needCp && chosenCpObj && !chosenCpObj.include_external) {
@@ -2426,7 +2430,7 @@ export class EvalView {
         extChk.disabled = true;
         if (extHint) {
           extHint.textContent =
-            "ⓘ Недоступно: выбранный чекпоинт собран без external-кейсов (можно пересобрать на вкладке «Чекпоинты L1»).";
+            "ⓘ Unavailable: selected checkpoint was built without external cases (rebuild on the L1 Checkpoints tab).";
           extHint.hidden = false;
         }
       } else {
@@ -2445,22 +2449,22 @@ export class EvalView {
     if (runMode === "retrieval_and_solver") {
       solverLine.hidden = false;
       if (solverConfigured) {
-        const ext = solverInfo.is_loopback ? "" : " · внешний HTTPS";
+        const ext = solverInfo.is_loopback ? "" : " · external HTTPS";
         const histInfo =
           runProf === "memory_only"
-            ? " · окно истории: 0 ток."
+            ? " · history window: 0 tok"
             : typeof this.maxHistoryTokens === "number"
-              ? ` · окно истории ≤ ${formatInt(this.maxHistoryTokens)} ток.`
+              ? ` · history window ≤ ${formatInt(this.maxHistoryTokens)} tok`
               : "";
         solverLine.textContent = `Solver: ${solverInfo.model} · ${solverInfo.base_url}${histInfo}${ext}`;
         solverLine.classList.toggle("is-warn", !solverInfo.is_loopback);
       } else {
-        solverLine.textContent = "Solver не настроен (укажите Base URL и модель в «Настройках»).";
+        solverLine.textContent = "Solver is not configured (set Base URL and Model in Settings).";
         solverLine.classList.add("is-warn");
       }
       if (!this.profileInitialized || !solverConfigured) {
         runBlockReason =
-          "Для режима +Solver инициализируйте профиль и настройте Solver в «Настройках» (0-LLM режим доступен сразу).";
+          "For +Solver mode, initialize your profile and configure Solver in Settings (0-LLM mode is ready immediately).";
       }
     } else {
       solverLine.hidden = true;
@@ -2468,12 +2472,12 @@ export class EvalView {
     }
 
     if (!runBlockReason && !suite) {
-      runBlockReason = "Сначала выберите набор бенчмарка.";
+      runBlockReason = "Select a benchmark suite first.";
     } else if (!runBlockReason && needCp && !chosenCpObj) {
       runBlockReason =
-        "Нет готовых чекпоинтов графа L1 — соберите их на вкладке «Чекпоинты L1» или выберите «До сна».";
+        "No ready L1 checkpoints — build them on the L1 Checkpoints tab or choose Pre-Sleep.";
     } else if (!runBlockReason && jobRunning) {
-      runBlockReason = "Дождитесь завершения текущей фоновой задачи.";
+      runBlockReason = "Wait for the current background job to finish.";
     }
 
     runHint.hidden = !runBlockReason;
@@ -2489,11 +2493,11 @@ export class EvalView {
     const archInfo = (this.llmStatus && this.llmStatus.archivist) || null;
     const archConfigured = Boolean(archInfo && archInfo.configured);
     if (archConfigured) {
-      const ext = archInfo.is_loopback ? "" : " · внешний HTTPS";
+      const ext = archInfo.is_loopback ? "" : " · external HTTPS";
       archLine.textContent = `Archivist: ${archInfo.model} · ${archInfo.base_url}${ext}`;
       archLine.classList.toggle("is-warn", !archInfo.is_loopback);
     } else {
-      archLine.textContent = "Archivist не настроен (укажите Base URL и модель в «Настройках»).";
+      archLine.textContent = "Archivist is not configured (set Base URL and Model in Settings).";
       archLine.classList.add("is-warn");
     }
 
@@ -2503,11 +2507,11 @@ export class EvalView {
         (c) => expFp && c.fingerprint === expFp
       );
       if (curMatch && curMatch.complete) {
-        cpStatusLine.textContent = `Целевой fp ${expFp.slice(0, 12)}: уже собран (${curMatch.cases_done}/${curMatch.cases_total} кейсов).`;
+        cpStatusLine.textContent = `Target fp ${expFp.slice(0, 12)}: already complete (${curMatch.cases_done}/${curMatch.cases_total} cases).`;
       } else if (curMatch) {
-        cpStatusLine.textContent = `Целевой fp ${expFp.slice(0, 12)}: прогресс ${curMatch.cases_done}/${curMatch.cases_total} кейсов (${curMatch.batches_done}/${curMatch.batches_total} батчей) — можно продолжить.`;
+        cpStatusLine.textContent = `Target fp ${expFp.slice(0, 12)}: progress ${curMatch.cases_done}/${curMatch.cases_total} cases (${curMatch.batches_done}/${curMatch.batches_total} batches) — resumable.`;
       } else if (expFp) {
-        cpStatusLine.textContent = `Целевой fp ${expFp.slice(0, 12)}: новая сборка (используется локальный LM Studio из Настроек).`;
+        cpStatusLine.textContent = `Target fp ${expFp.slice(0, 12)}: fresh build (uses local LM Studio from Settings).`;
       } else {
         cpStatusLine.textContent = "";
       }
@@ -2518,11 +2522,11 @@ export class EvalView {
     let cpBlockReason = "";
     if (!this.profileInitialized || !archConfigured) {
       cpBlockReason =
-        "Для сборки чекпоинтов инициализируйте профиль и проверьте Archivist в «Настройках».";
+        "To build checkpoints, initialize your profile and verify Archivist in Settings.";
     } else if (!suite) {
-      cpBlockReason = "Сначала выберите набор бенчмарка.";
+      cpBlockReason = "Select a benchmark suite first.";
     } else if (jobRunning) {
-      cpBlockReason = "Дождитесь завершения текущей фоновой задачи.";
+      cpBlockReason = "Wait for the current background job to finish.";
     }
     cpHint.hidden = !cpBlockReason;
     cpHint.textContent = cpBlockReason;
@@ -2572,7 +2576,7 @@ export class EvalView {
       document.getElementById("eval-run-note").value = "";
       this.onJobStarted(res.job);
     } catch (err) {
-      this.onToast(`Не удалось запустить прогон: ${err.message}`, "error");
+      this.onToast(`Failed to start run: ${err.message}`, "error");
     } finally {
       this.submittingRun = false;
       this._syncLaunchPopover();
@@ -2587,19 +2591,19 @@ export class EvalView {
       const raw = inp.value.trim();
       if (!raw) {
         if (required) {
-          setFieldErr(inp, errId, `Укажите целое число (${minVal}–${maxVal})`);
+          setFieldErr(inp, errId, `Enter an integer (${minVal}–${maxVal})`);
           return { ok: false, inp };
         }
         setFieldErr(inp, errId, "");
         return { ok: true, value: null };
       }
       if (!STRICT_INT_RE.test(raw)) {
-        setFieldErr(inp, errId, "Допустимо только целое число");
+        setFieldErr(inp, errId, "Must be an integer");
         return { ok: false, inp };
       }
       const n = Number.parseInt(raw, 10);
       if (n < minVal || n > maxVal) {
-        setFieldErr(inp, errId, `Значение от ${minVal} до ${maxVal}`);
+        setFieldErr(inp, errId, `Value from ${minVal} to ${maxVal}`);
         return { ok: false, inp };
       }
       setFieldErr(inp, errId, "");
@@ -2631,7 +2635,7 @@ export class EvalView {
       this._hidePopover();
       this.onJobStarted(res.job);
     } catch (err) {
-      this.onToast(`Не удалось запустить сборку чекпоинтов: ${err.message}`, "error");
+      this.onToast(`Failed to start checkpoint build: ${err.message}`, "error");
     } finally {
       this.submittingCp = false;
       this._syncLaunchPopover();
@@ -2647,7 +2651,7 @@ export class EvalView {
       this.activeJob = res.job;
       this._renderProgressStrip();
     } catch (err) {
-      this.onToast(`Не удалось остановить задачу: ${err.message}`, "error");
+      this.onToast(`Failed to stop job: ${err.message}`, "error");
     } finally {
       this.cancellingJob = false;
       this._renderProgressStrip();
@@ -2676,25 +2680,25 @@ export class EvalView {
 
     if (job.kind === "eval_build_checkpoints") {
       const batchStr =
-        p.batches_total > 0 ? `батч ${p.batches_done || 0}/${p.batches_total}` : "подготовка";
+        p.batches_total > 0 ? `batch ${p.batches_done || 0}/${p.batches_total}` : "preflight";
       const phaseStr = p.phase ? ` · ${p.phase}` : "";
-      labelEl.textContent = `Сборка чекпоинтов L1 · ${batchStr}${phaseStr}`;
+      labelEl.textContent = `Building L1 checkpoints · ${batchStr}${phaseStr}`;
     } else {
       const profLbl = PROFILE_LABELS[p.profile] || p.profile || "";
-      const cStr = p.cases_total > 0 ? `${p.cases_done || 0}/${p.cases_total}` : "подготовка";
-      labelEl.textContent = `Прогон бенчмарка${profLbl ? ` · ${profLbl}` : ""} · ${cStr}`;
+      const cStr = p.cases_total > 0 ? `${p.cases_done || 0}/${p.cases_total}` : "preflight";
+      labelEl.textContent = `Benchmark run${profLbl ? ` · ${profLbl}` : ""} · ${cStr}`;
     }
 
     const parts = [];
-    if (p.case_id) parts.push(`кейс: ${p.case_id}`);
+    if (p.case_id) parts.push(`case: ${p.case_id}`);
     if (job.kind === "eval_build_checkpoints" && p.cases_total > 0) {
-      parts.push(`чекпоинты: ${p.cases_done || 0}/${p.cases_total}`);
+      parts.push(`checkpoints: ${p.cases_done || 0}/${p.cases_total}`);
     }
-    if (typeof p.elapsed_sec === "number") parts.push(`прошло: ${p.elapsed_sec.toFixed(0)} с`);
+    if (typeof p.elapsed_sec === "number") parts.push(`elapsed: ${p.elapsed_sec.toFixed(0)}s`);
     if (typeof p.eta_sec === "number" && p.eta_sec > 0) {
-      parts.push(`осталось ~${Math.ceil(p.eta_sec)} с`);
+      parts.push(`ETA ~${Math.ceil(p.eta_sec)}s`);
     }
-    if (job.cancel_requested) parts.push("останавливаем после текущего шага");
+    if (job.cancel_requested) parts.push("stopping after current step");
     detailEl.textContent = parts.join(" · ");
 
     if (typeof p.percent === "number") {
@@ -2708,7 +2712,7 @@ export class EvalView {
 
     cancelBtn.disabled =
       this.cancellingJob || Boolean(job.cancel_requested) || !job.cancellable;
-    cancelBtn.textContent = job.cancel_requested ? "Останавливаем…" : "Остановить";
+    cancelBtn.textContent = job.cancel_requested ? "Stopping…" : "Stop";
   }
 
   _renderJobError() {
@@ -2723,8 +2727,8 @@ export class EvalView {
     }
     const kindLabel =
       this.lastJobError.kind === "eval_build_checkpoints"
-        ? "Ошибка сборки чекпоинтов"
-        : "Ошибка прогона бенчмарка";
+        ? "Checkpoint build failed"
+        : "Benchmark run failed";
     const dt = this.lastJobError.finishedAt ? ` · ${formatDateTime(this.lastJobError.finishedAt)}` : "";
     titleEl.textContent = `${kindLabel}${dt}`;
     textEl.textContent = this.lastJobError.message;
@@ -2749,7 +2753,7 @@ export class EvalView {
       this._errCopyTimer = null;
     }
     const errCopyBtn = document.getElementById("eval-job-error-copy");
-    if (errCopyBtn) errCopyBtn.textContent = "Копировать";
+    if (errCopyBtn) errCopyBtn.textContent = "Copy";
     this.lastJobError = null;
     this._renderJobError();
   }
@@ -2764,7 +2768,7 @@ export class EvalView {
       if (latestEval.job_id && latestEval.job_id === this._dismissedErrorJobId) {
         return;
       }
-      this._setJobError(latestEval, "Сбой фоновой задачи бенчмарка");
+      this._setJobError(latestEval, "Background benchmark job failed");
     } else if (latestEval.status === "completed") {
       this._clearJobError();
     }
@@ -2791,7 +2795,7 @@ export class EvalView {
       if (job.status === "completed" && job.result && job.result.run_id) {
         const res = job.result;
         this.onToast(
-          `Прогон завершён: ${res.run_id} (${Number(res.duration_sec || 0).toFixed(1)} с)`,
+          `Run completed: ${res.run_id} (${Number(res.duration_sec || 0).toFixed(1)}s)`,
           "ok"
         );
         if (res.suite_id === this.selectedSuiteId || !this.selectedSuiteId) {
@@ -2820,10 +2824,10 @@ export class EvalView {
           await this._refreshSuitesMetadataQuiet();
         }
       } else if (job.status === "cancelled") {
-        this.onToast("Прогон остановлен — существующие результаты не затронуты", "warn");
+        this.onToast("Run stopped — existing results were not modified", "warn");
       } else if (job.status === "failed") {
-        const msg = (job.error && job.error.message) || "Сбой прогона бенчмарка";
-        this._setJobError(job, "Сбой прогона бенчмарка");
+        const msg = (job.error && job.error.message) || "Benchmark run failed";
+        this._setJobError(job, "Benchmark run failed");
         this.onToast(msg, "error");
       }
       return;
@@ -2833,14 +2837,14 @@ export class EvalView {
       if (job.status === "completed" && job.result) {
         const res = job.result;
         const msg = res.complete
-          ? `Чекпоинты готовы (${res.cases_done}/${res.cases_total})`
-          : `Сборка приостановлена: ${res.cases_done}/${res.cases_total} кейсов (${res.stopped_reason || "partial"})`;
+          ? `Checkpoints ready (${res.cases_done}/${res.cases_total})`
+          : `Build paused: ${res.cases_done}/${res.cases_total} cases (${res.stopped_reason || "partial"})`;
         this.onToast(msg, res.complete ? "ok" : "warn");
       } else if (job.status === "cancelled") {
-        this.onToast("Сборка чекпоинтов остановлена — прогресс сохранён для resume", "warn");
+        this.onToast("Checkpoint build stopped — progress saved for resume", "warn");
       } else if (job.status === "failed") {
-        const msg = (job.error && job.error.message) || "Сбой сборки чекпоинтов";
-        this._setJobError(job, "Сбой сборки чекпоинтов");
+        const msg = (job.error && job.error.message) || "Checkpoint build failed";
+        this._setJobError(job, "Checkpoint build failed");
         this.onToast(msg, "error");
       }
       if (this.loaded) {
@@ -2868,14 +2872,14 @@ export class EvalView {
 
     const scoreLbl = document.createElement("span");
     scoreLbl.className = "eval-gate-score-num";
-    scoreLbl.textContent = `Gate Score: ${clamped.toFixed(3)}`;
+    scoreLbl.textContent = `Gate score: ${clamped.toFixed(3)}`;
 
     const statusBadge = document.createElement("span");
     statusBadge.className = passed ? "eval-gate-status is-ok" : "eval-gate-status is-muted";
     const marginSign = margin >= 0 ? "+" : "−";
     statusBadge.textContent = passed
-      ? `✓ Открыт · запас ${marginSign}${Math.abs(margin).toFixed(2)} от τ=${thresh.toFixed(2)}`
-      : `✕ Закрыт · ${marginSign}${Math.abs(margin).toFixed(2)} от τ=${thresh.toFixed(2)}`;
+      ? `✓ Open · margin ${marginSign}${Math.abs(margin).toFixed(2)} vs τ=${thresh.toFixed(2)}`
+      : `✕ Closed · ${marginSign}${Math.abs(margin).toFixed(2)} vs τ=${thresh.toFixed(2)}`;
 
     head.append(scoreLbl, statusBadge);
 
@@ -2886,10 +2890,10 @@ export class EvalView {
     const xTau = padX + thresh * trackW;
 
     const svg = svgEl("svg", {
-      viewBox: `0 0 ${W} 34`,
+      viewBox: `0 0 ${W} ${34}`,
       class: "eval-gate-svg",
       role: "img",
-      "aria-label": `Gate Score ${clamped.toFixed(3)} из 1.00, порог ${thresh.toFixed(2)}`,
+      "aria-label": `Gate score ${clamped.toFixed(3)} out of 1.00, threshold ${thresh.toFixed(2)}`,
     });
 
     svg.append(
@@ -3006,10 +3010,11 @@ export class EvalView {
       row.distance &&
       typeof row.distance.distance_tokens === "number"
     ) {
-      metaParts.push(`глубина: ${formatInt(row.distance.distance_tokens)} ток.`);
+      metaParts.push(`depth: ${formatInt(row.distance.distance_tokens)} tok`);
     }
     if (row.distance && typeof row.distance.distance_turns === "number") {
-      metaParts.push(`${row.distance.distance_turns} ходов`);
+      const dt = row.distance.distance_turns;
+      metaParts.push(`${dt} ${dt === 1 ? "turn" : "turns"}`);
     }
     metaEl.textContent = metaParts.join(" · ");
 
@@ -3033,13 +3038,13 @@ export class EvalView {
       bindPreviewPopover(chipEl, () => {
         const sections = [];
         if (info.n2_summary) {
-          sections.push({ label: "Сводка (N2)", text: info.n2_summary });
+          sections.push({ label: "Summary (N2)", text: info.n2_summary });
         }
         if (info.n1_preview) {
-          sections.push({ label: "Карточка (N1)", text: info.n1_preview });
+          sections.push({ label: "Card (N1)", text: info.n1_preview });
         }
         if (info.beacon) {
-          sections.push({ label: "Маяк", text: info.beacon });
+          sections.push({ label: "Beacon", text: info.beacon });
         }
         const spec = {
           title: info.title || nodeId,
@@ -3048,7 +3053,7 @@ export class EvalView {
         };
         if (canOpenCheckpointNode && typeof this.onOpenCheckpointNode === "function") {
           spec.actionBtn = {
-            label: "Открыть в боковой панели",
+            label: "Open in side panel",
             onClick: () => {
               this.onOpenCheckpointNode({
                 suiteId: this.selectedSuiteId,
@@ -3070,7 +3075,7 @@ export class EvalView {
         el.type = "button";
         el.className = "eval-node-chip";
         el.textContent = nodeId;
-        el.title = `Открыть узел ${nodeId} в боковой панели`;
+        el.title = `Open node ${nodeId} in side panel`;
         el.addEventListener("click", () => {
           hideHelpPopover();
           this.onOpenCheckpointNode({
@@ -3115,7 +3120,7 @@ export class EvalView {
     };
 
     // 1. User query prompt
-    const secQuery = addSection("Запрос пользователя");
+    const secQuery = addSection("User Prompt");
     const qBlock = document.createElement("blockquote");
     qBlock.className = "eval-prompt-quote";
     qBlock.textContent = row.query_prompt || "—";
@@ -3123,12 +3128,12 @@ export class EvalView {
 
     // 2. Recalled memory layers (L0, N1, N2, Beacons, Pending)
     const tr = row.trace || {};
-    const secMem = addSection("Попало в контекст памяти", "projection_mode");
+    const secMem = addSection("Injected Memory Context", "projection_mode");
     const layerSpecs = [
       { label: "L0", topic: "l0", ids: tr.l0_ids || [] },
       { label: "N1", topic: "n1", ids: tr.n1_ids || [] },
       { label: "N2", topic: "n2", ids: tr.n2_ids || [] },
-      { label: "Маяки", topic: "beacons", ids: tr.beacon_ids || [] },
+      { label: "Beacons", topic: "beacons", ids: tr.beacon_ids || [] },
     ];
     let anyMem = false;
     const layersWrap = document.createElement("div");
@@ -3161,7 +3166,7 @@ export class EvalView {
       line.className = "eval-layer-row";
       const lbl = document.createElement("span");
       lbl.className = "eval-layer-label";
-      lbl.textContent = "До сна (L2):";
+      lbl.textContent = "Pre-Sleep (L2):";
       const chips = document.createElement("div");
       chips.className = "drawer-tag-row";
       for (const eid of pfIds) {
@@ -3179,7 +3184,7 @@ export class EvalView {
     } else {
       const p = document.createElement("p");
       p.className = "drawer-empty";
-      p.textContent = "В контекст не подано ни одного узла памяти (0 токенов).";
+      p.textContent = "No memory nodes were injected into the context (0 tokens).";
       secMem.append(p);
     }
 
@@ -3190,7 +3195,7 @@ export class EvalView {
       sum.className = "inline-details-summary";
       const sumT = document.createElement("span");
       sumT.className = "inline-details-title";
-      sumT.textContent = `Сырой XML контекста (${formatInt(row.injected_tokens ?? 0)} ток.)`;
+      sumT.textContent = `Raw Context XML (${formatInt(row.injected_tokens ?? 0)} tok)`;
       sum.append(sumT);
       const dBody = document.createElement("div");
       dBody.className = "inline-details-body";
@@ -3205,7 +3210,7 @@ export class EvalView {
     }
 
     // 3. Visual Zero-Inject Gate & Candidates diagnostics
-    const secGate = addSection("Диагностика Zero-Inject Gate и кандидатов", "gate_score");
+    const secGate = addSection("Zero-Inject Gate & Candidates", "gate_score");
     const effTau =
       this.selectedProfile === "blind_spot_pending"
         ? this.retrievalThresholds.tau_pending
@@ -3215,9 +3220,9 @@ export class EvalView {
     const gateMeta = document.createElement("div");
     gateMeta.className = "eval-gate-meta-strip";
     const metaItems = [
-      `Причина: ${localizeGateReason(tr.gate_reason)}`,
-      `Передано памяти: ${formatInt(row.injected_tokens ?? 0)} ток.`,
-      `Порог семян: ${Number(this.retrievalThresholds.seed_min_score ?? 0.35).toFixed(2)}`,
+      `Reason: ${localizeGateReason(tr.gate_reason)}`,
+      `Injected memory: ${formatInt(row.injected_tokens ?? 0)} tok`,
+      `Seed threshold: ${Number(this.retrievalThresholds.seed_min_score ?? 0.35).toFixed(2)}`,
     ];
     gateMeta.textContent = metaItems.join(" · ");
     secGate.append(gateMeta);
@@ -3260,7 +3265,7 @@ export class EvalView {
       sumFts.className = "inline-details-summary";
       const sumT = document.createElement("span");
       sumT.className = "inline-details-title";
-      sumT.textContent = "Запрос FTS5";
+      sumT.textContent = "FTS5 Query";
       sumFts.append(sumT);
       const bodyFts = document.createElement("div");
       bodyFts.className = "inline-details-body";
@@ -3276,13 +3281,13 @@ export class EvalView {
     const reqFacts = Array.isArray(row.required_facts) ? row.required_facts : [];
     const evRefs = this.evidenceRefsByCase[row.case_id] || [];
     if (reqFacts.length > 0 || evRefs.length > 0) {
-      const secFacts = addSection("Факты и доказательства");
+      const secFacts = addSection("Facts & Evidence");
       if (reqFacts.length > 0) {
         const subHead1 = document.createElement("div");
         subHead1.className = "eval-subblock-head";
         const subLbl1 = document.createElement("span");
         subLbl1.className = "eval-subblock-title";
-        subLbl1.textContent = "Обязательные факты (синонимы через «/»)";
+        subLbl1.textContent = 'Required facts (synonyms separated by "/")';
         subHead1.append(subLbl1, createHelpBtn("required_facts_block", { subtle: true }));
         secFacts.append(subHead1);
 
@@ -3310,19 +3315,19 @@ export class EvalView {
           const inPotExp = Boolean(expPotFlags[idx]);
 
           let statusCls = "is-danger";
-          let statusTxt = "✕ пропущено";
+          let statusTxt = "✕ missed";
           if (inDirect) {
             statusCls = "is-ok";
-            statusTxt = "✓ напрямую";
+            statusTxt = "✓ direct";
           } else if (inAfterExp) {
             statusCls = "is-ok";
-            statusTxt = "✓ после expand";
+            statusTxt = "✓ via expand";
           } else if (inAns) {
             statusCls = "is-warn";
-            statusTxt = "◎ в ответе";
+            statusTxt = "◎ in answer";
           } else if (inPotExp) {
             statusCls = "is-warn";
-            statusTxt = "◎ в маяке";
+            statusTxt = "◎ in Beacon";
           }
 
           const statusSpan = document.createElement("span");
@@ -3342,7 +3347,7 @@ export class EvalView {
         subHead2.className = "eval-subblock-head eval-subblock-head-sep";
         const subLbl2 = document.createElement("span");
         subLbl2.className = "eval-subblock-title";
-        subLbl2.textContent = "Эталонные цитаты из исходной переписки (L2)";
+        subLbl2.textContent = "Reference quotes from original dialogue (L2)";
         subHead2.append(subLbl2, createHelpBtn("evidence_quotes_block", { subtle: true }));
         secFacts.append(subHead2);
 
@@ -3357,7 +3362,7 @@ export class EvalView {
           meta.textContent = `${ev.source_id}[${ev.msg_index}] · ${roleRu}`;
           const quote = document.createElement("blockquote");
           quote.className = "drawer-quote";
-          quote.textContent = `«${ev.quote}»`;
+          quote.textContent = `"${ev.quote}"`;
           li.append(meta, quote);
           ul.append(li);
         }
@@ -3367,20 +3372,20 @@ export class EvalView {
 
     // 5. Solver answer (only for retrieval_and_solver)
     if (row.solver) {
-      const secSolver = addSection("Ответ Solver (+LLM)", "expand_node");
+      const secSolver = addSection("Solver Answer (+LLM)", "expand_node");
       const s = row.solver;
       const solverStatParts = [];
       if (typeof s.fact_coverage_after_expand === "number") {
-        solverStatParts.push(`После expand_node: ${Math.round(s.fact_coverage_after_expand * 100)}% фактов`);
+        solverStatParts.push(`After expand_node: ${Math.round(s.fact_coverage_after_expand * 100)}% facts`);
       }
       if (typeof s.answer_fact_coverage === "number") {
-        solverStatParts.push(`В ответе: ${Math.round(s.answer_fact_coverage * 100)}% фактов`);
+        solverStatParts.push(`In answer: ${Math.round(s.answer_fact_coverage * 100)}% facts`);
       }
       if (s.rescued_by_expand) {
-        solverStatParts.push("✓ Спасён через expand_node");
+        solverStatParts.push("✓ Rescued via expand_node");
       }
       if (row.category === "absent" && row.absent_subtype !== "small_talk") {
-        solverStatParts.push(s.refusal_detected ? "✓ Честный отказ модели" : "⚠ Отказ не распознан");
+        solverStatParts.push(s.refusal_detected ? "✓ Honest model refusal" : "⚠ Refusal not detected");
       }
       if (solverStatParts.length > 0) {
         const statBar = document.createElement("div");
@@ -3412,7 +3417,7 @@ export class EvalView {
       if (s.deterministic_outcome) {
         const detOut = document.createElement("p");
         detOut.className = "verify-msg verify-msg-error";
-        detOut.textContent = `Детерминированный исход: ${s.deterministic_outcome}`;
+        detOut.textContent = `Deterministic outcome: ${s.deterministic_outcome}`;
         secSolver.append(detOut);
       }
 
@@ -3421,7 +3426,7 @@ export class EvalView {
         const warn = document.createElement("div");
         warn.className = "inline-notice notice-warn";
         const txt = document.createElement("span");
-        txt.textContent = `Эвристический флаг: ${hFlags.join(", ")} — проверяйте ответ вручную.`;
+        txt.textContent = `Heuristic flag: ${hFlags.join(", ")} — inspect the answer manually.`;
         warn.append(txt);
         secSolver.append(warn);
       }
@@ -3436,7 +3441,7 @@ export class EvalView {
       sum.className = "inline-details-summary";
       const sumT = document.createElement("span");
       sumT.className = "inline-details-title";
-      sumT.textContent = "Эталон из реального диалога (reference_aftermath)";
+      sumT.textContent = "Reference from original dialogue (reference_aftermath)";
       sum.append(sumT);
       const dBody = document.createElement("div");
       dBody.className = "inline-details-body drawer-compressed-stack";
@@ -3453,9 +3458,9 @@ export class EvalView {
         wrap.append(lEl, p);
         dBody.append(wrap);
       };
-      addRefBlock("Исходный промах", ra.original_miss);
-      addRefBlock("Уточнение пользователя", ra.user_followup);
-      addRefBlock("Восстановленный ответ", ra.recovered_answer);
+      addRefBlock("Original miss", ra.original_miss);
+      addRefBlock("User follow-up", ra.user_followup);
+      addRefBlock("Recovered answer", ra.recovered_answer);
       det.append(sum, dBody);
       bodyEl.append(det);
     }

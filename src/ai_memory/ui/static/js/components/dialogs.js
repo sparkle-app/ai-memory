@@ -3,10 +3,10 @@
  */
 
 export function confirmAction({
-  title = "Подтверждение",
+  title = "Confirmation",
   message = "",
-  confirmLabel = "Подтвердить",
-  cancelLabel = "Отмена",
+  confirmLabel = "Confirm",
+  cancelLabel = "Cancel",
   destructive = false,
 }) {
   const dialog = document.getElementById("confirm-dialog");

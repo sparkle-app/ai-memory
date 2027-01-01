@@ -34,16 +34,16 @@ function fileExtension(name) {
 }
 
 function formatBytes(bytes) {
-  if (!Number.isFinite(bytes) || bytes < 0) return "0 Б";
-  if (bytes < 1024) return `${bytes} Б`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} КБ`;
-  return `${(bytes / (1024 * 1024)).toFixed(2)} МБ`;
+  if (!Number.isFinite(bytes) || bytes < 0) return "0 B";
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
 function formatInt(val) {
   const num = Number(val);
   if (!Number.isFinite(num)) return "0";
-  return num.toLocaleString("ru-RU");
+  return num.toLocaleString("en-US");
 }
 
 function setInlineError(inputEl, errorElId, message) {
@@ -75,14 +75,14 @@ function parseSpeakerMapInput(rawText) {
       return {
         ok: false,
         value: null,
-        error: "Некорректный JSON в speaker_map (пример: {\"Алексей\": \"user\"})",
+        error: 'Invalid JSON in speaker_map (example: {"Alex": "user"})',
       };
     }
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
       return {
         ok: false,
         value: null,
-        error: "JSON speaker_map должен быть объектом {имя: роль}",
+        error: "speaker_map JSON must be an object {name: role}",
       };
     }
     entries = Object.entries(parsed);
@@ -96,7 +96,7 @@ function parseSpeakerMapInput(rawText) {
         return {
           ok: false,
           value: null,
-          error: `Строка ${i + 1}: используйте формат «Имя: user|assistant|tool|system»`,
+          error: `Line ${i + 1}: use format "Name: user|assistant|tool|system"`,
         };
       }
       entries.push([sepMatch[1].trim(), sepMatch[2].trim()]);
@@ -104,7 +104,7 @@ function parseSpeakerMapInput(rawText) {
   }
 
   if (entries.length > 64) {
-    return { ok: false, value: null, error: "Слишком много записей (максимум 64)" };
+    return { ok: false, value: null, error: "Too many entries (maximum 64)" };
   }
 
   const out = {};
@@ -112,16 +112,16 @@ function parseSpeakerMapInput(rawText) {
     const key = String(rawKey || "").trim();
     const role = String(rawRole || "").trim().toLowerCase();
     if (!key) {
-      return { ok: false, value: null, error: "Имя спикера не может быть пустым" };
+      return { ok: false, value: null, error: "Speaker name cannot be empty" };
     }
     if (key.length > 64) {
-      return { ok: false, value: null, error: `Слишком длинное имя спикера: «${key.slice(0, 24)}…»` };
+      return { ok: false, value: null, error: `Speaker name is too long: "${key.slice(0, 24)}…"` };
     }
     if (!ALLOWED_ROLES.has(role)) {
       return {
         ok: false,
         value: null,
-        error: `Недопустимая роль «${rawRole}» для «${key}» (разрешены: user, assistant, tool, system)`,
+        error: `Invalid role "${rawRole}" for "${key}" (allowed: user, assistant, tool, system)`,
       };
     }
     out[key] = role;
@@ -134,7 +134,7 @@ function parseSpeakerMapInput(rawText) {
     return {
       ok: false,
       value: null,
-      error: `Карта спикеров слишком большая для заголовка HTTP (${encodedHeader.length} > ${MAX_SPEAKER_MAP_HEADER_BYTES} байт); сократите число или длину имён`,
+      error: `Speaker map is too large for an HTTP header (${encodedHeader.length} > ${MAX_SPEAKER_MAP_HEADER_BYTES} bytes); reduce the count or length of names`,
     };
   }
   return { ok: true, value: out, error: "" };
@@ -300,7 +300,7 @@ export class BackupImportView {
       wrap.className = "path-chip";
       const lbl = document.createElement("span");
       lbl.className = "path-chip-label";
-      lbl.textContent = "Профиль:";
+      lbl.textContent = "Profile:";
       const val = document.createElement("span");
       val.className = "path-chip-value";
       val.textContent = shortPathTail(this.profileDataDir, 1);
@@ -335,8 +335,8 @@ export class BackupImportView {
         if (notify) {
           this.onToast(
             payload.healthy
-              ? "Проверка профиля пройдена: SQLite и Git-снимки исправны"
-              : "Проверка выявила проблемы или профиль не инициализирован",
+              ? "Profile verification passed: SQLite and Git snapshots are healthy"
+              : "Verification found issues or profile is not initialized",
             payload.healthy ? "ok" : "warn"
           );
         }
@@ -346,8 +346,8 @@ export class BackupImportView {
         const textEl = document.getElementById("verify-status-text");
         row.classList.remove("is-ok", "is-warn");
         row.classList.add("is-error");
-        textEl.textContent = "Не удалось выполнить проверку";
-        this.onToast(`Ошибка проверки профиля: ${err.message}`, "error");
+        textEl.textContent = "Verification failed";
+        this.onToast(`Profile verification error: ${err.message}`, "error");
       } finally {
         if (seq === this._verifySeq) {
           btn.disabled = false;
@@ -373,38 +373,38 @@ export class BackupImportView {
 
     if (!initialized && !v.db_integrity_ok) {
       row.classList.add("is-warn");
-      textEl.textContent = "Профиль не инициализирован";
+      textEl.textContent = "Profile not initialized";
     } else if (healthy && this.runningSleepRuns === 0 && (v.warnings || []).length === 0) {
       row.classList.add("is-ok");
-      textEl.textContent = "Профиль исправен";
+      textEl.textContent = "Profile healthy";
     } else if (healthy) {
       row.classList.add("is-warn");
-      textEl.textContent = "Исправен, есть предупреждения";
+      textEl.textContent = "Healthy, with warnings";
     } else {
       row.classList.add("is-error");
-      textEl.textContent = "Обнаружены проблемы целостности";
+      textEl.textContent = "Integrity issues detected";
     }
 
     const sqliteEl = document.getElementById("verify-sqlite-val");
     sqliteEl.textContent = v.db_integrity_ok
       ? `OK (v${v.schema_version ?? "?"})`
       : initialized
-        ? "Ошибка"
-        : "Нет базы";
+        ? "Error"
+        : "No DB";
 
     const gitEl = document.getElementById("verify-git-val");
     const shortRef = v.head_ref ? String(v.head_ref).slice(0, 7) : "";
     gitEl.textContent = v.snapshots_ok
       ? `OK (${shortRef})`
       : initialized
-        ? "Ошибка"
-        : "Нет снимков";
+        ? "Error"
+        : "No snapshots";
 
     const pjsonEl = document.getElementById("verify-pjson-val");
     pjsonEl.textContent = v.profile_json_matches
-      ? "Совпадает"
+      ? "Matches"
       : initialized
-        ? "Не совпадает"
+        ? "Mismatch"
         : "—";
 
     const runEl = document.getElementById("verify-running-val");
@@ -448,13 +448,13 @@ export class BackupImportView {
       setInlineError(
         input,
         "import-file-err",
-        "Поддерживаются файлы .md, .markdown, .txt и .json"
+        "Supported file types: .md, .markdown, .txt, and .json"
       );
       return;
     }
     if (file.size === 0) {
       input.value = "";
-      setInlineError(input, "import-file-err", "Выбранный файл пуст (0 байт)");
+      setInlineError(input, "import-file-err", "Selected file is empty (0 bytes)");
       return;
     }
     if (file.size > MAX_IMPORT_BYTES) {
@@ -462,7 +462,7 @@ export class BackupImportView {
       setInlineError(
         input,
         "import-file-err",
-        `Файл превышает лимит 16 МБ (${formatBytes(file.size)})`
+        `File exceeds the 16 MB limit (${formatBytes(file.size)})`
       );
       return;
     }
@@ -488,9 +488,9 @@ export class BackupImportView {
     const dz = document.getElementById("import-dropzone");
     dz.classList.remove("has-file");
     document.getElementById("import-file-primary").textContent =
-      "Выберите файл .md, Google Docs или .json";
+      "Select a .md, Google Docs, or .json file";
     document.getElementById("import-file-secondary").textContent =
-      "Нажмите или перетащите файл сюда";
+      "Click or drag a file here";
     document.getElementById("import-file-clear").hidden = true;
     this.invalidatePreview();
     this._syncImportButtons();
@@ -535,8 +535,8 @@ export class BackupImportView {
     previewBtn.disabled = this.importBusy || this.selectedImportFile === null;
     applyBtn.disabled = !canApply;
     previewBtn.textContent = hasPreview
-      ? "Обновить предпросмотр"
-      : "Предпросмотр (dry-run)";
+      ? "Refresh Preview"
+      : "Preview (dry-run)";
 
     // Strict single-primary CTA discipline across the entire viewport:
     // - Uninitialized: top init banner is primary -> both import buttons stay tonal/secondary.
@@ -561,17 +561,17 @@ export class BackupImportView {
     }
 
     if (!this.profileInitialized) {
-      hintEl.textContent = "Инициализируйте профиль для записи";
+      hintEl.textContent = "Initialize profile to save";
     } else if (!this.selectedImportFile) {
-      hintEl.textContent = "Выберите файл для импорта";
+      hintEl.textContent = "Select a file to import";
     } else if (!hasPreview) {
-      hintEl.textContent = "Сначала выполните предпросмотр";
+      hintEl.textContent = "Run preview first";
     } else if (!this.lastPreview.dry_run) {
-      hintEl.textContent = "Файл уже импортирован в L2";
+      hintEl.textContent = "File already imported to L2";
     } else if (Number(this.lastPreview.inserted_count) === 0) {
-      hintEl.textContent = "Новых сообщений нет";
+      hintEl.textContent = "No new messages";
     } else {
-      hintEl.textContent = `Будет добавлено: ${formatInt(this.lastPreview.inserted_count)}`;
+      hintEl.textContent = `Will add: ${formatInt(this.lastPreview.inserted_count)}`;
     }
   }
 
@@ -600,8 +600,8 @@ export class BackupImportView {
     box.classList.toggle("is-applied", applied);
 
     document.getElementById("preview-panel-title").textContent = applied
-      ? "Импорт выполнен (L2)"
-      : "Результат предпросмотра";
+      ? "Import Complete (L2)"
+      : "Preview Result";
 
     document.getElementById("preview-inserted").textContent = formatInt(
       report.inserted_count
@@ -620,7 +620,7 @@ export class BackupImportView {
     const roleParts = Object.entries(rolesObj).map(([k, v]) => `${k}: ${v}`);
     const metaParts = [report.detected_format || "auto"];
     if (roleParts.length) metaParts.push(roleParts.join(", "));
-    metaParts.push(`~${formatInt(report.estimated_tokens)} ток.`);
+    metaParts.push(`~${formatInt(report.estimated_tokens)} tok`);
     if (applied) {
       metaParts.push(`+${formatInt(report.event_seq_ticks_added)} event_seq`);
     }
@@ -630,7 +630,7 @@ export class BackupImportView {
     warnWrap.replaceChildren();
     const warnings = Array.isArray(report.warnings) ? [...report.warnings] : [];
     if (!applied && Number(report.inserted_count) === 0) {
-      warnings.push("Все сообщения из файла уже есть в памяти (идемпотентный повтор).");
+      warnings.push("All messages in this file are already in memory (idempotent repeat).");
     }
 
     if (warnings.length === 0) {
@@ -652,7 +652,7 @@ export class BackupImportView {
     if (this.importBusy) return;
     const input = document.getElementById("import-file-input");
     if (!this.selectedImportFile) {
-      setInlineError(input, "import-file-err", "Сначала выберите файл .md или .json");
+      setInlineError(input, "import-file-err", "Select a .md or .json file first");
       input.focus();
       return;
     }
@@ -680,7 +680,7 @@ export class BackupImportView {
     const seq = ++this._importSeq;
     this.importBusy = true;
     this._syncImportButtons();
-    this._setProgress("import", { visible: true, label: "Анализ файла (dry-run)…", percent: 0 });
+    this._setProgress("import", { visible: true, label: "Analyzing file (dry-run)…", percent: 0 });
 
     try {
       const report = await importPreviewFile(reqParams.file, {
@@ -692,7 +692,7 @@ export class BackupImportView {
           const pct = (loaded / total) * 100;
           this._setProgress("import", {
             visible: true,
-            label: pct >= 100 ? "Проверка дубликатов…" : "Передача файла…",
+            label: pct >= 100 ? "Checking duplicates…" : "Uploading file…",
             percent: pct >= 100 ? null : pct,
           });
         },
@@ -702,7 +702,7 @@ export class BackupImportView {
       this.lastPreviewParams = reqParams;
       this._renderImportReport(report, { applied: false });
       this.onToast(
-        `Предпросмотр готов: новых ${formatInt(report.inserted_count)}, дубликатов ${formatInt(report.duplicate_count)}`,
+        `Preview ready: ${formatInt(report.inserted_count)} new, ${formatInt(report.duplicate_count)} duplicates`,
         "ok"
       );
     } catch (err) {
@@ -733,7 +733,7 @@ export class BackupImportView {
 
     this.importBusy = true;
     this._syncImportButtons();
-    this._setProgress("import", { visible: true, label: "Импорт в L2…", percent: 0 });
+    this._setProgress("import", { visible: true, label: "Importing to L2…", percent: 0 });
 
     try {
       const report = await importApplyFile(reqParams.file, {
@@ -746,7 +746,7 @@ export class BackupImportView {
           const pct = (loaded / total) * 100;
           this._setProgress("import", {
             visible: true,
-            label: pct >= 100 ? "Запись в memory.db…" : "Передача файла…",
+            label: pct >= 100 ? "Writing to memory.db…" : "Uploading file…",
             percent: pct >= 100 ? null : pct,
           });
         },
@@ -755,9 +755,9 @@ export class BackupImportView {
       this.lastPreview = report;
       this.lastPreviewParams = reqParams;
       this._renderImportReport(report, { applied: true });
-      const sleepNote = report.sleep_job_id ? " · запущен фоновый сон" : "";
+      const sleepNote = report.sleep_job_id ? " · background Sleep started" : "";
       this.onToast(
-        `Импортировано в L2: ${formatInt(report.inserted_count)} сообщений (+${formatInt(report.event_seq_ticks_added)} event_seq)${sleepNote}`,
+        `Imported to L2: ${formatInt(report.inserted_count)} messages (+${formatInt(report.event_seq_ticks_added)} event_seq)${sleepNote}`,
         "ok"
       );
       if (typeof this.onSessionsMutated === "function") {
@@ -770,7 +770,7 @@ export class BackupImportView {
         await this.onRefreshStatus();
       } catch (refreshErr) {
         this.onToast(
-          `Импорт выполнен, но не удалось обновить статус: ${refreshErr.message}`,
+          `Import succeeded, but status refresh failed: ${refreshErr.message}`,
           "warn"
         );
       }
@@ -804,11 +804,11 @@ export class BackupImportView {
 
     if (blockedByInit) {
       hintEl.hidden = false;
-      hintEl.textContent = "Экспорт станет доступен после инициализации профиля.";
+      hintEl.textContent = "Export will become available after profile initialization.";
     } else if (blockedByRunning) {
       hintEl.hidden = false;
       hintEl.textContent =
-        "Экспорт заблокирован: есть незавершённый сон (running). Сначала завершите восстановление.";
+        "Export blocked: an unfinished Sleep run is active (running). Finish recovery first.";
     } else {
       hintEl.hidden = true;
       hintEl.textContent = "";
@@ -817,7 +817,7 @@ export class BackupImportView {
     attachBtn.disabled = this.backupBusy || this.selectedAttachFile === null;
     const attachNote = document.getElementById("attach-footer-note");
     if (attachNote) {
-      attachNote.textContent = "ai-memory.toml сохраняется";
+      attachNote.textContent = "ai-memory.toml is preserved";
     }
   }
 
@@ -827,7 +827,7 @@ export class BackupImportView {
     this._syncBackupButtons();
     try {
       const { filename, sizeBytes } = await downloadProfileExport({ bundle });
-      this.onToast(`Бэкап скачан: ${filename} (${formatBytes(sizeBytes)})`, "ok");
+      this.onToast(`Backup downloaded: ${filename} (${formatBytes(sizeBytes)})`, "ok");
     } catch (err) {
       this.onToast(err.message, "error");
     } finally {
@@ -845,13 +845,13 @@ export class BackupImportView {
       setInlineError(
         input,
         "attach-file-err",
-        "Выберите файл .db, .sqlite, .sqlite3 или полный архив .zip"
+        "Select a .db, .sqlite, .sqlite3, or full .zip archive"
       );
       return;
     }
     if (file.size === 0) {
       input.value = "";
-      setInlineError(input, "attach-file-err", "Выбранный файл пуст (0 байт)");
+      setInlineError(input, "attach-file-err", "Selected file is empty (0 bytes)");
       return;
     }
     if (file.size > MAX_ATTACH_BYTES) {
@@ -859,7 +859,7 @@ export class BackupImportView {
       setInlineError(
         input,
         "attach-file-err",
-        `Файл превышает лимит 512 МБ (${formatBytes(file.size)})`
+        `File exceeds the 512 MB limit (${formatBytes(file.size)})`
       );
       return;
     }
@@ -885,35 +885,35 @@ export class BackupImportView {
     const dz = document.getElementById("attach-dropzone");
     dz.classList.remove("has-file");
     const primaryEl = document.getElementById("attach-file-primary");
-    primaryEl.textContent = "Выберите файл .db или .zip";
+    primaryEl.textContent = "Select a .db or .zip file";
     primaryEl.title = "";
     document.getElementById("attach-file-secondary").textContent =
-      "Нажмите или перетащите файл сюда";
+      "Click or drag a file here";
     document.getElementById("attach-file-clear").hidden = true;
     this._syncBackupButtons();
   }
 
   async _confirmForceAttach(filename) {
     return confirmAction({
-      title: "Заменить текущий профиль?",
+      title: "Replace current profile?",
       message:
-        `Текущие memory.db и история снимков snapshots/ будут полностью заменены файлом «${filename}». ` +
-        "Файл настроек ai-memory.toml сохранится без изменений. Перед заменой рекомендуется скачать резервную копию.",
-      confirmLabel: "Заменить профиль",
-      cancelLabel: "Отмена",
+        `Current memory.db and snapshots/ history will be completely replaced by "${filename}". ` +
+        "Your ai-memory.toml settings file will remain untouched. Downloading a backup first is recommended.",
+      confirmLabel: "Replace Profile",
+      cancelLabel: "Cancel",
       destructive: true,
     });
   }
 
   async _executeAttach(file, force) {
-    this._setProgress("attach", { visible: true, label: "Передача файла бэкапа…", percent: 0 });
+    this._setProgress("attach", { visible: true, label: "Uploading backup file…", percent: 0 });
     return attachProfileFile(file, {
       force,
       onProgress: (loaded, total) => {
         const pct = (loaded / total) * 100;
         this._setProgress("attach", {
           visible: true,
-          label: pct >= 100 ? "Проверка целостности и подключение…" : "Передача файла бэкапа…",
+          label: pct >= 100 ? "Verifying integrity and restoring…" : "Uploading backup file…",
           percent: pct >= 100 ? null : pct,
         });
       },
@@ -956,14 +956,14 @@ export class BackupImportView {
 
       this._clearAttachFile();
       this.invalidatePreview();
-      const modeLabel = res.bundle ? "полный .zip" : "снимок .db";
-      this.onToast(`Профиль восстановлен (${modeLabel})`, "ok");
+      const modeLabel = res.bundle ? "full .zip" : ".db snapshot";
+      this.onToast(`Profile restored (${modeLabel})`, "ok");
       try {
         await this.onProfileReplaced();
         await this.refreshVerify({ notify: false });
       } catch (refreshErr) {
         this.onToast(
-          `Профиль восстановлен, но не удалось обновить статус: ${refreshErr.message}`,
+          `Profile restored, but status refresh failed: ${refreshErr.message}`,
           "warn"
         );
       }
