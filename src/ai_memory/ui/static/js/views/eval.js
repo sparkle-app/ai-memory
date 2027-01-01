@@ -139,7 +139,7 @@ function formatShortDateTime(isoStr) {
     day: "numeric",
     hour: "2-digit",
     minute: "2-digit",
-    hour12: false,
+    hourCycle: "h23",
   });
 }
 
@@ -153,7 +153,7 @@ function formatDateTime(isoStr) {
     year: "numeric",
     hour: "2-digit",
     minute: "2-digit",
-    hour12: false,
+    hourCycle: "h23",
   });
 }
 
@@ -166,13 +166,21 @@ function truncateText(text, maxLen) {
 function formatRunOptionLabel(run) {
   const dt = formatShortDateTime(run.created_at);
   const modeTag = run.mode === "retrieval_and_solver" ? " +S" : "";
-  const rawName = run.label
-    ? run.label
-    : ((run.release && run.release.release_key) || run.run_id || "—")
-        .replace(/^v\d+\.\d+\.\d+-dev\+/, "")
-        .replace(/-dirty$/, "*");
+  const rawName = String(
+    run.label
+      ? run.label
+      : ((run.release && run.release.release_key) || run.run_id || "—")
+          .replace(/^v\d+\.\d+\.\d+-dev\+/, "")
+          .replace(/-dirty$/, "*")
+  ).trim();
   const maxNameLen = modeTag ? 8 : 10;
-  const shortName = truncateText(rawName, maxNameLen);
+  let shortName;
+  if (rawName.length > maxNameLen && rawName.endsWith("*") && rawName.length > 1) {
+    const base = rawName.slice(0, -1);
+    shortName = `${truncateText(base, Math.max(2, maxNameLen - 1))}*`;
+  } else {
+    shortName = truncateText(rawName, maxNameLen);
+  }
   return `${shortName}${dt ? ` · ${dt}` : ""}${modeTag}`;
 }
 
