@@ -3,7 +3,7 @@
 **Local active graph memory (`L0` / `L1` / `L2`) for local AI agents — with proactive push recall and on-demand pull.**  
 Built on Python `3.12+`, embedded SQLite (`WAL`, `FTS5`, `JSON1`), local `git`, and any OpenAI-compatible LLM API (LM Studio by default) — with **zero vector databases**, **zero embedding servers**, and **zero `node_modules`**.
 
-`Python >= 3.12` · `3 runtime deps (pymorphy3, simplemma, httpx)` · `167 pytest · 15/15 bench` · `Local Web UI` · `MIT License`
+`Python >= 3.12` · `3 deps (pymorphy3, simplemma, httpx)` · `167 pytest · 15/15 bench` · `Local Web UI` · `MIT`
 
 ---
 
@@ -153,11 +153,9 @@ Powered by Python's stdlib `ThreadingHTTPServer` and plain ES modules — zero f
 
 ![Local Web UI — Chat with Live Turn Trace X-Ray (UI Preview, synthetic dialogue)](docs/assets/ui-chat-trace.png)
 
-*UI preview using a synthetic demo dialogue (no real user data) to illustrate live `TurnTrace`, `Zero-Inject Gate`, and on-demand `expand_node` inspection.*
-
 ![Local Web UI — Isolated Replay Benchmark with A/B Comparison (UI Preview, synthetic 4-case fixture)](docs/assets/ui-benchmark.png)
 
-*UI preview using a synthetic 4-case fixture for layout visualization only (not live benchmark results). On a private 21-case real-chat replay benchmark (`v0.2.0`), Composite scores are **59.91** for zero-LLM deterministic retrieval (up from 47.86 baseline) and **72.24** with live Solver `expand_node` pull in strict `memory_only` mode (0 chat history), and **79.45** end-to-end in `realistic_post_sleep` mode.*
+*Private 21-case real-chat replay benchmark (`v0.2.0`): zero-LLM retrieval improved **47.86 → 59.91** Composite (`+12.05`), reaching **72.24** with live Solver `expand_node` pull in strict `memory_only` mode (0 chat history), and **79.45** end-to-end in `realistic_post_sleep` mode.*
 
 | Tab | Capabilities |
 | --- | --- |
