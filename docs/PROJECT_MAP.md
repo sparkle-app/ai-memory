@@ -9,7 +9,8 @@
 | Файл | Назначение |
 | :--- | :--- |
 | `pyproject.toml` | Метаданные пакета (`v0.2.0`), 3 runtime-зависимости (`pymorphy3`, `simplemma`, `httpx`), `package-data` (`nlp/data`, `ui/static`), entrypoint `ai-memory` |
-| `README.md` | Обзор проекта, установка, 15 команд CLI, локальный Web UI, безопасность и ссылки на лицензии |
+| `README.md` | Обзор проекта, ключевые механики (push+pull, Trust Ring, Star Compression, ACT-R), сравнение с аналогами, архитектура, Quick Start, Web UI, 15 команд CLI, безопасность и лицензии |
+| `docs/assets/` | 4 векторные Light/Dark SVG-схемы (`core-mechanics-*.svg`, `architecture-*.svg`) и 2 синтетических PNG-превью Web UI (`ui-chat-trace.png`, `ui-benchmark.png`) для `README.md` |
 | `LICENSE` | Лицензия MIT для исходного кода проекта |
 | `THIRD_PARTY_NOTICES.md` | Уведомление CC BY-SA 4.0 для встроенного частотного словаря `ru_en_zipf.zlib` (`HermitDave/FrequencyWords`) |
 | `start-ui.cmd` | Windows one-click лаунчер: проверка порта, запуск `ai-memory ui` в `%LOCALAPPDATA%`, открытие дефолтного браузера в чистом `--user-data-dir` |

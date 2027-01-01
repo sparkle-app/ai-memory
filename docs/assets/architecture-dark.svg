@@ -1,0 +1,125 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 672" width="1120" height="672" role="img" aria-label="ai-memory architecture diagram: clockwise memory loop connecting online turn, L1/L0/L2 layers, and offline sleep pipeline">
+<defs>
+  <marker id="arr" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M 1 1.2 L 8.8 5 L 1 8.8 z" fill="#8b949e"/></marker>
+  <marker id="arr-blue" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M 1 1.2 L 8.8 5 L 1 8.8 z" fill="#60a5fa"/></marker>
+  <marker id="arr-teal" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M 1 1.2 L 8.8 5 L 1 8.8 z" fill="#2dd4bf"/></marker>
+  <marker id="arr-amber" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M 1 1.2 L 8.8 5 L 1 8.8 z" fill="#fbbf24"/></marker>
+  <clipPath id="clip-l1"><rect x="24" y="274" width="332" height="126" rx="10"/></clipPath>
+  <clipPath id="clip-l0"><rect x="416" y="274" width="288" height="126" rx="10"/></clipPath>
+  <clipPath id="clip-l2"><rect x="764" y="274" width="332" height="126" rx="10"/></clipPath>
+</defs>
+<rect x="0.5" y="0.5" width="1119" height="671" rx="14" fill="#0d1117" stroke="#30363d" stroke-width="1"/>
+<text x="28" y="36" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="19" font-weight="700" fill="#f0f6fc" text-anchor="start">ai-memory Architecture</text>
+<text x="246" y="36" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#9fb1c4" text-anchor="start">Clockwise Loop: Online Turn (Top)  →  L2 Log  →  Offline Sleep (Bottom)  →  L1 Graph &amp; L0 Core</text>
+<rect x="24" y="54" width="1072" height="174" rx="12" fill="#131820"/>
+<text x="42" y="76" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700" fill="#c9d1d9" text-anchor="start" letter-spacing="0.05em">ONLINE TURN  ·  PROACTIVE PUSH RETRIEVAL &amp; ON-DEMAND PULL  (LEFT → RIGHT)</text>
+<text x="1078" y="76" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#9fb1c4" text-anchor="end">0 vector DBs · 0 embeddings</text>
+<rect x="42" y="90" width="232" height="122" rx="9" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+<text x="56" y="112" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.3" font-weight="700" fill="#f0f6fc" text-anchor="start">1. Retrieval &amp; Zero-Inject Gate</text>
+<text x="56" y="134" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.3" font-weight="400" fill="#c9d1d9" text-anchor="start">Weighted FTS5 BM25 + IC</text>
+<text x="56" y="151" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.8" font-weight="400" fill="#9fb1c4" text-anchor="start">POS · Zipf · L2-DF · trigger IDF</text>
+<line x1="56" y1="173" x2="260" y2="173" stroke="#242b35" stroke-width="1"/>
+<text x="56" y="195" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.8" font-weight="600" fill="#c9d1d9" text-anchor="start">Below gate threshold → 0 tokens</text>
+<line x1="274" y1="151" x2="298" y2="151" stroke="#8b949e" stroke-width="2" marker-end="url(#arr)"/>
+<rect x="302" y="90" width="220" height="122" rx="9" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+<text x="316" y="112" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.3" font-weight="700" fill="#f0f6fc" text-anchor="start">2. 2-Hop Wave &amp; Budget</text>
+<text x="316" y="134" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.3" font-weight="400" fill="#c9d1d9" text-anchor="start">Spreading activation wave</text>
+<text x="316" y="151" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.8" font-weight="400" fill="#9fb1c4" text-anchor="start">Bayesian edge weights · damping</text>
+<line x1="316" y1="173" x2="508" y2="173" stroke="#242b35" stroke-width="1"/>
+<text x="316" y="195" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.8" font-weight="600" fill="#c9d1d9" text-anchor="start">Gradient: N1 / N2 / Beacon</text>
+<line x1="522" y1="151" x2="546" y2="151" stroke="#8b949e" stroke-width="2" marker-end="url(#arr)"/>
+<rect x="550" y="90" width="276" height="122" rx="9" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+<text x="564" y="112" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.3" font-weight="700" fill="#f0f6fc" text-anchor="start">3. KV-Cache Stable Prompt</text>
+<rect x="564" y="124" width="66" height="22" rx="4" fill="#172540"/>
+<text x="597" y="139" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#60a5fa" text-anchor="middle">Sys+L0</text>
+<rect x="634" y="124" width="112" height="22" rx="4" fill="#1e2530"/>
+<text x="690" y="139" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#c9d1d9" text-anchor="middle">Clean History</text>
+<rect x="750" y="124" width="62" height="22" rx="4" fill="#122b29"/>
+<text x="781" y="139" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#2dd4bf" text-anchor="middle">Tail</text>
+<text x="564" y="162" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.6" font-weight="400" fill="#9fb1c4" text-anchor="start">Static prefix cached · append-only chat</text>
+<line x1="564" y1="173" x2="812" y2="173" stroke="#242b35" stroke-width="1"/>
+<text x="564" y="195" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.8" font-weight="600" fill="#c9d1d9" text-anchor="start">Tail: L1 recall + pre-Sleep + user turn</text>
+<line x1="826" y1="151" x2="850" y2="151" stroke="#8b949e" stroke-width="2" marker-end="url(#arr)"/>
+<rect x="854" y="90" width="224" height="122" rx="9" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+<text x="868" y="112" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.3" font-weight="700" fill="#f0f6fc" text-anchor="start">4. Solver LLM</text>
+<text x="868" y="134" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.1" font-weight="400" fill="#c9d1d9" text-anchor="start">OpenAI-compat / LM Studio</text>
+<text x="868" y="151" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="400" fill="#9fb1c4" text-anchor="start">Pull: N1 · excavate_l2 (planned)</text>
+<line x1="868" y1="173" x2="1064" y2="173" stroke="#242b35" stroke-width="1"/>
+<rect x="868" y="180" width="144" height="21" rx="4" fill="#212832"/>
+<text x="940" y="194" font-family="'Cascadia Mono', Consolas, ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.4" font-weight="600" fill="#f0f6fc" text-anchor="middle">expand_node(node_id)</text>
+<line x1="194" y1="274" x2="194" y2="216" stroke="#2dd4bf" stroke-width="1.8" marker-end="url(#arr-teal)"/>
+<text x="204" y="256" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.8" font-weight="600" fill="#2dd4bf" text-anchor="start">recalled graph &amp; triggers</text>
+<line x1="597" y1="274" x2="597" y2="216" stroke="#60a5fa" stroke-width="1.8" marker-end="url(#arr-blue)"/>
+<text x="607" y="256" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.8" font-weight="600" fill="#60a5fa" text-anchor="start">static L0 prefix (N1)</text>
+<line x1="788" y1="274" x2="788" y2="216" stroke="#8b949e" stroke-width="1.6" stroke-dasharray="4 3" marker-end="url(#arr)"/>
+<text x="798" y="256" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="600" fill="#c9d1d9" text-anchor="start">pre-Sleep fallback</text>
+<line x1="1004" y1="212" x2="1004" y2="270" stroke="#8b949e" stroke-width="1.8" marker-end="url(#arr)"/>
+<text x="1014" y="256" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.8" font-weight="600" fill="#c9d1d9" text-anchor="start">append turn</text>
+<rect x="24" y="274" width="332" height="126" rx="10" fill="#1a2029" stroke="#484f58" stroke-width="1.6"/>
+<rect x="24" y="274" width="332" height="4" fill="#2dd4bf" clip-path="url(#clip-l1)"/>
+<text x="42" y="302" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="14" font-weight="700" fill="#f0f6fc" text-anchor="start">L1 · Active Knowledge Graph</text>
+<rect x="264" y="287" width="78" height="22" rx="11.0" fill="#122b29" stroke="none"/>
+<text x="303.0" y="301.5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#2dd4bf" text-anchor="middle">SQLite + Git</text>
+<text x="42" y="326" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="400" fill="#c9d1d9" text-anchor="start">Nodes, edges, triggers, distinct_pairs</text>
+<text x="42" y="346" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" font-weight="400" fill="#9fb1c4" text-anchor="start">Canonical JSONL snapshots in local Git</text>
+<text x="42" y="366" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" font-weight="400" fill="#9fb1c4" text-anchor="start">Structured diff + non-destructive rollback</text>
+<text x="42" y="387" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.8" font-weight="600" fill="#c9d1d9" text-anchor="start">Conflicts queue for blocked / ambiguous ops</text>
+<line x1="356" y1="340" x2="412" y2="340" stroke="#60a5fa" stroke-width="1.6" stroke-dasharray="4 3" marker-end="url(#arr-blue)"/>
+<text x="385" y="328" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.8" font-weight="600" fill="#60a5fa" text-anchor="middle">pin</text>
+<rect x="416" y="274" width="288" height="126" rx="10" fill="#1a2029" stroke="#484f58" stroke-width="1.6"/>
+<rect x="416" y="274" width="288" height="4" fill="#60a5fa" clip-path="url(#clip-l0)"/>
+<text x="434" y="302" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="14" font-weight="700" fill="#f0f6fc" text-anchor="start">L0 · Pinned Core</text>
+<rect x="604" y="287" width="86" height="22" rx="11.0" fill="#172540" stroke="none"/>
+<text x="647.0" y="301.5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#60a5fa" text-anchor="middle">User-managed</text>
+<text x="434" y="326" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="400" fill="#c9d1d9" text-anchor="start">User-approved rules &amp; core facts</text>
+<text x="434" y="346" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" font-weight="400" fill="#9fb1c4" text-anchor="start">Always injected verbatim at level N1</text>
+<text x="434" y="366" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" font-weight="400" fill="#9fb1c4" text-anchor="start">Immune to auto-compression &amp; Sleep</text>
+<text x="434" y="387" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.8" font-weight="600" fill="#c9d1d9" text-anchor="start">Soft token budget (default 800 tok)</text>
+<rect x="764" y="274" width="332" height="126" rx="10" fill="#1a2029" stroke="#484f58" stroke-width="1.6"/>
+<rect x="764" y="274" width="332" height="4" fill="#c9d1d9" clip-path="url(#clip-l2)"/>
+<text x="782" y="302" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="14" font-weight="700" fill="#f0f6fc" text-anchor="start">L2 · Immutable Event Log</text>
+<rect x="996" y="287" width="86" height="22" rx="11.0" fill="#1e2530" stroke="none"/>
+<text x="1039.0" y="301.5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#c9d1d9" text-anchor="middle">Append-only</text>
+<text x="782" y="326" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="400" fill="#c9d1d9" text-anchor="start">Lossless SQLite WAL + lemmatized FTS5</text>
+<text x="782" y="346" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" font-weight="400" fill="#9fb1c4" text-anchor="start">SQLite triggers block UPDATE / DELETE</text>
+<text x="782" y="366" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" font-weight="400" fill="#9fb1c4" text-anchor="start">Verbatim evidence_quote provenance</text>
+<text x="782" y="387" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.8" font-weight="600" fill="#c9d1d9" text-anchor="start">Pre-Sleep buffer bridges fresh turns</text>
+<line x1="966" y1="400" x2="966" y2="442" stroke="#8b949e" stroke-width="1.8" marker-end="url(#arr)"/>
+<text x="956" y="427" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.8" font-weight="600" fill="#c9d1d9" text-anchor="end">pending event batches</text>
+<line x1="194" y1="446" x2="194" y2="404" stroke="#2dd4bf" stroke-width="1.8" marker-end="url(#arr-teal)"/>
+<text x="204" y="427" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.8" font-weight="600" fill="#2dd4bf" text-anchor="start">atomic L1 &amp; snapshot update</text>
+<rect x="24" y="446" width="1072" height="202" rx="12" fill="#131820"/>
+<text x="42" y="469" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700" fill="#c9d1d9" text-anchor="start" letter-spacing="0.05em">OFFLINE SLEEP PIPELINE  ·  GRAPH CONSOLIDATION  (RIGHT → LEFT, COMPLETING THE LOOP)</text>
+<text x="1078" y="469" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#9fb1c4" text-anchor="end">Strict flat JSON Schemas · no tools</text>
+<rect x="844" y="484" width="234" height="144" rx="9" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+<text x="858" y="506" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.3" font-weight="700" fill="#f0f6fc" text-anchor="start">5. Extract &amp; Dedup</text>
+<text x="858" y="529" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" font-weight="400" fill="#c9d1d9" text-anchor="start">Archivist LLM extracts nodes,</text>
+<text x="858" y="546" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" font-weight="400" fill="#c9d1d9" text-anchor="start">edges, triggers &amp; L0 candidates</text>
+<text x="858" y="566" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.7" font-weight="400" fill="#9fb1c4" text-anchor="start">2-channel dedup (Jaccard + LLM)</text>
+<line x1="858" y1="587" x2="1064" y2="587" stroke="#242b35" stroke-width="1"/>
+<text x="858" y="611" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.8" font-weight="600" fill="#c9d1d9" text-anchor="start">Remembers distinct pairs</text>
+<line x1="844" y1="556" x2="820" y2="556" stroke="#8b949e" stroke-width="2" marker-end="url(#arr)"/>
+<rect x="582" y="484" width="234" height="144" rx="9" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+<text x="596" y="506" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.3" font-weight="700" fill="#f0f6fc" text-anchor="start">6. Star Compression</text>
+<text x="596" y="529" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" font-weight="400" fill="#c9d1d9" text-anchor="start">Direct distillation from full N1</text>
+<text x="596" y="546" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" font-weight="400" fill="#c9d1d9" text-anchor="start">Never chained N1 → N2 → Beacon</text>
+<text x="596" y="566" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.7" font-weight="400" fill="#9fb1c4" text-anchor="start">Zero telephone-game drift</text>
+<line x1="596" y1="587" x2="802" y2="587" stroke="#242b35" stroke-width="1"/>
+<text x="596" y="611" font-family="'Cascadia Mono', Consolas, ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.8" font-weight="700" fill="#2dd4bf" text-anchor="start">N1 → N2, N1 → Beacon</text>
+<line x1="582" y1="556" x2="558" y2="556" stroke="#8b949e" stroke-width="2" marker-end="url(#arr)"/>
+<rect x="312" y="484" width="242" height="144" rx="9" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+<text x="326" y="506" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.3" font-weight="700" fill="#f0f6fc" text-anchor="start">7. Validate &amp; Quarantine</text>
+<text x="326" y="529" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" font-weight="400" fill="#c9d1d9" text-anchor="start">Enforces U &gt; T &gt; A Trust Ring,</text>
+<text x="326" y="546" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" font-weight="400" fill="#c9d1d9" text-anchor="start">evidence quotes &amp; rejected locks</text>
+<text x="326" y="566" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.7" font-weight="400" fill="#9fb1c4" text-anchor="start">Deterministic · zero silent edits</text>
+<line x1="326" y1="587" x2="540" y2="587" stroke="#242b35" stroke-width="1"/>
+<text x="326" y="611" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.8" font-weight="700" fill="#fcd34d" text-anchor="start">Blocked → Conflicts Quarantine</text>
+<line x1="312" y1="556" x2="288" y2="556" stroke="#8b949e" stroke-width="2" marker-end="url(#arr)"/>
+<rect x="42" y="484" width="242" height="144" rx="9" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+<text x="56" y="506" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.3" font-weight="700" fill="#f0f6fc" text-anchor="start">8. ACT-R &amp; Commit</text>
+<text x="56" y="529" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" font-weight="400" fill="#c9d1d9" text-anchor="start">Event-based decay (not days)</text>
+<text x="56" y="546" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" font-weight="400" fill="#c9d1d9" text-anchor="start">Cluster floor (15) + bridge bonus</text>
+<text x="56" y="566" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.7" font-weight="400" fill="#9fb1c4" text-anchor="start">Recoverable on crash or rollback</text>
+<line x1="56" y1="587" x2="270" y2="587" stroke="#242b35" stroke-width="1"/>
+<text x="56" y="611" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.8" font-weight="700" fill="#2dd4bf" text-anchor="start">Crash-safe 2-phase commit</text>
+</svg>
